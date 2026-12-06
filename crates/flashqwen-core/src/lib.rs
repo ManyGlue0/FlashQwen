@@ -4,7 +4,9 @@
 pub mod config;
 pub mod gguf;
 pub mod split;
+pub mod tokenizer;
 
 pub use config::{Config, Ple};
 pub use gguf::{GgmlType, Gguf, TensorInfo, Value};
 pub use split::Model;
+pub use tokenizer::Tokenizer;

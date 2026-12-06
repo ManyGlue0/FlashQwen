@@ -52,7 +52,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("inspect") if args.len() > 1 => inspect(&args[1], args.iter().any(|a| a == "--all"), args.iter().any(|a| a == "--part")),
-        Some(cmd @ ("generate" | "bench" | "serve" | "tokenize" | "validate")) => {
+        Some("tokenize") if args.len() > 2 => tokenize(&args[1], &args[2], args.iter().any(|a| a == "--special")),
+        Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
         }
         Some("--version" | "-V" | "version") => {
@@ -70,10 +71,35 @@ fn main() -> Result<()> {
              \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type of the sparse\n\
              \x20 attention layers), --offload auto|off|all|N (MoE layers run on the CPU when the GPU is too\n\
              \x20 small), --draft-n N (MTP tokens drafted per step, 0 to 4) and --parallel N (1 to 8 streams)\n\
-             \x20 flashqwen inspect <model.gguf> [--all] [--part] | vraminfo | smoke | --version",
+             \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
+             \x20 flashqwen vraminfo | smoke | --version\n\
+             \x20 inspect --all prints long metadata arrays in full; --part reads one file of a split model alone",
             env!("CARGO_PKG_VERSION")
         ),
     }
+}
+
+/// Token ids of a text file as a JSON list (stdout), with timings and a decode roundtrip check (stderr). Reads only
+/// the tokenizer metadata, so it works on the first part of a split model alone.
+fn tokenize(model: &str, file: &str, special: bool) -> Result<()> {
+    let m = Model::open_part(model)?;
+    let t0 = Instant::now();
+    let tok = flashqwen_core::Tokenizer::from_gguf(m.meta())?;
+    let load = t0.elapsed();
+    let text = std::fs::read_to_string(file)?;
+    let t1 = Instant::now();
+    let ids = tok.encode(&text, special)?;
+    let enc = t1.elapsed();
+    let s: Vec<String> = ids.iter().map(u32::to_string).collect();
+    println!("[{}]", s.join(", "));
+    eprintln!(
+        "{} tokens | tokenizer load {:.0} ms | encode {:.1} ms | roundtrip {}",
+        ids.len(),
+        load.as_secs_f64() * 1e3,
+        enc.as_secs_f64() * 1e3,
+        if tok.decode(&ids, true) == text { "OK" } else { "MISMATCH" }
+    );
+    Ok(())
 }
 
 /// Model files, metadata and tensor layout: what the engine has to implement.
