@@ -1,6 +1,7 @@
 // Attention of one token split over the cells (flash decoding): fq_attn_split_G then fq_attn_combine. Head size 256,
 // G query heads per KV head (read once for all G).
 #include "common.cuh"
+#include "kv.cuh"
 
 // Chunks in use for T cells: at least 32 cells each (4 per warp), at most the NS of the grid.
 __device__ __forceinline__ int attn_chunks(int T, int NS) { return max(1, min(NS, (T + 15) / 16)); }
@@ -10,7 +11,7 @@ __device__ __forceinline__ int attn_chunks(int T, int NS) { return max(1, min(NS
 // softmax per warp, merged over the warps: per query head g, part[(kvh NS + sp) G + g][256] = sum p v and
 // ml[..] = (max score, sum p) relative to that max (-inf, 0 for an empty chunk).
 template <int G>
-__device__ __forceinline__ void attn_split(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
+__device__ __forceinline__ void attn_split(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf,
                                            const int* __restrict__ cells, const int* __restrict__ n_cells, float* __restrict__ part,
                                            float* __restrict__ ml, int T, int n_kv, float scale, int cstride) {
     constexpr int HD = 256;
@@ -41,19 +42,13 @@ __device__ __forceinline__ void attn_split(const float* __restrict__ q, const fl
     // two cells per step (their loads in flight together); t1 - t0 is padded by a masked cell when odd
     for (int t = t0 + w; t < t1; t += 16) {
         const bool two = t + 8 < t1;
-        const size_t c = ((size_t)(cells ? cells[t] : t) * n_kv + kvh) * HD + lane * 8;
-        const size_t c2 = two ? ((size_t)(cells ? cells[t + 8] : t + 8) * n_kv + kvh) * HD + lane * 8 : c;
+        const size_t c = (size_t)(cells ? cells[t] : t) * n_kv + kvh;
+        const size_t c2 = two ? (size_t)(cells ? cells[t + 8] : t + 8) * n_kv + kvh : c;
         float k[2][8], v[2][8];
-        {
-            const float4 a = *reinterpret_cast<const float4*>(kc + c), b = *reinterpret_cast<const float4*>(kc + c + 4);
-            const float4 e = *reinterpret_cast<const float4*>(kc + c2), f = *reinterpret_cast<const float4*>(kc + c2 + 4);
-            const float4 va = *reinterpret_cast<const float4*>(vc + c), vb = *reinterpret_cast<const float4*>(vc + c + 4);
-            const float4 ve = *reinterpret_cast<const float4*>(vc + c2), vf = *reinterpret_cast<const float4*>(vc + c2 + 4);
-            k[0][0] = a.x, k[0][1] = a.y, k[0][2] = a.z, k[0][3] = a.w, k[0][4] = b.x, k[0][5] = b.y, k[0][6] = b.z, k[0][7] = b.w;
-            k[1][0] = e.x, k[1][1] = e.y, k[1][2] = e.z, k[1][3] = e.w, k[1][4] = f.x, k[1][5] = f.y, k[1][6] = f.z, k[1][7] = f.w;
-            v[0][0] = va.x, v[0][1] = va.y, v[0][2] = va.z, v[0][3] = va.w, v[0][4] = vb.x, v[0][5] = vb.y, v[0][6] = vb.z, v[0][7] = vb.w;
-            v[1][0] = ve.x, v[1][1] = ve.y, v[1][2] = ve.z, v[1][3] = ve.w, v[1][4] = vf.x, v[1][5] = vf.y, v[1][6] = vf.z, v[1][7] = vf.w;
-        }
+        kv_load8(kc, kf, c, lane, k[0]);
+        kv_load8(kc, kf, c2, lane, k[1]);
+        kv_load8(vc, vf, c, lane, v[0]);
+        kv_load8(vc, vf, c2, lane, v[1]);
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             if (u == 1 && !two) break;
@@ -104,10 +99,10 @@ __device__ __forceinline__ void attn_split(const float* __restrict__ q, const fl
 
 #define FQ_ATTN_SPLIT(G)                                                                                               \
     FQ_EXTERN void __launch_bounds__(256)                                                                              \
-        fq_attn_split_##G(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,      \
+        fq_attn_split_##G(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf, \
                           const int* __restrict__ cells, const int* __restrict__ n_cells, float* __restrict__ part,     \
-                          float* __restrict__ ml, int T, int n_kv, float scale, int cstride) {                                      \
-        attn_split<G>(q, kc, vc, cells, n_cells, part, ml, T, n_kv, scale, cstride);                                            \
+                          float* __restrict__ ml, int T, int n_kv, float scale, int cstride) {                          \
+        attn_split<G>(q, kc, vc, kf, vf, cells, n_cells, part, ml, T, n_kv, scale, cstride);                            \
     }
 FQ_ATTN_SPLIT(1)
 FQ_ATTN_SPLIT(2)

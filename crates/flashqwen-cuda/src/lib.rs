@@ -147,6 +147,12 @@ impl Gpu {
         Ok(())
     }
 
+    /// Copy `bytes` between device locations (on the stream, asynchronously).
+    pub fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, self.stream.cu_stream()) }?;
+        Ok(())
+    }
+
     /// Copy `n` f32 values from device to host (synchronizes the stream).
     pub fn read_f32(&self, src: u64, n: usize) -> Result<Vec<f32>> {
         let mut out = vec![0f32; n];

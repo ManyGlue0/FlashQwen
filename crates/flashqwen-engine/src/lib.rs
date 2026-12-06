@@ -2,6 +2,7 @@
 
 pub mod codectest;
 pub mod kbench;
+pub mod kv;
 pub mod model;
 pub mod ops;
 pub mod selftest;

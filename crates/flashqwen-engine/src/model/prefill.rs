@@ -172,7 +172,7 @@ fn grid(n: usize) -> (u32, u32) {
 
 impl Engine {
     /// Tokens per prefill chunk: FLASHQWEN_UBATCH (default 1024; less when the scratch does not fit).
-    fn ubatch() -> usize {
+    pub(crate) fn ubatch() -> usize {
         std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(1024)
     }
 
@@ -507,9 +507,11 @@ impl Engine {
         self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n)], true)?;
         let pos = Arg::Ptr(b.pos.ptr);
         let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
-        self.launch("fq_idx_store_b", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), pos, Arg::I32(hdi as i32)])?;
-        let a = [kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
+        // pool the indexer key blocks the chunk completes, then keep its last keys in the ring
+        let a = [(&b.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
         self.gpu.launch3("fq_idx_pool_b", ((t / bs + 1) as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        self.launch("fq_idx_store_b", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)])?;
+        let (kf, vf) = (Arg::I32(self.kv.0.id()), Arg::I32(self.kv.1.id()));
         // Every token below the indexer's top-k attends to its whole prefix (fq_qsa_select): then no selection and
         // the tensor-core kernel (sm_80 on)
         let g = c.n_head / c.n_head_kv;
@@ -536,6 +538,8 @@ impl Engine {
                 (&b.qrot).into(),
                 kc.into(),
                 vc.into(),
+                kf,
+                vf,
                 pos,
                 Arg::I32(c.n_head as i32),
                 Arg::I32(c.n_head_kv as i32),
@@ -559,6 +563,8 @@ impl Engine {
                     (&b.qrot).into(),
                     kc.into(),
                     vc.into(),
+                    kf,
+                    vf,
                     pos,
                     (&b.part).into(),
                     (&b.ml).into(),
@@ -589,6 +595,8 @@ impl Engine {
                 (&b.qrot).into(),
                 kc.into(),
                 vc.into(),
+                kf,
+                vf,
                 (&b.cells).into(),
                 (&b.n_cells).into(),
                 (&b.part).into(),

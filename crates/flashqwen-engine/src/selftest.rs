@@ -32,6 +32,74 @@ fn silu(x: f32) -> f32 {
     x * sigm(x)
 }
 
+/// f32 rounded to the nearest f16 (ties to even; no overflow handling: the values are quant scales)
+fn f16r(x: f32) -> f32 {
+    let a = x.abs();
+    if a == 0.0 {
+        return x;
+    }
+    let e = ((a.to_bits() >> 23) & 0xff) as i32 - 127;
+    let ulp = 2f32.powi(if e < -14 { -24 } else { e - 10 });
+    ((a / ulp).round_ties_even() * ulp).copysign(x)
+}
+
+fn h2f(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
+    let v = if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+    if s == 1 { -v } else { v }
+}
+
+/// One stored KV cache row decoded (the layout of kernels/kv.cuh).
+fn kv_decode(fmt: crate::kv::KvType, r: &[u8]) -> Vec<f32> {
+    use crate::kv::KvType;
+    let u16at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+    if fmt == KvType::F16 {
+        return (0..256).map(|c| h2f(u16at(2 * c))).collect();
+    }
+    let sc_off = match fmt {
+        KvType::Q8 => 256,
+        KvType::Q6 => 192,
+        _ => 128,
+    };
+    (0..256)
+        .map(|c| {
+            let s = h2f(u16at(sc_off + 2 * (c / 32)));
+            let nib = ((r[c / 2] >> (4 * (c & 1))) & 15) as i32;
+            let q = match fmt {
+                KvType::Q8 => r[c] as i8 as i32,
+                KvType::Q6 => (nib | ((((r[128 + c / 4] >> (2 * (c & 3))) & 3) as i32) << 4)) - 32,
+                _ => nib - 8,
+            };
+            q as f32 * s
+        })
+        .collect()
+}
+
+/// A KV cache row (256 values) through its format and back, as kernels/kv.cuh stores it.
+fn kv_roundtrip(fmt: crate::kv::KvType, x: &[f32]) -> Vec<f32> {
+    use crate::kv::KvType;
+    if fmt == KvType::F16 {
+        return x.iter().map(|&v| f16r(v)).collect();
+    }
+    let mut out = Vec::with_capacity(x.len());
+    for grp in x.chunks(32) {
+        let amax = grp.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let (s, lo, hi, off) = match fmt {
+            KvType::Q8 => (f16r(amax / 127.0), -127.0, 127.0, 0.0),
+            KvType::Q6 => (f16r(amax / 31.0), -31.0, 31.0, 0.0),
+            _ => {
+                let ext = *grp.iter().find(|v| v.abs() == amax).unwrap();
+                (f16r(ext / -8.0), 0.0, 15.0, 8.0)
+            }
+        };
+        for &v in grp {
+            let q: f32 = if s == 0.0 { off } else { ((v / s).round_ties_even() + off).clamp(lo, hi) };
+            out.push((q - off) * s);
+        }
+    }
+    out
+}
+
 fn rope_cpu(t: &mut [f32], pos: usize, n_rot: usize, base: f32) {
     let half = n_rot / 2;
     let src = t.to_vec();
@@ -131,115 +199,165 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         check("deltanet state", rel(&gs, &ws), 1e-5);
     }
 
-    // ---- attention prep (norms + RoPE) and attention, dense and over a cell list
+    // ---- attention prep (norms + RoPE, the KV cache write in every format) and attention: split over the cells
+    // (dense, a cell list, three cells), the single-token prep, and the tensor-core prefill kernel
     {
-        let (nh, nkv, hd, n_rot, base, pos) = (4usize, 2usize, 256usize, 64usize, 1e7f32, 1234usize);
-        let t = pos + 1;
-        let (qg, kin, vin, qn, kn) = (r.vec(nh * 2 * hd), r.vec(nkv * hd), r.vec(nkv * hd), r.vec(hd), r.vec(hd));
-        let kc0 = r.vec(t * nkv * hd);
-        let vc0 = r.vec(t * nkv * hd);
-        let (bqg, bk, bv, bqn, bkn, bq, bkc, bvc) = (up(&qg)?, up(&kin)?, up(&vin)?, up(&qn)?, up(&kn)?, gpu.alloc(nh * hd * 4)?, up(&kc0)?, up(&vc0)?);
+        use crate::kv::KvType;
+        let (nh, nkv, hd, n_rot, base, t) = (16usize, 2usize, 256usize, 64usize, 1e7f32, 200usize);
+        let g = nh / nkv;
         let eps = 1e-6f32;
-        let bpos = gpu.upload(as_bytes(&[pos as i32]))?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        // tokens 0..t through the batched prep, token t through the single-token prep
+        let (qg, kin, vin, qn, kn) = (r.vec((t + 1) * nh * 2 * hd), r.vec((t + 1) * nkv * hd), r.vec((t + 1) * nkv * hd), r.vec(hd), r.vec(hd));
+        let (bqg, bk, bv, bqn, bkn) = (up(&qg)?, up(&kin)?, up(&vin)?, up(&qn)?, up(&kn)?);
+        let bq = gpu.alloc((t + 1) * nh * hd * 4)?;
         let bfreq = up(&crate::model::rope_freqs(base, n_rot))?;
-        gpu.launch3(
-            "fq_attn_prep",
-            ((nh + nkv) as u32, 1, 1),
-            hd as u32,
-            (hd * 4) as u32,
-            &[
-                (&bqg).into(), (&bk).into(), (&bv).into(), (&bqn).into(), (&bkn).into(), (&bq).into(), (&bkc).into(), (&bvc).into(),
-                (&bpos).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), (&bfreq).into(), Arg::F32(eps),
-            ],
-        )?;
         let normed = |x: &[f32], w: &[f32]| {
             let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
             x.iter().zip(w).map(|(v, w)| v / (ms + eps).sqrt() * w).collect::<Vec<f32>>()
         };
-        let mut wq = Vec::new();
-        for h in 0..nh {
-            let mut t = normed(&qg[h * 2 * hd..h * 2 * hd + hd], &qn);
-            rope_cpu(&mut t, pos, n_rot, base);
-            wq.extend(t);
+        // CPU q (roped), k (roped) and v per token
+        let mut wq = vec![0f32; (t + 1) * nh * hd];
+        let mut wk = vec![0f32; (t + 1) * nkv * hd];
+        for y in 0..=t {
+            for h in 0..nh {
+                let o = (y * nh + h) * 2 * hd;
+                let mut x = normed(&qg[o..o + hd], &qn);
+                rope_cpu(&mut x, y, n_rot, base);
+                wq[(y * nh + h) * hd..(y * nh + h + 1) * hd].copy_from_slice(&x);
+            }
+            for h in 0..nkv {
+                let o = (y * nkv + h) * hd;
+                let mut x = normed(&kin[o..o + hd], &kn);
+                rope_cpu(&mut x, y, n_rot, base);
+                wk[o..o + hd].copy_from_slice(&x);
+            }
         }
-        let mut kc = kc0.clone();
-        let mut vc = vc0.clone();
-        for h in 0..nkv {
-            let mut t = normed(&kin[h * hd..(h + 1) * hd], &kn);
-            rope_cpu(&mut t, pos, n_rot, base);
-            kc[(pos * nkv + h) * hd..(pos * nkv + h + 1) * hd].copy_from_slice(&t);
-            vc[(pos * nkv + h) * hd..(pos * nkv + h + 1) * hd].copy_from_slice(&vin[h * hd..(h + 1) * hd]);
-        }
-        check("attn prep: q norm + rope", rel(&gpu.read_f32(bq.ptr, nh * hd)?, &wq), 1e-5);
-        check("attn prep: k cache write", rel(&gpu.read_f32(bkc.ptr, t * nkv * hd)?, &kc), 1e-5);
-
-        let attn_cpu = |cells: &[usize]| {
+        // softmax attention of token y's heads over `cells` of the (dequantized) caches, gated
+        let attn_cpu = |y: usize, cells: &[usize], kc: &[f32], vc: &[f32]| {
             let mut out = vec![0f32; nh * hd];
             for h in 0..nh {
-                let kvh = h / (nh / nkv);
-                let sc: Vec<f32> = cells
-                    .iter()
-                    .map(|&c| (0..hd).map(|i| wq[h * hd + i] * kc[(c * nkv + kvh) * hd + i]).sum::<f32>() / (hd as f32).sqrt())
-                    .collect();
+                let kvh = h / g;
+                let q = &wq[(y * nh + h) * hd..(y * nh + h + 1) * hd];
+                let sc: Vec<f32> = cells.iter().map(|&c| (0..hd).map(|i| q[i] * kc[(c * nkv + kvh) * hd + i]).sum::<f32>() * scale).collect();
                 let m = sc.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
                 let p: Vec<f32> = sc.iter().map(|x| (x - m).exp()).collect();
                 let s: f32 = p.iter().sum();
                 for i in 0..hd {
                     let acc: f32 = cells.iter().zip(&p).map(|(&c, &pp)| pp * vc[(c * nkv + kvh) * hd + i]).sum();
-                    out[h * hd + i] = acc / s * sigm(qg[h * 2 * hd + hd + i]);
+                    out[h * hd + i] = acc / s * sigm(qg[(y * nh + h) * 2 * hd + hd + i]);
                 }
             }
             out
         };
-        let (bsc, bo) = (gpu.alloc(nh * t * 4)?, gpu.alloc(nh * hd * 4)?);
-        let tail = [Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::F32(1.0 / (hd as f32).sqrt())];
-        let head = |cells: u64, n: u64| [(&bq).into(), (&bkc).into(), (&bvc).into(), (&bqg).into(), Arg::Ptr(cells), Arg::Ptr(n), (&bsc).into(), (&bo).into(), Arg::I32(t as i32)];
-        gpu.launch("fq_attn", (nh as u32, 1), 256, &[&head(0, 0)[..], &tail[..]].concat())?;
-        let all: Vec<usize> = (0..t).collect();
-        check("attention, dense", rel(&gpu.read_f32(bo.ptr, nh * hd)?, &attn_cpu(&all)), 1e-4);
-        let sel: Vec<usize> = (0..t).filter(|c| c % 3 != 1).collect();
-        let sel_i: Vec<i32> = sel.iter().map(|&c| c as i32).collect();
-        let (bcells, bn) = (gpu.upload(as_bytes(&sel_i))?, gpu.upload(as_bytes(&[sel.len() as i32]))?);
-        gpu.launch("fq_attn", (nh as u32, 1), 256, &[&head(bcells.ptr, bn.ptr)[..], &tail[..]].concat())?;
-        check("attention, cell list", rel(&gpu.read_f32(bo.ptr, nh * hd)?, &attn_cpu(&sel)), 1e-4);
-        // split over the cells (fq_attn_split + fq_attn_combine), with more chunks than some have cells
         let ns = 48usize;
-        let (bp, bml) = (gpu.alloc(nh * ns * hd * 4)?, gpu.alloc(nh * ns * 2 * 4)?);
-        for (name, cl, want) in [("split attention, dense", (0u64, 0u64), attn_cpu(&all)), ("split attention, cell list", (bcells.ptr, bn.ptr), attn_cpu(&sel))] {
-            let split = format!("fq_attn_split_{}", nh / nkv);
-            let sa = [(&bq).into(), (&bkc).into(), (&bvc).into(), Arg::Ptr(cl.0), Arg::Ptr(cl.1), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt()), Arg::I32(0)];
-            gpu.launch(&split, (nkv as u32, ns as u32), 256, &sa)?;
-            gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), Arg::Ptr(cl.0), Arg::Ptr(cl.1), Arg::I32(t as i32), Arg::I32(0)])?;
-            check(name, rel(&gpu.read_f32(bo.ptr, nh * hd)?, &want), 1e-4);
+        let (bp, bml, bo) = (gpu.alloc(t * nh * 8.max(ns) * hd * 4)?, gpu.alloc(t * nh * 8.max(ns) * 2 * 4)?, gpu.alloc(t * nh * hd * 4)?);
+        let pos0 = gpu.upload(as_bytes(&[0i32]))?;
+        let pos_t = gpu.upload(as_bytes(&[t as i32]))?;
+        for (kt, vt) in [(KvType::F16, KvType::F16), (KvType::Q8, KvType::Q8), (KvType::Q6, KvType::Q6), (KvType::Q4, KvType::Q4), (KvType::Q8, KvType::Q4)] {
+            let name = crate::kv::pair_name(kt, vt);
+            let (bkc, bvc) = (gpu.alloc((t + 1) * nkv * kt.row_bytes())?, gpu.alloc((t + 1) * nkv * vt.row_bytes())?);
+            let (kf, vf) = (Arg::I32(kt.id()), Arg::I32(vt.id()));
+            let tail = [Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), (&bfreq).into(), Arg::F32(eps)];
+            let a = [(&bqg).into(), (&bk).into(), (&bv).into(), (&bqn).into(), (&bkn).into(), (&bq).into(), (&bkc).into(), (&bvc).into(), kf, vf, (&pos0).into()];
+            gpu.launch3("fq_attn_prep_b", ((nh + nkv) as u32, t as u32, 1), hd as u32, (hd * 4) as u32, &[&a[..], &tail[..]].concat())?;
+            let a = [
+                Arg::Ptr(bqg.at(t * nh * 2 * hd * 4)),
+                Arg::Ptr(bk.at(t * nkv * hd * 4)),
+                Arg::Ptr(bv.at(t * nkv * hd * 4)),
+                (&bqn).into(),
+                (&bkn).into(),
+                Arg::Ptr(bq.at(t * nh * hd * 4)),
+                (&bkc).into(),
+                (&bvc).into(),
+                kf,
+                vf,
+                (&pos_t).into(),
+            ];
+            gpu.launch3("fq_attn_prep", ((nh + nkv) as u32, 1, 1), hd as u32, (hd * 4) as u32, &[&a[..], &tail[..]].concat())?;
+            // the caches as stored, decoded on the CPU: V (the inputs as given) exactly as the CPU quantizes it, K
+            // (roped on the GPU, ~1e-6 from the CPU's rope, so a value may round to the neighbouring level) within
+            // half a step of the CPU's keys
+            let raw = |b: &flashqwen_cuda::DevBuf, f: KvType| -> Result<Vec<f32>> {
+                let bytes: Vec<u8> = gpu.read(b.ptr, (t + 1) * nkv * f.row_bytes())?;
+                Ok(bytes.chunks(f.row_bytes()).flat_map(|row| kv_decode(f, row)).collect())
+            };
+            let (kc, vc) = (raw(&bkc, kt)?, raw(&bvc, vt)?);
+            let vwant: Vec<f32> = vin.chunks(hd).flat_map(|row| kv_roundtrip(vt, row)).collect();
+            check(&format!("kv cache write, V {}", vt.name()), rel(&vc, &vwant), 1e-7);
+            let half_step = match kt {
+                KvType::F16 => 1e-3,
+                KvType::Q8 => 0.51 / 127.0,
+                KvType::Q6 => 0.51 / 31.0,
+                KvType::Q4 => 0.13,
+            };
+            check(&format!("kv cache write, K {}", kt.name()), rel(&kc, &wk), half_step);
+            if kt == KvType::F16 {
+                check("attn prep: q norm + rope", rel(&gpu.read_f32(bq.ptr, (t + 1) * nh * hd)?, &wq), 1e-5);
+            }
+            // split attention of the last token (written by the single-token prep) over all its cells, a cell
+            // list, and three cells (most chunks empty)
+            let all: Vec<usize> = (0..=t).collect();
+            let sel: Vec<usize> = (0..=t).filter(|c| c % 3 != 1).collect();
+            let few = vec![3usize, 150, 17];
+            for (what, cl) in [("dense", None), ("cell list", Some(&sel)), ("3 cells", Some(&few))] {
+                let ci: Vec<i32> = cl.map(|c| c.iter().map(|&x| x as i32).collect()).unwrap_or_default();
+                let (bcells, bn) = (gpu.upload(as_bytes(&if ci.is_empty() { vec![0i32] } else { ci.clone() }))?, gpu.upload(as_bytes(&[ci.len() as i32]))?);
+                let (cp, np) = if cl.is_some() { (bcells.ptr, bn.ptr) } else { (0, 0) };
+                let q_t = Arg::Ptr(bq.at(t * nh * hd * 4));
+                let sa = [q_t, (&bkc).into(), (&bvc).into(), kf, vf, Arg::Ptr(cp), Arg::Ptr(np), (&bp).into(), (&bml).into(), Arg::I32((t + 1) as i32), Arg::I32(nkv as i32), Arg::F32(scale), Arg::I32(0)];
+                gpu.launch(&format!("fq_attn_split_{g}"), (nkv as u32, ns as u32), 256, &sa)?;
+                let ca = [
+                    (&bp).into(),
+                    (&bml).into(),
+                    Arg::Ptr(bqg.at(t * nh * 2 * hd * 4)),
+                    (&bo).into(),
+                    Arg::I32(nh as i32),
+                    Arg::I32(nkv as i32),
+                    Arg::I32(ns as i32),
+                    Arg::I32(hd as i32),
+                    Arg::Ptr(cp),
+                    Arg::Ptr(np),
+                    Arg::I32((t + 1) as i32),
+                    Arg::I32(0),
+                ];
+                gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &ca)?;
+                let want = attn_cpu(t, cl.map(|c| &c[..]).unwrap_or(&all), &kc, &vc);
+                check(&format!("attention {name}, {what}"), rel(&gpu.read_f32(bo.ptr, nh * hd)?, &want), 1e-4);
+            }
+            // the tensor-core prefill kernel: tokens 0..t, each over its causal prefix (f16 operands)
+            let (nsp, ch) = (8usize, 128usize);
+            let pa = [(&bq).into(), (&bkc).into(), (&bvc).into(), kf, vf, (&pos0).into(), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::I32(nsp as i32), Arg::I32(ch as i32), Arg::F32(scale)];
+            gpu.launch3(&format!("fq_attn_pf_{g}"), (t.div_ceil(64 / g) as u32, nkv as u32, t.div_ceil(ch) as u32), 128, 0, &pa)?;
+            gpu.launch("fq_attn_pf_combine", (nh as u32, t as u32), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), (&pos0).into(), Arg::I32(nh as i32), Arg::I32(nsp as i32), Arg::I32(ch as i32), Arg::I32(hd as i32)])?;
+            let got = gpu.read_f32(bo.ptr, t * nh * hd)?;
+            let want: Vec<f32> = (0..t).flat_map(|y| attn_cpu(y, &(0..=y).collect::<Vec<_>>(), &kc, &vc)).collect();
+            check(&format!("prefill attention {name} (f16 MMA)"), rel(&got, &want), 5e-3);
         }
-        // a few cells only: most chunks empty
-        let few: Vec<i32> = vec![3, 900, 17];
-        let (bfew, bnf) = (gpu.upload(as_bytes(&few))?, gpu.upload(as_bytes(&[few.len() as i32]))?);
-        gpu.launch(&format!("fq_attn_split_{}", nh / nkv), (nkv as u32, ns as u32), 256, &[(&bq).into(), (&bkc).into(), (&bvc).into(), (&bfew).into(), (&bnf).into(), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt()), Arg::I32(0)])?;
-        gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), (&bfew).into(), (&bnf).into(), Arg::I32(t as i32), Arg::I32(0)])?;
-        check("split attention, 3 cells", rel(&gpu.read_f32(bo.ptr, nh * hd)?, &attn_cpu(&[3, 900, 17])), 1e-4);
     }
 
-    // ---- QSA selection: top blocks by score (with ties) plus the tail
-    {
-        let (nblk, topb, bs) = (1500usize, 512usize, 4usize);
+    // ---- QSA selection: top blocks by score (ties in block order) plus the tail, cells in block order
+    for (nblk, topb, bs, coarse) in [(1500usize, 512usize, 4usize, true), (40000, 2048, 4, false)] {
         let rr = nblk * bs + 2; // token rank: two tail cells
-        // quantized scores make ties, a fifth of them zero (rectified)
-        let score: Vec<f32> = (0..nblk).map(|_| ((r.f() * 40.0).round().max(0.0)) / 8.0).collect();
+        // coarse: quantized scores make ties, a fifth of them zero (rectified)
+        let score: Vec<f32> = (0..nblk).map(|_| if coarse { ((r.f() * 40.0).round().max(0.0)) / 8.0 } else { (r.f() * 3.0).max(0.0) }).collect();
         let (bsc, bc, bn, bp) = (up(&score)?, gpu.alloc((topb * bs + bs) * 4)?, gpu.alloc(4)?, gpu.upload(as_bytes(&[rr as i32]))?);
         gpu.launch("fq_qsa_select", (1, 1), 1024, &[(&bsc).into(), (&bp).into(), Arg::I32(topb as i32), Arg::I32(bs as i32), (&bc).into(), (&bn).into()])?;
-        let n = gpu.read_f32(bn.ptr, 1)?[0].to_bits() as usize;
-        let cells: Vec<usize> = gpu.read_f32(bc.ptr, n)?.iter().map(|v| v.to_bits() as usize).collect();
+        let n = gpu.read::<i32>(bn.ptr, 1)?[0] as usize;
+        let cells: Vec<usize> = gpu.read::<i32>(bc.ptr, n)?.iter().map(|&v| v as usize).collect();
         let mut sorted = score.clone();
         sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
         let th = sorted[topb - 1];
-        let blocks: Vec<usize> = cells.iter().filter(|&&c| c < nblk * bs && c % bs == 0).map(|c| c / bs).collect();
-        let ok = n == topb * bs + (rr + 1 - nblk * bs)
-            && blocks.len() == topb
-            && blocks.iter().all(|&b| score[b] >= th)
-            && score.iter().enumerate().filter(|(_, s)| **s > th).all(|(b, _)| blocks.contains(&b))
-            && (nblk * bs..=rr).all(|c| cells.contains(&c));
-        check("QSA top-512 block selection", if ok { 0.0 } else { 1.0 }, 0.0);
+        let mut eq_left = topb - score.iter().filter(|&&s| s > th).count();
+        let mut want = Vec::new();
+        for (b, &s) in score.iter().enumerate() {
+            if s > th || (s == th && eq_left > 0) {
+                eq_left -= (s == th) as usize;
+                want.extend(b * bs..(b + 1) * bs);
+            }
+        }
+        want.extend(nblk * bs..=rr);
+        check(&format!("QSA top-{topb} of {nblk} block selection"), if cells == want { 0.0 } else { 1.0 }, 0.0);
     }
 
     // ---- MoE routing

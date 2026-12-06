@@ -2,6 +2,7 @@
 // token t), and the sequential parts (causal convs, the DeltaNet recurrence) as scans over the tokens. Numerics
 // follow the one-token kernels.
 #include "route.cuh"
+#include "kv.cuh"
 
 __device__ __forceinline__ float b_silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float b_sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -311,7 +312,7 @@ __device__ __forceinline__ float b_rope_at(const float* t, int i, int pos, int n
 // fq_attn_prep over T tokens: grid (n_head + n_kv, T), hd threads; token y at position *posp + y. qg [T][n_head 2
 // hd], kin / vin [T][n_kv hd], qo [T][n_head hd].
 FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
-                              const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc,
+                              const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
                               const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float tb[];
     const int b = blockIdx.x, y = blockIdx.y, i = threadIdx.x, pos = *posp + y;
@@ -325,9 +326,9 @@ FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restr
     if (isq) {
         qo[((size_t)y * n_head + b) * hd + i] = r;
     } else {
-        const size_t c = ((size_t)pos * n_kv + kvh) * hd + i;
-        kc[c] = r;
-        vc[c] = vin[((size_t)y * n_kv + kvh) * hd + i];
+        const size_t row = (size_t)pos * n_kv + kvh;
+        kv_store(kc, kf, row, i, r);
+        kv_store(vc, vf, row, i, vin[((size_t)y * n_kv + kvh) * hd + i]);
     }
 }
 
@@ -344,21 +345,28 @@ FQ_EXTERN void fq_norm_rope_b(const float* __restrict__ x, const float* __restri
     y[o + i] = b_rope_at(tb, i, pos, n_rot, freq);
 }
 
-// The raw indexer keys of T tokens into kraw (grid T, hd threads), then (fq_idx_pool_b) every block they complete
-// pooled as fq_idx_store_pool does it: grid T / bs + 1, block i the i-th block completed in the batch (if any).
-FQ_EXTERN void fq_idx_store_b(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ posp, int hd) {
-    kraw[((size_t)*posp + blockIdx.x) * hd + threadIdx.x] = kr[(size_t)blockIdx.x * hd + threadIdx.x];
+// Every block the T tokens' raw indexer keys kr [T][hd] complete, pooled as fq_idx_store_pool does it (keys of the
+// block from before the chunk come from the ring kraw [bs][hd], slot = position % bs): grid T / bs + 1, block i the
+// i-th block completed in the batch (if any). Then (fq_idx_store_b, grid T, hd threads) the last bs keys go into
+// the ring.
+FQ_EXTERN void fq_idx_store_b(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ posp, int T, int bs, int hd) {
+    const int y = blockIdx.x;
+    if (y < T - bs) return;
+    kraw[(size_t)((*posp + y) % bs) * hd + threadIdx.x] = kr[(size_t)y * hd + threadIdx.x];
 }
 
-FQ_EXTERN void fq_idx_pool_b(const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool, const int* __restrict__ posp, int T,
-                             int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+FQ_EXTERN void fq_idx_pool_b(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
+                             const int* __restrict__ posp, int T, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float tb[];
     const int p0 = *posp, i = threadIdx.x;
     const int first = (p0 + bs) / bs - 1, last = (p0 + T) / bs - 1;  // blocks whose last cell is in p0 .. p0 + T - 1
     const int b = first + blockIdx.x;
     if (b > last) return;
     float m = 0.0f;
-    for (int j = 0; j < bs; ++j) m += kraw[((size_t)b * bs + j) * hd + i];
+    for (int j = 0; j < bs; ++j) {
+        const int p = b * bs + j;
+        m += p >= p0 ? kr[(size_t)(p - p0) * hd + i] : kraw[(size_t)(p % bs) * hd + i];
+    }
     m /= (float)bs;
     const float ss = block_sum(m * m);
     tb[i] = m / sqrtf(ss / hd + eps) * w[i];

@@ -21,7 +21,10 @@ fn argmax(v: &[f32]) -> usize {
 
 fn ctx_arg(args: &[String], default: usize) -> Result<usize> {
     match args.iter().position(|a| a == "--ctx") {
-        Some(i) => args.get(i + 1).context("--ctx needs a value")?.parse().context("--ctx: not a number"),
+        Some(i) => match args.get(i + 1).context("--ctx needs a value")?.as_str() {
+            "auto" => Ok(0),
+            v => v.parse().context("--ctx: not a number or `auto`"),
+        },
         None => Ok(default),
     }
 }
@@ -304,5 +307,114 @@ pub fn pcheck(args: &[String]) -> Result<()> {
     println!("{n} tokens: prefill {:.2} s, steps {:.2} s | last position KL {:.2e}, argmax {} / {} | greedy continuations agree on {same}/{gen_n} tokens", tb, ts, kl(&ls, &lb), argmax(&lb), argmax(&ls));
     println!("  prefill: {}", tok.decode(&gb, false).replace('\n', " "));
     println!("  steps:   {}", tok.decode(&gs, false).replace('\n', " "));
+    Ok(())
+}
+
+/// log-softmax of a logits row in f64 terms: (log-probabilities, argmax)
+fn log_probs(row: &[f32]) -> (Vec<f32>, usize) {
+    let (mut m, mut am) = (f32::NEG_INFINITY, 0);
+    for (i, &v) in row.iter().enumerate() {
+        if v > m {
+            m = v;
+            am = i;
+        }
+    }
+    let lse = m as f64 + row.iter().map(|&v| ((v - m) as f64).exp()).sum::<f64>().ln();
+    (row.iter().map(|&v| (v as f64 - lse) as f32).collect(), am)
+}
+
+/// `kvcheck <model> <text file> [--prompt N] [--formats LIST] [--every K]`: the text's first N tokens (default 16384)
+/// through the batched prefill once per KV cache format (LIST comma-separated, default f16,q8,q6,q4; the first is
+/// the reference): perplexity of the text, and against the reference the KL divergence and top-1 agreement at
+/// every K-th position (default 16), over the positions before 8192 (attention over the whole prefix) and after
+/// (the indexer's selection). A format written `f16!` runs with the other dense attention kernel: against `f16` it
+/// shows the comparison's noise floor.
+pub fn kvcheck(args: &[String]) -> Result<()> {
+    ensure!(args.len() > 2, "usage: kvcheck <model.gguf> <text file> [--prompt N] [--formats f16,q8,q6,q4] [--every K]");
+    let n = num_arg(args, "--prompt", 16384)?;
+    let every = num_arg(args, "--every", 16)?.max(1);
+    let list = args.iter().position(|a| a == "--formats").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "f16,q8,q6,q4".into());
+    let text = std::fs::read_to_string(&args[2]).with_context(|| format!("reading {}", args[2]))?;
+    let split = 8192usize;
+    let mut reference: Vec<(Vec<f32>, usize)> = Vec::new();
+    let mut lines = Vec::new();
+    for (fi, fmt) in list.split(',').enumerate() {
+        // a trailing `!` runs the format with the other attention kernel of the dense prefix (FLASHQWEN_NO_FATTN):
+        // the same math summed in another order, the noise floor of the comparison
+        let (fmt, alt) = match fmt.strip_suffix('!') { Some(f) => (f, true), None => (fmt, false) };
+        // SAFETY: single-threaded here; the engine of the previous format is dropped
+        unsafe {
+            std::env::set_var("FLASHQWEN_KV", fmt);
+            if alt { std::env::set_var("FLASHQWEN_NO_FATTN", "1") } else { std::env::remove_var("FLASHQWEN_NO_FATTN") }
+        }
+        let mut eng = Engine::load(&args[1], n + 16)?;
+        let tok = Tokenizer::from_gguf(eng.model.meta())?;
+        let mut ids = tok.encode(&text, true)?;
+        ensure!(ids.len() > 64, "the text is too short");
+        ids.truncate(n);
+        let t0 = Instant::now();
+        // (nll sum, count) and (kl sum, kl max, top-1 agreements, count) for the two ranges
+        let mut nll = [(0f64, 0usize); 2];
+        let mut cmp = [(0f64, 0f64, 0usize, 0usize); 2];
+        let mut si = 0usize;
+        for (ci, chunk) in ids.chunks(64).enumerate() {
+            let lg = eng.prefill_logits(chunk)?;
+            let nv = lg.len() / chunk.len();
+            for (j, row) in lg.chunks(nv).enumerate() {
+                let p = ci * 64 + j;
+                if p + 1 >= ids.len() {
+                    break;
+                }
+                let r = (p >= split) as usize;
+                let sampled = p % every == 0 && p >= 64;
+                if !sampled {
+                    // next-token NLL only: log-sum-exp of the row
+                    let m = row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+                    let lse = m as f64 + row.iter().map(|&v| ((v - m) as f64).exp()).sum::<f64>().ln();
+                    nll[r].0 += lse - row[ids[p + 1] as usize] as f64;
+                    nll[r].1 += 1;
+                    continue;
+                }
+                let (lp, am) = log_probs(row);
+                nll[r].0 -= lp[ids[p + 1] as usize] as f64;
+                nll[r].1 += 1;
+                if fi == 0 {
+                    reference.push((lp, am));
+                } else {
+                    let (rp, ram) = &reference[si];
+                    let k: f64 = rp.iter().zip(&lp).map(|(&a, &b)| (a as f64).exp() * (a as f64 - b as f64)).sum();
+                    let c = &mut cmp[r];
+                    c.0 += k;
+                    c.1 = c.1.max(k);
+                    c.2 += (am == *ram) as usize;
+                    c.3 += 1;
+                }
+                si += 1;
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let ppl = |x: (f64, usize)| if x.1 == 0 { f64::NAN } else { (x.0 / x.1 as f64).exp() };
+        let both = (nll[0].0 + nll[1].0, nll[0].1 + nll[1].1);
+        let bytes = flashqwen_engine::model::kv_bytes_per_token(&eng.cfg, eng.kv.0, eng.kv.1);
+        let mut line = format!(
+            "{:<7} {:>6} B/pos | ppl {:.4} (<{split}: {:.4}, >={split}: {:.4})",
+            flashqwen_engine::kv::pair_name(eng.kv.0, eng.kv.1) + if alt { "!" } else { "" },
+            bytes,
+            ppl(both),
+            ppl(nll[0]),
+            ppl(nll[1])
+        );
+        if fi > 0 {
+            for (r, name) in [(0, "<"), (1, ">=")] {
+                let c = cmp[r];
+                if c.3 > 0 {
+                    line += &format!(" | {name}{split}: KL mean {:.2e} max {:.2e}, top-1 {}/{}", c.0 / c.3 as f64, c.1, c.2, c.3);
+                }
+            }
+        }
+        line += &format!(" | {} tokens in {secs:.0} s", ids.len());
+        println!("{line}");
+        lines.push(line);
+    }
     Ok(())
 }

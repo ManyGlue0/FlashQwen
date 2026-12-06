@@ -3,6 +3,7 @@
 // 256, G query heads per KV head. Needs sm_80 (f16 m16n8k16 MMA, ldmatrix, cvt.f16x2); the host takes the per-token
 // path (fq_attn_split_G) before that.
 #include "common.cuh"
+#include "kv.cuh"
 
 namespace fa {
 constexpr int HD = 256;  // head size
@@ -44,6 +45,18 @@ __device__ __forceinline__ void st4(uint16_t* tile, int row, int col, float4 v, 
     u.y = pack(v.z * s, v.w * s);
     *reinterpret_cast<uint2*>(tile + sw(row, col)) = u;
 }
+// channels col .. col + 7 of a cache row into a swizzled f16 tile
+__device__ __forceinline__ void st8(uint16_t* tile, int r, int col, const void* cache, int fmt, size_t row) {
+    uint4 u;
+    if (fmt == KV_F16) {
+        u = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(cache) + row * 512 + 2 * col);
+    } else {
+        float o[8];
+        kv_load8(cache, fmt, row, col >> 3, o);
+        u = make_uint4(pack(o[0], o[1]), pack(o[2], o[3]), pack(o[4], o[5]), pack(o[6], o[7]));
+    }
+    *reinterpret_cast<uint4*>(tile + sw(r, col)) = u;
+}
 }  // namespace fa
 
 // Grid (token tiles of 64 / G, n_kv, cell chunks), 128 threads (warp w: query rows 16 w .. 16 w + 15). Tokens
@@ -52,7 +65,7 @@ __device__ __forceinline__ void st4(uint16_t* tile, int row, int col, float4 v, 
 // position: per row (token x, head h) part[((x n_head + h) NS + sp)][256] = sum p v and ml[..] = (max score, sum p)
 // with scores in log2 units (q pre-scaled by scale log2 e). Rows whose position is before the chunk keep (-inf, 0).
 template <int G>
-__device__ __forceinline__ void attn_pf(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
+__device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf,
                                         const int* __restrict__ posp, float* __restrict__ part, float* __restrict__ ml, int T, int n_kv,
                                         int NS, int CH, float scale) {
     using namespace fa;
@@ -81,13 +94,14 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const float
 
     for (int cb = c0; cb < c1; cb += BC) {
         __syncthreads();
-        // the KV tile: 16 cells x 64 float4 of K and of V, 8 + 8 per thread; cells past the last position repeat it
+        // the KV tile: 16 cells x 32 chunks of 8 channels of K and of V, 4 + 4 per thread; cells past the last
+        // position repeat it. f16 caches copy straight in.
 #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int i = tid + 128 * u, r = i >> 6, col = (i & 63) * 4;
-            const size_t off = ((size_t)min(cb + r, pmax) * n_kv + kvh) * HD + col;
-            st4(sK, r, col, *reinterpret_cast<const float4*>(kc + off), 1.0f);
-            st4(sV, r, col, *reinterpret_cast<const float4*>(vc + off), 1.0f);
+        for (int u = 0; u < 4; ++u) {
+            const int i = tid + 128 * u, r = i >> 5, col = (i & 31) * 8;
+            const size_t row = (size_t)min(cb + r, pmax) * n_kv + kvh;
+            st8(sK, r, col, kc, kf, row);
+            st8(sV, r, col, vc, vf, row);
         }
         __syncthreads();
         // S = Q K^T: 16 rows x 16 cells (two n-tiles) per warp
@@ -160,9 +174,10 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const float
 
 #define FQ_ATTN_PF(G)                                                                                                       \
     FQ_EXTERN void __launch_bounds__(128, 2)                                                                                \
-        fq_attn_pf_##G(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc, const int* __restrict__ posp, \
-                       float* __restrict__ part, float* __restrict__ ml, int T, int n_kv, int NS, int CH, float scale) {     \
-        attn_pf<G>(q, kc, vc, posp, part, ml, T, n_kv, NS, CH, scale);                                                     \
+        fq_attn_pf_##G(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf, \
+                       const int* __restrict__ posp, float* __restrict__ part, float* __restrict__ ml, int T, int n_kv, int NS, \
+                       int CH, float scale) {                                                                               \
+        attn_pf<G>(q, kc, vc, kf, vf, posp, part, ml, T, n_kv, NS, CH, scale);                                             \
     }
 FQ_ATTN_PF(1)
 FQ_ATTN_PF(2)

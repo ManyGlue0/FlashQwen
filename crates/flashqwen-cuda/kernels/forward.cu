@@ -1,6 +1,7 @@
 // The Qwen4 decode step, one token at a time, all in f32 (docs/MODEL.md). These are the reference kernels the
 // first milestone validates against llama.cpp: simple, one launch per op. The fused and batched kernels come later.
 #include "route.cuh"
+#include "kv.cuh"
 
 __device__ __forceinline__ float siluf(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -152,10 +153,11 @@ __device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_r
 }
 
 // grid n_head + n_kv blocks of hd threads. Q heads (qg = per head [q hd | gate hd]): rms * q_norm, rope -> qo.
-// KV heads: k rms * k_norm, rope -> kc[pos], v -> vc[pos] (caches [ctx][n_kv][hd]). The position is read from
-// device memory (*posp), as in every kernel of the step: the step is captured once into a CUDA graph.
+// KV heads: k rms * k_norm, rope -> kc[pos], v -> vc[pos] (caches [ctx][n_kv] rows of 256 in formats kf / vf,
+// kv.cuh; hd = 256). The position is read from device memory (*posp), as in every kernel of the step: the step is
+// captured once into a CUDA graph.
 FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
-                            const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc,
+                            const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
                             const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float t[];
     const int b = blockIdx.x, i = threadIdx.x, pos = *posp;
@@ -169,46 +171,9 @@ FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restric
     if (isq) {
         qo[b * hd + i] = r;
     } else {
-        const size_t c = ((size_t)pos * n_kv + kvh) * hd + i;
-        kc[c] = r;
-        vc[c] = vin[kvh * hd + i];
-    }
-}
-
-// Attention of one token: grid n_head, block 256 (hd <= 256). Over cells 0..T-1, or with `cells` set over the
-// *n_cells cells listed there (the QSA selection). scores: scratch [n_head][T or *n_cells].
-// out[h] = softmax(q k * scale) v * sigmoid(gate[h]) (gate from qg).
-FQ_EXTERN void __launch_bounds__(256) fq_attn(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
-                                              const float* __restrict__ qg, const int* __restrict__ cells, const int* __restrict__ n_cells,
-                                              float* __restrict__ scores, float* __restrict__ out, int T, int n_head, int n_kv, int hd, float scale) {
-    const int h = blockIdx.x, kvh = h / (n_head / n_kv), w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    if (cells) T = *n_cells;
-    __shared__ float qs[256];
-    for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[h * hd + i];
-    __syncthreads();
-    float* sc = scores + (size_t)h * T;
-    for (int t = w; t < T; t += nw) {
-        const float* k = kc + ((size_t)(cells ? cells[t] : t) * n_kv + kvh) * hd;
-        float d = 0.0f;
-        for (int i = lane; i < hd; i += 32) d += qs[i] * k[i];
-        d = warp_sum(d);
-        if (lane == 0) sc[t] = d * scale;
-    }
-    __syncthreads();
-    float m = -INFINITY;
-    for (int t = threadIdx.x; t < T; t += blockDim.x) m = fmaxf(m, sc[t]);
-    m = block_max(m);
-    float s = 0.0f;
-    for (int t = threadIdx.x; t < T; t += blockDim.x) {
-        const float p = expf(sc[t] - m);
-        sc[t] = p;
-        s += p;
-    }
-    s = block_sum(s);  // its barriers also publish the sc[] writes
-    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
-        float acc = 0.0f;
-        for (int t = 0; t < T; ++t) acc += sc[t] * vc[((size_t)(cells ? cells[t] : t) * n_kv + kvh) * hd + i];
-        out[h * hd + i] = acc / s * sigm(qg[(size_t)h * 2 * hd + hd + i]);
+        const size_t row = (size_t)pos * n_kv + kvh;
+        kv_store(kc, kf, row, i, r);
+        kv_store(vc, vf, row, i, vin[kvh * hd + i]);
     }
 }
 
@@ -226,16 +191,17 @@ FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict
     y[blockIdx.x * hd + i] = rope_at(t, i, pos, n_rot, freq);
 }
 
-// Store this cell's raw indexer key (kr -> kraw[pos]); when it completes block b = pos / bs, pool the block:
+// Store this cell's raw indexer key (kr -> kraw[pos % bs], a ring of the block's bs keys); when it completes block
+// b = pos / bs, pool the block:
 // rope(rms(mean of its raw keys) * w, pos of the first cell) -> kpool[b]. One block of hd threads.
 FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
                                  const int* __restrict__ posp, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float t[];
     const int i = threadIdx.x, pos = *posp, b = pos / bs;
-    kraw[(size_t)pos * hd + i] = kr[i];  // thread i reads back only element i below: no barrier needed
+    kraw[(size_t)(pos % bs) * hd + i] = kr[i];  // thread i reads back only element i below: no barrier needed
     if ((pos + 1) % bs != 0) return;
     float m = 0.0f;
-    for (int j = 0; j < bs; ++j) m += kraw[((size_t)b * bs + j) * hd + i];
+    for (int j = 0; j < bs; ++j) m += kraw[(size_t)j * hd + i];
     m /= (float)bs;
     const float ss = block_sum(m * m);
     t[i] = m / sqrtf(ss / hd + eps) * w[i];
@@ -271,13 +237,41 @@ FQ_EXTERN void fq_idx_score_b(const float* __restrict__ qi, const float* __restr
     idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y, bs, n_ih, hd, scale);
 }
 
+// Exclusive prefix sum of v over the block (blockDim.x a multiple of 32); `total` gets the sum. sh: 32 ints of shared
+// memory, free again on return.
+__device__ __forceinline__ int block_scan_excl(int v, int* sh, int& total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) sh[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int t = lane < nw ? sh[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, t, o);
+            if (lane >= o) t += y;
+        }
+        sh[lane] = t;
+    }
+    __syncthreads();
+    total = sh[nw - 1];
+    const int r = x - v + (w > 0 ? sh[w - 1] : 0);
+    __syncthreads();
+    return r;
+}
+
 // The cells token r = *posp attends to: with at most `topb` complete blocks (nblk = (r + 1) / bs) every cell 0..r;
-// past that, the cells of its top `topb` complete blocks by score (scores >= 0) plus its tail (cells bs * nblk .. r).
-// One block of 1024 threads; writes cells[] and *n_cells. The k-th largest score is found by bisection on the
-// float bits (non-negative floats order as their bits); ties at it are taken in block order until topb blocks are
-// picked.
+// past that, the cells of its top `topb` complete blocks by score (scores >= 0) in block order, plus its tail (cells
+// bs * nblk .. r). One block of 1024 threads; writes cells[] and *n_cells. The topb-th largest score is found by a
+// radix select on the float bits (non-negative floats order as their bits), 8 bits per pass; ties at it are taken in
+// block order until topb blocks are picked.
 __device__ __forceinline__ void qsa_select(const float* __restrict__ score, int r, int topb, int bs, int* __restrict__ cells, int* __restrict__ n_cells) {
-    __shared__ int cnt, n_gt, n_eq, pos;
+    __shared__ int hist[256], sh[32], sel_d, sel_k;
     const int nblk = (r + 1) / bs;
     if (nblk <= topb) {
         for (int t = threadIdx.x; t <= r; t += blockDim.x) cells[t] = t;
@@ -285,48 +279,71 @@ __device__ __forceinline__ void qsa_select(const float* __restrict__ score, int 
         return;
     }
     const unsigned* sb = reinterpret_cast<const unsigned*>(score);
-    unsigned lo = 0, hi = 0x7f800000u;  // count(>= lo) >= topb > count(>= hi + 1)
-    while (lo < hi) {
-        const unsigned mid = lo + (hi - lo + 1) / 2;
-        if (threadIdx.x == 0) cnt = 0;
+    unsigned prefix = 0, mask = 0;
+    int k = topb;  // rank still to find among the values matching prefix
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (threadIdx.x < 256) hist[threadIdx.x] = 0;
         __syncthreads();
-        int c = 0;
-        for (int b = threadIdx.x; b < nblk; b += blockDim.x) c += sb[b] >= mid;
-        atomicAdd(&cnt, c);
-        __syncthreads();
-        if (cnt >= topb) lo = mid; else hi = mid - 1;
-        __syncthreads();
-    }
-    const unsigned th = lo;
-    if (threadIdx.x == 0) { n_gt = 0; n_eq = 0; }
-    __syncthreads();
-    int c = 0;
-    for (int b = threadIdx.x; b < nblk; b += blockDim.x) c += sb[b] > th;
-    atomicAdd(&n_gt, c);
-    __syncthreads();
-    const int need_eq = topb - n_gt;
-    // strictly greater: any order; equal: the first need_eq in block order (serial, ties are rare except at 0)
-    if (threadIdx.x == 0) pos = 0;
-    __syncthreads();
-    for (int b = threadIdx.x; b < nblk; b += blockDim.x) {
-        if (sb[b] > th) {
-            const int p = atomicAdd(&pos, bs);
-            for (int j = 0; j < bs; ++j) cells[p + j] = b * bs + j;
+        for (int b = threadIdx.x; b < nblk; b += blockDim.x) {
+            const unsigned u = sb[b];
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
         }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int p = pos, e = 0;
-        for (int b = 0; b < nblk && e < need_eq; ++b) {
-            if (sb[b] == th) {
-                for (int j = 0; j < bs; ++j) cells[p + j] = b * bs + j;
-                p += bs;
-                ++e;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            // lane l holds digits 255 - 8 l down to 248 - 8 l: lanes in descending digit order
+            const int lane = threadIdx.x;
+            int c[8], tot = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tot += c[j] = hist[255 - 8 * lane - j];
+            int inc = tot;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, inc, o);
+                if (lane >= o) inc += y;
+            }
+            const int first = __ffs(__ballot_sync(0xffffffffu, inc >= k)) - 1;
+            if (lane == first) {
+                int acc = inc - tot;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (acc + c[j] >= k) {
+                        sel_d = 255 - 8 * lane - j;
+                        sel_k = k - acc;
+                        break;
+                    }
+                    acc += c[j];
+                }
             }
         }
-        for (int t = nblk * bs; t <= r; ++t) cells[p++] = t;
-        *n_cells = p;
+        __syncthreads();
+        prefix |= (unsigned)sel_d << shift;
+        mask |= 255u << shift;
+        k = sel_k;
+        __syncthreads();
     }
+    // prefix: the topb-th largest value; k: how many blocks equal to it are taken (those above it all are)
+    const unsigned th = prefix;
+    const int chunk = (nblk + blockDim.x - 1) / blockDim.x, b0 = min(nblk, (int)threadIdx.x * chunk), b1 = min(nblk, b0 + chunk);
+    int gt = 0, eq = 0;
+    for (int b = b0; b < b1; ++b) {
+        gt += sb[b] > th;
+        eq += sb[b] == th;
+    }
+    int tot;
+    const int eq_before = block_scan_excl(eq, sh, tot);
+    const int take_eq = max(0, min(eq, k - eq_before));
+    int p = block_scan_excl(gt + take_eq, sh, tot) * bs;
+    int e = take_eq;
+    for (int b = b0; b < b1; ++b) {
+        const unsigned u = sb[b];
+        if (u > th || (u == th && e-- > 0)) {
+            for (int j = 0; j < bs; ++j) cells[p + j] = b * bs + j;
+            p += bs;
+        }
+    }
+    const int base = tot * bs, tail0 = nblk * bs;
+    for (int t = tail0 + threadIdx.x; t <= r; t += blockDim.x) cells[base + t - tail0] = t;
+    if (threadIdx.x == 0) *n_cells = base + r + 1 - tail0;
 }
 
 FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, const int* __restrict__ posp, int topb, int bs,

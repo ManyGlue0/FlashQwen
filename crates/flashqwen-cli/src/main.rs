@@ -3,7 +3,8 @@ mod run;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use flashqwen_engine::kv::KvType;
 use flashqwen_core::{Config, Model, Value};
 use flashqwen_cuda::Gpu;
 use flashqwen_cuda::cudarc::driver::{LaunchConfig, PushKernelArg};
@@ -11,6 +12,8 @@ use flashqwen_cuda::cudarc::driver::{LaunchConfig, PushKernelArg};
 /// Engine-wide flags accepted by every command; they are forwarded as the FLASHQWEN_* variables the engine reads.
 const ENGINE_FLAGS: &[(&str, &str)] = &[
     ("--kv", "FLASHQWEN_KV"),
+    ("--k", "FLASHQWEN_KV_K"),
+    ("--v", "FLASHQWEN_KV_V"),
     ("--offload", "FLASHQWEN_OFFLOAD"),
     ("--draft-n", "FLASHQWEN_DRAFT_N"),
     ("--parallel", "FLASHQWEN_PARALLEL"),
@@ -39,10 +42,12 @@ fn main() -> Result<()> {
         if let Some(&(_, var)) = ENGINE_FLAGS.iter().find(|(f, _)| *f == name) {
             let Some(v) = inline.or_else(|| it.next()) else { bail!("{name} needs a value") };
             match var {
-                "FLASHQWEN_KV" => ensure!(
-                    matches!(v.to_ascii_lowercase().as_str(), "q4" | "q5" | "q6" | "q8" | "f16"),
-                    "--kv: expected q4, q5, q6, q8 or f16, got `{v}`"
-                ),
+                "FLASHQWEN_KV" => {
+                    KvType::parse_pair(&v).with_context(|| format!("--kv {v}"))?;
+                }
+                "FLASHQWEN_KV_K" | "FLASHQWEN_KV_V" => {
+                    KvType::parse(&v).with_context(|| format!("{name} {v}"))?;
+                }
                 "FLASHQWEN_OFFLOAD" => {
                     let ok = matches!(v.to_ascii_lowercase().as_str(), "auto" | "off" | "none" | "all") || v.parse::<usize>().is_ok();
                     ensure!(ok, "--offload: expected auto, off, all or a number of layers, got `{v}`");
@@ -87,6 +92,7 @@ fn main() -> Result<()> {
         Some("validate") if args.len() > 2 => run::validate(&args),
         Some("bench") if args.len() > 1 => run::bench(&args),
         Some("pcheck") if args.len() > 1 => run::pcheck(&args),
+        Some("kvcheck") if args.len() > 2 => run::kvcheck(&args),
         Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
         }
@@ -107,9 +113,10 @@ fn main() -> Result<()> {
              \x20 flashqwen pcheck <model.gguf> [--prompt N] [--gen N]   (batched prefill against token-by-token steps)\n\
              \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
              \x20 be in the same folder\n\
-             \x20 planned, accepted but not used yet: --kv q4|q5|q6|q8|f16 (KV cache type of the sparse attention\n\
-             \x20 layers), --offload auto|off|all|N (MoE layers on the CPU), --draft-n N (MTP drafts, 0 to 4) and\n\
-             \x20 --parallel N (1 to 8 streams)\n\
+             \x20 commands that load the model take --kv K or K:V (KV cache of the sparse attention layers: f16, q8,\n\
+             \x20 q6 or q4; default q8), --k K and --v V (keys / values alone)\n\
+             \x20 planned, accepted but not used yet: --offload auto|off|all|N (MoE layers on the CPU), --draft-n N\n\
+             \x20 (MTP drafts, 0 to 4) and --parallel N (1 to 8 streams)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
              \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
              \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | kbench mm [CASE] | --version   (kbench:\n\

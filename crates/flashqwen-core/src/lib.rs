@@ -1,6 +1,7 @@
 //! FlashQwen core: GGUF reader (single and split files), model configuration and tokenizer (host side, no GPU
 //! code).
 
+pub mod chat;
 pub mod codec_tables;
 pub mod codecs;
 pub mod config;

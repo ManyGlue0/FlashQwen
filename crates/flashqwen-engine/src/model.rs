@@ -10,9 +10,13 @@ use anyhow::{Context, Result, bail, ensure};
 use flashqwen_core::{Config, Model, TensorInfo, codecs};
 use flashqwen_cuda::{Arg, DevBuf, Gpu};
 
+use crate::kv::{self, KvType};
 use crate::ops::{self, Mat, Q8};
 
+pub mod generate;
 mod prefill;
+
+pub use generate::Sampling;
 
 /// A hyper-connection mix module: grouped norm weight, down (plus inject rows when fused) and up.
 struct Hc {
@@ -91,7 +95,6 @@ struct Scratch {
     vin: DevBuf,
     qrot: DevBuf,
     att: DevBuf,
-    scores: DevBuf,
     /// split attention: chunks per KV head, partial sums [n_head][attn_ns][head dim] and (max, sum) pairs
     attn_ns: usize,
     attn_part: DevBuf,
@@ -169,6 +172,8 @@ pub struct Engine {
     states: Vec<LayerState>,
     sc: Scratch,
     pub max_ctx: usize,
+    /// KV cache formats (keys, values)
+    pub kv: (KvType, KvType),
     /// tokens processed so far (the sequence)
     pub tokens: Vec<u32>,
     /// (token, position) already in sc.tok / sc.pos from the last step's argmax: feeding that token back skips the
@@ -184,6 +189,8 @@ pub struct Engine {
     pub eager: bool,
     /// Scratch of the batched prefill, allocated on its first use.
     batch: Option<prefill::Batch>,
+    /// The prompt cache's snapshot of the recurrent state (see generate.rs).
+    snap: Option<generate::Snapshot>,
 }
 
 /// Uploads tensors and keeps their buffers alive.
@@ -264,6 +271,41 @@ impl Loader<'_> {
     }
 }
 
+/// KV cache bytes per context position (all sparse attention layers, keys and values).
+pub fn kv_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
+    let n_attn = cfg.is_recurrent.iter().filter(|r| !**r).count();
+    n_attn * cfg.n_head_kv * (k.row_bytes() + v.row_bytes())
+}
+
+/// Device bytes per context position: the KV cache, the indexer's pooled keys and the block scores of a decode step
+/// and of a prefill chunk.
+pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
+    let n_attn = cfg.is_recurrent.iter().filter(|r| !**r).count();
+    kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch())) / cfg.idx_block
+}
+
+/// VRAM left free by `auto_ctx` for everything that does not grow with the context: the decode and prefill scratch,
+/// the CUDA graphs, the prompt cache snapshot and the allocator's slack.
+const AUTO_CTX_RESERVE: usize = 1 << 30;
+
+/// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
+fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType)) -> Result<usize> {
+    let room = gpu.free_vram()?.saturating_sub(AUTO_CTX_RESERVE);
+    let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length) / 4096 * 4096;
+    ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + AUTO_CTX_RESERVE) >> 20);
+    Ok(n)
+}
+
+fn kv_oom(cfg: &Config, max_ctx: usize, (k, v): (KvType, KvType)) -> String {
+    let per = kv_bytes_per_token(cfg, k, v);
+    format!(
+        "no room for the {} KV cache of {max_ctx} positions ({:.1} GiB, {per} bytes per position): use a smaller --ctx or a smaller --kv (q4 takes {} bytes per position)",
+        kv::pair_name(k, v),
+        (per * max_ctx) as f64 / (1u64 << 30) as f64,
+        kv_bytes_per_token(cfg, KvType::Q4, KvType::Q4)
+    )
+}
+
 fn f32buf(gpu: &Gpu, n: usize) -> Result<DevBuf> {
     gpu.alloc(n * 4)
 }
@@ -279,7 +321,8 @@ fn grid(n: usize) -> (u32, u32) {
 }
 
 impl Engine {
-    /// Load the model (every part of a split GGUF) onto GPU 0.
+    /// Load the model (every part of a split GGUF) onto GPU 0 with room for `max_ctx` positions (0: the longest
+    /// context that fits in the free VRAM, see `auto_ctx`).
     pub fn load(path: &str, max_ctx: usize) -> Result<Self> {
         let t0 = Instant::now();
         let model = Model::open(path)?;
@@ -288,7 +331,9 @@ impl Engine {
         ensure!(max_ctx <= cfg.context_length, "--ctx {max_ctx} is above the model's context length {}", cfg.context_length);
         ensure!(cfg.idx_head_dim <= 1024 && cfg.idx_top_k / cfg.idx_block >= 1, "unsupported indexer shape");
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
-        ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
+        ensure!(cfg.head_dim == 256, "attention head size {} (the kernels take 256)", cfg.head_dim);
+        ensure!([1, 2, 4, 8].contains(&(cfg.n_head / cfg.n_head_kv.max(1))), "{} query heads per KV head (the kernels take 1, 2, 4 or 8)", cfg.n_head / cfg.n_head_kv.max(1));
+        let kv = KvType::from_env()?;
         ensure!(cfg.n_expert <= 256 && cfg.n_expert_used <= 32 && cfg.n_embd % 256 == 0, "more than 256 experts or an embedding width not a multiple of 256");
         ensure!(cfg.n_ff_shexp == cfg.n_ff_exp && cfg.n_ff_exp % 32 == 0, "shared expert size {} differs from the experts' {}", cfg.n_ff_shexp, cfg.n_ff_exp);
         let gpu = Gpu::new(0)?;
@@ -373,6 +418,7 @@ impl Engine {
         };
 
         let (d, hcd) = (cfg.n_embd, cfg.hc_dim());
+        let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv)? } else { max_ctx };
         let mut states = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
             states.push(if cfg.is_recurrent[l] {
@@ -381,11 +427,12 @@ impl Engine {
                     s: f32buf(&gpu, cfg.ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim)?,
                 }
             } else {
-                let n = max_ctx * cfg.n_head_kv * cfg.head_dim;
+                let rows = max_ctx * cfg.n_head_kv;
                 LayerState::Attn {
-                    k: f32buf(&gpu, n)?,
-                    v: f32buf(&gpu, n)?,
-                    kraw: f32buf(&gpu, max_ctx * cfg.idx_head_dim)?,
+                    k: gpu.alloc(rows * kv.0.row_bytes()).with_context(|| kv_oom(&cfg, max_ctx, kv))?,
+                    v: gpu.alloc(rows * kv.1.row_bytes()).with_context(|| kv_oom(&cfg, max_ctx, kv))?,
+                    // the raw indexer keys of the block being filled (a ring of idx_block keys)
+                    kraw: f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?,
                     kpool: f32buf(&gpu, max_ctx.div_ceil(cfg.idx_block) * cfg.idx_head_dim)?,
                 }
             });
@@ -418,7 +465,7 @@ impl Engine {
             vin: f32buf(&gpu, cfg.n_head_kv * cfg.head_dim)?,
             qrot: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
             att: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
-            scores: f32buf(&gpu, cfg.n_head * max_ctx.min(cfg.idx_top_k + cfg.idx_block))?,
+            
             attn_ns,
             attn_part: f32buf(&gpu, cfg.n_head * attn_ns * cfg.head_dim)?,
             attn_ml: f32buf(&gpu, cfg.n_head * attn_ns * 2)?,
@@ -450,9 +497,9 @@ impl Engine {
             amax_i: gpu.alloc(AMAX_BLOCKS * 4)?,
             next: gpu.alloc(4)?,
         };
-        eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+        eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -469,6 +516,9 @@ impl Engine {
         }
         self.tokens.clear();
         self.staged = None;
+        if let Some(s) = &mut self.snap {
+            s.forget();
+        }
         Ok(())
     }
 
@@ -811,6 +861,8 @@ impl Engine {
                 (&s.qrot).into(),
                 kc.into(),
                 vc.into(),
+                Arg::I32(self.kv.0.id()),
+                Arg::I32(self.kv.1.id()),
                 pos,
                 Arg::I32(c.n_head as i32),
                 Arg::I32(c.n_head_kv as i32),
@@ -821,7 +873,7 @@ impl Engine {
             ],
         )?;
         let g = c.n_head / c.n_head_kv;
-        if hd == 256 && [1, 2, 4, 8].contains(&g) {
+        {
             // split over the cells (flash decoding), then the merge with the output gate
             let ns = s.attn_ns;
             self.launch(
@@ -832,6 +884,8 @@ impl Engine {
                     (&s.qrot).into(),
                     kc.into(),
                     vc.into(),
+                    Arg::I32(self.kv.0.id()),
+                    Arg::I32(self.kv.1.id()),
                     Arg::Ptr(cells),
                     Arg::Ptr(n_cells),
                     (&s.attn_part).into(),
@@ -861,28 +915,7 @@ impl Engine {
                     Arg::I32(0),
                 ],
             )?;
-            return self.mv(out, s.att.ptr, s.y.ptr);
         }
-        self.launch(
-            "fq_attn",
-            (c.n_head as u32, 1),
-            256,
-            &[
-                (&s.qrot).into(),
-                kc.into(),
-                vc.into(),
-                (&s.qg).into(),
-                Arg::Ptr(cells),
-                Arg::Ptr(n_cells),
-                (&s.scores).into(),
-                (&s.att).into(),
-                Arg::I32(0),
-                Arg::I32(c.n_head as i32),
-                Arg::I32(c.n_head_kv as i32),
-                Arg::I32(hd as i32),
-                Arg::F32(1.0 / (hd as f32).sqrt()),
-            ],
-        )?;
         self.mv(out, s.att.ptr, s.y.ptr)
     }
 

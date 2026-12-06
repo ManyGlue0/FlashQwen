@@ -5,9 +5,10 @@ built for this one model: the Gated DeltaNet layers, Qwen Sparse Attention, the 
 embedding (engram) and the MTP head each get their own fused, specialized kernels.
 
 > **Status: work in progress.** Single-stream generation is correct (it matches llama.cpp as closely as llama.cpp's
-> own batched and single-token runs match each other) and fast on an RTX 3090 with UD-IQ4_XS: **about 4,900 tok/s
-> of prompt processing** (2,048-token prompt; ~3,800 tok/s at 8,192) and **about 165 tok/s of decoding**, steady
-> over thousands of tokens of context. `serve` comes next. Built in the style of
+> own batched and single-token runs match each other) and fast on an RTX 3090 with UD-IQ4_XS: **about 5,000 tok/s
+> of prompt processing** (2,048-token prompt; ~3,750 tok/s at 8,192, ~2,100 at 131,072) and **about 170 tok/s of
+> decoding**, nearly flat with the context (152 tok/s at 128K). Up to ~200K tokens of context fit with the default
+> q8 KV cache, ~320K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` comes next. Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
@@ -28,12 +29,18 @@ flashqwen kbench [CASE] | kbench mm [CASE]                                      
 the batched prefill instead of single steps. `FLASHQWEN_UBATCH` sets the prefill chunk (default 1024 tokens;
 halved automatically while its scratch does not fit).
 
+Every command that loads the model takes `--ctx N` or `--ctx auto` (the longest context that fits in the free
+VRAM) and the KV cache format of the sparse attention layers: `--kv f16|q8|q6|q4` (default q8), `--kv K:V` for
+keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as f16; q4 adds 0.3% perplexity.
+`flashqwen kvcheck <model> <text file> [--prompt N] [--formats f16,q8,q6,q4]` compares the formats on a text (see
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
+
 Planned: `serve` (OpenAI-compatible, with the vision projector).
 
 ## How it is fast
 
 A decoded token reads about 2.7 GB of weights; the RTX 3090's 936 GB/s puts the floor near 3 ms. FlashQwen is at
-about 5.9 ms:
+about 5.85 ms (170 tok/s):
 
 - The step runs as two CUDA graphs (about 750 kernels), with the token position in device memory so the graphs
   never change; the engram rows are gathered on the CPU between the two.
@@ -42,7 +49,8 @@ about 5.9 ms:
 - Fusions: each hyper-connection mix in three kernels; the router computes routing in its last block and quantizes
   the MoE input; the shared expert runs as a ninth slot of the routed-expert kernels; the MoE sum and the pending
   residual combine fold into the next norm; the DeltaNet conv is the input projection's epilogue.
-- Attention is split over the cells (flash decoding), so its cost barely grows with the context.
+- Attention is split over the cells (flash decoding) and, past 8,192 tokens, reads only the indexer's 2,048
+  selected blocks, picked by a parallel radix select, so its cost barely grows with the context.
 - The 10.7 GB engram table is read into RAM in the background after load (`FLASHQWEN_NO_WARM=1` leaves it to
   the OS cache), so its 16 random rows per token come from memory, not disk.
 
@@ -91,6 +99,8 @@ through llama.cpp's chunked tensor-core DeltaNet). The two llama.cpp modes diffe
 
 - [docs/MODEL.md](docs/MODEL.md): the forward pass the kernels implement (hyper-connections, Gated DeltaNet, Qwen
   Sparse Attention, the n-gram engram, MoE, MTP) and the bytes each decoded token reads.
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): speed by context length, and the KV cache formats: memory, context
+  that fits, quality against f16 and speed.
 
 ## License
 
