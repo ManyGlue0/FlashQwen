@@ -1,4 +1,4 @@
-//! Batched prefill: the prompt goes through the model in chunks of up to FLASHQWEN_UBATCH tokens (default 256).
+//! Batched prefill: the prompt goes through the model in chunks of up to FLASHQWEN_UBATCH tokens (default 1024).
 //! Every projection is a matmul over the chunk (kernels/mm.cu: each weight read once per tile of tokens, int8
 //! tensor-core MMAs), the MoE groups the chunk's (token, slot) pairs by expert, and the sequential parts run as scans
 //! over the chunk (kernels/batch.cu: the causal convs, the DeltaNet recurrence) or per token in one launch (QSA
@@ -171,9 +171,9 @@ fn grid(n: usize) -> (u32, u32) {
 }
 
 impl Engine {
-    /// Tokens per prefill chunk: FLASHQWEN_UBATCH (default 512; less when the scratch does not fit).
+    /// Tokens per prefill chunk: FLASHQWEN_UBATCH (default 1024; less when the scratch does not fit).
     fn ubatch() -> usize {
-        std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(512)
+        std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(1024)
     }
 
     /// Whether the batched path covers this model's shapes and formats (otherwise prefill steps token by token).

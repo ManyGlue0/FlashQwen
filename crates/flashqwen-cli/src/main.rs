@@ -99,17 +99,21 @@ fn main() -> Result<()> {
              usage:\n\
              \x20 flashqwen serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY]   (planned)\n\
              \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N]   (greedy; special tokens parsed)\n\
-             \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME] [--no-trace]   (logits and traced tensors\n\
-             \x20   against a tools/refdump dump; --show prints the per-position error of tensors named NAME*)\n\
-             \x20 flashqwen bench <model.gguf> [--ctx N] [--gen N] [--profile]   (decode speed; --profile times every kernel)\n\
+             \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME] [--no-trace] [--batch]   (logits and\n\
+             \x20   traced tensors against a tools/refdump dump; --show prints the per-position error of tensors named\n\
+             \x20   NAME*; --batch runs the tokens through the batched prefill)\n\
+             \x20 flashqwen bench <model.gguf> [--ctx N] [--prompt N] [--gen N] [--profile]   (prefill speed over an\n\
+             \x20   N-token prompt, then decode speed; --profile times every kernel of a few decode steps)\n\
+             \x20 flashqwen pcheck <model.gguf> [--prompt N] [--gen N]   (batched prefill against token-by-token steps)\n\
              \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
              \x20 be in the same folder\n\
-             \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type of the sparse\n\
-             \x20 attention layers), --offload auto|off|all|N (MoE layers run on the CPU when the GPU is too\n\
-             \x20 small), --draft-n N (MTP tokens drafted per step, 0 to 4) and --parallel N (1 to 8 streams)\n\
+             \x20 planned, accepted but not used yet: --kv q4|q5|q6|q8|f16 (KV cache type of the sparse attention\n\
+             \x20 layers), --offload auto|off|all|N (MoE layers on the CPU), --draft-n N (MTP drafts, 0 to 4) and\n\
+             \x20 --parallel N (1 to 8 streams)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
              \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
-             \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | --version   (kbench: matvec kernel timings)\n\
+             \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | kbench mm [CASE] | --version   (kbench:\n\
+             \x20   matvec kernel timings; kbench mm: the batched prefill matmuls)\n\
              \x20 inspect --all prints long metadata arrays in full; --part reads one file of a split model alone",
             env!("CARGO_PKG_VERSION")
         ),

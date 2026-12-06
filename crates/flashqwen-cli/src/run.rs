@@ -112,8 +112,9 @@ pub fn bench(args: &[String]) -> Result<()> {
     let ids = if prompt_n > 0 { long_prompt(&tok, prompt_n)? } else { tok.encode("The three largest moons of Jupiter are", true)? };
     ensure!(ids.len() + gen_n + 8 <= eng.max_ctx, "--prompt / --gen too large for the context");
     if prompt_n > 0 {
-        // a first run allocates the batch scratch and warms the kernels; the timed one starts from an empty sequence
-        eng.prefill(&ids[..ids.len().min(64)])?;
+        // a first run over the same prompt allocates the batch scratch at its final size and warms the kernels; the
+        // timed one starts from an empty sequence
+        eng.prefill(&ids)?;
         eng.reset()?;
     }
     let t0 = Instant::now();
