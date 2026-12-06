@@ -89,12 +89,15 @@ __device__ __forceinline__ float fval(const void* row, int fmt, int i) {
     return fmt == 1 ? cdc::h2f(v) : bf2f(v);
 }
 
+// Row `row` of W (rows `ld` values apart, K by default) against x: this lane's partial sum.
 template <int FM>
-__device__ __forceinline__ float mvf_dot(const uint8_t* __restrict__ w, const float* __restrict__ x, size_t row, int K, int lane) {
+__device__ __forceinline__ float mvf_dot(const uint8_t* __restrict__ w, const float* __restrict__ x, size_t row, int K, int lane, int ld = 0) {
     constexpr int ES = FM == 0 ? 4 : 2;
-    const uint8_t* r = w + row * (size_t)K * ES;
+    const uint8_t* r = w + row * (size_t)(ld ? ld : K) * ES;
     float acc = 0.0f;
     if (K % 128 == 0) {  // 4 values per lane and step (16-byte loads for F32, 8-byte for the halves)
+        // unrolled: the loads of several steps in flight at once (one at a time is latency bound)
+#pragma unroll 8
         for (int i = 4 * lane; i < K; i += 128) {
             const float4 xv = *reinterpret_cast<const float4*>(x + i);
             float a, b, c, d;
@@ -129,13 +132,15 @@ FQ_EXTERN void __launch_bounds__(256) fq_mv_f(const uint8_t* __restrict__ w, int
     if (lane == 0) y[row] = add ? y[row] + acc : acc;
 }
 
-// The MoE router: y = W x for an F32 W [N][K] (a warp per row, 8 rows per block) and, by the first K / 256 blocks,
-// x quantized to q8_1 (xq, xd) as fq_quant_q8_1 for the expert projections (K a multiple of 256). The last block
-// to finish (counted in *done, zero between launches) routes over the first n_expert logits (moe_route_block).
-FQ_EXTERN void __launch_bounds__(256) fq_router(const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int N, int K,
+// The MoE router, 256 threads: y = W x for an F32 W [N][K] (two warps per row, each half of K: 4 rows per block)
+// and, by the first K / 256 blocks, x quantized to q8_1 (xq, xd) as fq_quant_q8_1 for the expert projections (K a
+// multiple of 256).
+// The last block to finish (counted in *done, zero between launches) routes over the first n_expert logits
+// (moe_route_warp).
+FQ_EXTERN void __launch_bounds__(256) fq_router(const uint8_t* __restrict__ wt, const float* __restrict__ x, float* __restrict__ y, int N, int K,
                                                 int8_t* __restrict__ xq, float* __restrict__ xd, int* __restrict__ ids, float* __restrict__ wts,
                                                 int n_expert, int n_used, unsigned* __restrict__ done) {
-    const int i = blockIdx.x * 256 + threadIdx.x, row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 256 + threadIdx.x, w = threadIdx.x >> 5, row = blockIdx.x * 4 + (w >> 1), lane = threadIdx.x & 31;
     if (i < K) {
         const float v = x[i];
         const float amax = warp_max(fabsf(v));
@@ -143,10 +148,12 @@ FQ_EXTERN void __launch_bounds__(256) fq_router(const uint8_t* __restrict__ w, c
         xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
         if (lane == 0) xd[i >> 5] = d;
     }
-    if (row < N) {
-        const float acc = warp_sum(mvf_dot<0>(w, x, row, K, lane));
-        if (lane == 0) y[row] = acc;
-    }
+    __shared__ float half[4];
+    // the second warp of a row takes the second half of K (a row of K / 2 values, from W + K / 2 floats)
+    const float acc = row < N ? warp_sum(mvf_dot<0>(wt + (w & 1) * (K / 2) * 4, x + (w & 1) * (K / 2), row, K / 2, lane, K)) : 0.0f;
+    if (lane == 0 && (w & 1)) half[w >> 1] = acc;
+    __syncthreads();
+    if (lane == 0 && !(w & 1) && row < N) y[row] = acc + half[w >> 1];
     __shared__ bool last;
     __threadfence();
     __syncthreads();
@@ -154,7 +161,7 @@ FQ_EXTERN void __launch_bounds__(256) fq_router(const uint8_t* __restrict__ w, c
     __syncthreads();
     if (!last) return;
     if (threadIdx.x == 0) *done = 0;
-    moe_route_block(y, ids, wts, n_expert, n_used);
+    if (threadIdx.x < 32) moe_route_warp(y, ids, wts, n_expert, n_used);
 }
 
 // out[b][:] = dequant(W[rows[b]]) for any format, K values per row; grid = number of rows.

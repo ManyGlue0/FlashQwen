@@ -320,9 +320,9 @@ FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ s
 
 // ---- MoE -----------------------------------------------------------------------------------------------------
 
-// One block of n_expert threads (<= 1024, a multiple of 32): the routing of moe_route_block (route.cuh).
+// One warp: the routing of moe_route_warp (route.cuh).
 FQ_EXTERN void fq_moe_route(const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
-    moe_route_block(logits, ids, wts, n_expert, n_used);
+    if (threadIdx.x < 32) moe_route_warp(logits, ids, wts, n_expert, n_used);
 }
 
 // eg = [S][gate FF | up FF]: silu(gate) * up of slot s quantized to q8_1 at xq + s FF (FF a multiple of 32; the

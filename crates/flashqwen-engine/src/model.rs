@@ -282,7 +282,7 @@ impl Engine {
         ensure!(cfg.idx_head_dim <= 1024 && cfg.idx_top_k / cfg.idx_block >= 1, "unsupported indexer shape");
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
         ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
-        ensure!(cfg.n_expert <= 256 && cfg.n_expert_used <= 64 && cfg.n_embd % 256 == 0, "more than 256 experts or an embedding width not a multiple of 256");
+        ensure!(cfg.n_expert <= 256 && cfg.n_expert_used <= 32 && cfg.n_embd % 256 == 0, "more than 256 experts or an embedding width not a multiple of 256");
         ensure!(cfg.n_ff_shexp == cfg.n_ff_exp && cfg.n_ff_exp % 32 == 0, "shared expert size {} differs from the experts' {}", cfg.n_ff_shexp, cfg.n_ff_exp);
         let gpu = Gpu::new(0)?;
         let mut ld = Loader { gpu: &gpu, model: &model, bufs: Vec::new(), bytes: 0 };
@@ -842,7 +842,7 @@ impl Engine {
         let r = &m.router;
         self.launch(
             "fq_router",
-            (r.n.div_ceil(8).max(d.div_ceil(256)) as u32, 1),
+            (r.n.div_ceil(4).max(d.div_ceil(256)) as u32, 1),
             256,
             &[
                 Arg::Ptr(r.ptr),
