@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["tools/hfget"]
+members = ["crates/flashqwen-core", "crates/flashqwen-cuda", "crates/flashqwen-cli", "tools/hfget"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,9 @@ repository = "https://github.com/ManyGlue0/FlashQwen"
 
 [workspace.dependencies]
 anyhow = "1.0.104"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
+half = "2.7.1"
+memmap2 = "0.9.12"
 
 [profile.release]
 debug = "line-tables-only"

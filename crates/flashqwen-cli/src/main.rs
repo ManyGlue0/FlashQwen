@@ -1,0 +1,242 @@
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use anyhow::{Result, bail, ensure};
+use flashqwen_core::{Model, Value};
+use flashqwen_cuda::Gpu;
+use flashqwen_cuda::cudarc::driver::{LaunchConfig, PushKernelArg};
+
+/// Engine-wide flags accepted by every command; they are forwarded as the FLASHQWEN_* variables the engine reads.
+const ENGINE_FLAGS: &[(&str, &str)] = &[
+    ("--kv", "FLASHQWEN_KV"),
+    ("--offload", "FLASHQWEN_OFFLOAD"),
+    ("--draft-n", "FLASHQWEN_DRAFT_N"),
+    ("--parallel", "FLASHQWEN_PARALLEL"),
+];
+
+fn main() -> Result<()> {
+    let mut args: Vec<String> = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(v.to_owned())),
+            _ => (a.clone(), None),
+        };
+        if let Some(&(_, var)) = ENGINE_FLAGS.iter().find(|(f, _)| *f == name) {
+            let Some(v) = inline.or_else(|| it.next()) else { bail!("{name} needs a value") };
+            match var {
+                "FLASHQWEN_KV" => ensure!(
+                    matches!(v.to_ascii_lowercase().as_str(), "q4" | "q5" | "q6" | "q8" | "f16"),
+                    "--kv: expected q4, q5, q6, q8 or f16, got `{v}`"
+                ),
+                "FLASHQWEN_OFFLOAD" => {
+                    let ok = matches!(v.to_ascii_lowercase().as_str(), "auto" | "off" | "none" | "all") || v.parse::<usize>().is_ok();
+                    ensure!(ok, "--offload: expected auto, off, all or a number of layers, got `{v}`");
+                }
+                "FLASHQWEN_DRAFT_N" => ensure!(matches!(v.parse::<usize>(), Ok(0..=4)), "--draft-n: expected 0 to 4, got `{v}`"),
+                "FLASHQWEN_PARALLEL" => ensure!(matches!(v.parse::<usize>(), Ok(1..=8)), "--parallel: expected 1 to 8 streams, got `{v}`"),
+                _ => {}
+            }
+            // SAFETY: single-threaded at this point, before any engine or server thread starts
+            unsafe { std::env::set_var(var, v) };
+        } else {
+            args.push(a);
+        }
+    }
+    match args.first().map(String::as_str) {
+        Some("smoke") => smoke(),
+        Some("vraminfo") => {
+            let gpu = Gpu::new(0)?;
+            let (free, total) = flashqwen_cuda::cudarc::driver::result::mem_get_info()?;
+            println!("{}: {} MiB total, CUDA reports {} MiB free, usable (with NVML) {} MiB", gpu.info.name, total >> 20, free >> 20, gpu.free_vram()? >> 20);
+            Ok(())
+        }
+        Some("inspect") if args.len() > 1 => inspect(&args[1], args.iter().any(|a| a == "--all")),
+        Some(cmd @ ("generate" | "bench" | "serve" | "tokenize" | "validate")) => {
+            bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
+        }
+        Some("--version" | "-V" | "version") => {
+            println!("flashqwen {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => bail!(
+            "FlashQwen {} - Qwen4-35B-A3B inference on NVIDIA GPUs\n\n\
+             usage:\n\
+             \x20 flashqwen serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY]   (planned)\n\
+             \x20 flashqwen generate <model.gguf> <prompt> [max_tokens]                                           (planned)\n\
+             \x20 flashqwen bench <model.gguf> [--ctx N] [--fill 0,8k,32k] [--gen N]                             (planned)\n\
+             \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
+             \x20 be in the same folder\n\
+             \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type of the sparse\n\
+             \x20 attention layers), --offload auto|off|all|N (MoE layers run on the CPU when the GPU is too\n\
+             \x20 small), --draft-n N (MTP tokens drafted per step, 0 to 4) and --parallel N (1 to 8 streams)\n\
+             \x20 flashqwen inspect <model.gguf> [--all] | vraminfo | smoke | --version",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+/// Model files, metadata and tensor layout: what the engine has to implement.
+fn inspect(path: &str, all: bool) -> Result<()> {
+    let t = Instant::now();
+    let m = Model::open(path)?;
+    let g = m.meta();
+    println!(
+        "opened {} part(s) in {:.0} ms: {} tensors, {} metadata keys",
+        m.shards.len(),
+        t.elapsed().as_secs_f64() * 1e3,
+        m.n_tensors(),
+        g.kv.len()
+    );
+    for (i, (p, s)) in m.paths.iter().zip(&m.shards).enumerate() {
+        let bytes: usize = s.tensors.iter().map(|t| t.n_bytes).sum();
+        println!("  part {}: {} ({} tensors, {})", i + 1, p.display(), s.tensors.len(), gib(bytes));
+    }
+
+    // metadata, long arrays (vocabulary, merges) summarized
+    let mut keys: Vec<&String> = g.kv.keys().collect();
+    keys.sort();
+    println!("\nmetadata:");
+    for k in keys {
+        let v = &g.kv[k];
+        let shown = match v {
+            Value::Arr(a) if a.len() > 16 && !all => format!("[{} values]", a.len()),
+            Value::Str(s) if s.len() > 120 && !all => format!("{:?}... ({} chars)", &s[..s.char_indices().nth(100).map_or(s.len(), |c| c.0)], s.len()),
+            _ => fmt_value(v),
+        };
+        println!("  {k} = {shown}");
+    }
+
+    // storage by type
+    let mut by_type: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for ti in m.tensors() {
+        let e = by_type.entry(ti.ty.name()).or_default();
+        e.0 += 1;
+        e.1 += ti.n_bytes;
+    }
+    println!("\ntensor types:");
+    for (ty, (n, bytes)) in &by_type {
+        println!("  {ty:>8}: {n:>5} tensors, {}", gib(*bytes));
+    }
+
+    // layer kinds: blocks grouped by the set of tensors they hold
+    let mut layers: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut other = Vec::new();
+    for ti in m.tensors() {
+        match ti.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+            Some((n, rest)) if n.parse::<usize>().is_ok() => layers.entry(n.parse().unwrap()).or_default().push(rest.to_owned()),
+            _ => other.push(ti),
+        }
+    }
+    let mut kinds: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+    for (l, mut names) in layers {
+        names.sort();
+        match kinds.iter_mut().find(|(k, _)| *k == names) {
+            Some((_, ls)) => ls.push(l),
+            None => kinds.push((names, vec![l])),
+        }
+    }
+    println!("\nnon-layer tensors:");
+    for ti in other {
+        println!("  {:<40} {:>8} {:?} {} (part {})", ti.name, ti.ty.name(), ti.dims, gib(ti.n_bytes), m.shard_of(&ti.name).unwrap() + 1);
+    }
+    for (names, ls) in &kinds {
+        println!("\nlayers {}:", ranges(ls));
+        let l0 = ls[0];
+        for n in names {
+            let ti = m.tensor(&format!("blk.{l0}.{n}")).unwrap();
+            println!("  {:<36} {:>8} {:?} {}", n, ti.ty.name(), ti.dims, gib(ti.n_bytes));
+        }
+    }
+    Ok(())
+}
+
+fn fmt_value(v: &Value) -> String {
+    match v {
+        Value::Str(s) => format!("{s:?}"),
+        Value::Arr(a) => format!("[{}]", a.iter().map(fmt_value).collect::<Vec<_>>().join(", ")),
+        Value::F32(x) => format!("{x}"),
+        Value::F64(x) => format!("{x}"),
+        Value::Bool(b) => format!("{b}"),
+        Value::I8(x) => format!("{x}"),
+        Value::I16(x) => format!("{x}"),
+        Value::I32(x) => format!("{x}"),
+        Value::I64(x) => format!("{x}"),
+        other => other.as_u64().map_or_else(|| format!("{other:?}"), |x| x.to_string()),
+    }
+}
+
+/// [0, 1, 2, 4, 5] -> "0-2, 4-5"
+fn ranges(v: &[usize]) -> String {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+            j += 1;
+        }
+        out.push(if i == j { v[i].to_string() } else { format!("{}-{}", v[i], v[j]) });
+        i = j + 1;
+    }
+    out.join(", ")
+}
+
+fn gib(b: usize) -> String {
+    if b >= 1 << 30 {
+        format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)
+    } else if b >= 1 << 20 {
+        format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{:.1} KiB", b as f64 / 1024.0)
+    }
+}
+
+/// Device info, a correctness check on a trivial kernel, and the achievable DRAM read bandwidth (decode roofline).
+fn smoke() -> Result<()> {
+    let gpu = Gpu::new(0)?;
+    let i = &gpu.info;
+    println!(
+        "GPU 0: {} | sm_{}{} | {} SMs | {:.1} GiB | L2 {} MiB",
+        i.name,
+        i.compute_capability.0,
+        i.compute_capability.1,
+        i.sm_count,
+        i.total_mem as f64 / (1u64 << 30) as f64,
+        i.l2_bytes >> 20
+    );
+
+    let n = 1usize << 20;
+    let x: Vec<f32> = (0..n).map(|k| k as f32 * 0.5).collect();
+    let y: Vec<f32> = (0..n).map(|k| 1.0 - k as f32).collect();
+    let dx = gpu.stream.clone_htod(&x)?;
+    let mut dy = gpu.stream.clone_htod(&y)?;
+    let f = gpu.func("fq_axpy_f32")?;
+    let (a, n64) = (2.0f32, n as u64);
+    let mut l = gpu.stream.launch_builder(&f);
+    l.arg(&a).arg(&dx).arg(&mut dy).arg(&n64);
+    unsafe { l.launch(LaunchConfig::for_num_elems(n as u32)) }?;
+    let out = gpu.stream.clone_dtoh(&dy)?;
+    let bad = (0..n).filter(|&k| (out[k] - (a * x[k] + y[k])).abs() > 1e-3).count();
+    ensure!(bad == 0, "axpy mismatch in {bad} elements");
+    println!("axpy: OK");
+
+    // read bandwidth: 2 GiB buffer, best of several passes
+    let bytes = 2usize << 30;
+    let words = (bytes / 16) as u64;
+    let src = gpu.stream.alloc_zeros::<u8>(bytes)?;
+    let sink = gpu.stream.alloc_zeros::<u32>(4096)?;
+    let rb = gpu.func("fq_read_bw")?;
+    let cfg = LaunchConfig { grid_dim: (i.sm_count as u32 * 8, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 };
+    let mut best = f64::MAX;
+    for _ in 0..6 {
+        gpu.stream.synchronize()?;
+        let t = Instant::now();
+        let mut l = gpu.stream.launch_builder(&rb);
+        l.arg(&src).arg(&words).arg(&sink);
+        unsafe { l.launch(cfg) }?;
+        gpu.stream.synchronize()?;
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    println!("DRAM read bandwidth: {:.0} GB/s (decode roofline)", bytes as f64 / best / 1e9);
+    Ok(())
+}

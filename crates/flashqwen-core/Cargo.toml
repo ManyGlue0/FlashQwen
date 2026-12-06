@@ -1,0 +1,11 @@
+[package]
+name = "flashqwen-core"
+description = "FlashQwen core: GGUF reader (split files included), model config, tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+memmap2.workspace = true

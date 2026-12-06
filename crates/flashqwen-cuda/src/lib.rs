@@ -1,0 +1,194 @@
+//! CUDA layer for FlashQwen: device context, the embedded kernel module, raw device buffers and launches.
+//!
+//! The engine runs everything on one stream and later captures the token step into a CUDA graph, so buffers are
+//! addressed by raw device pointers and cudarc's per-buffer event tracking is disabled.
+
+mod nvml;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use cudarc::driver::sys::CUdevice_attribute as Attr;
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+
+pub use cudarc;
+
+/// Every kernel in `kernels/*.cu`, compiled by build.rs into one fatbin.
+static KERNELS_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flashqwen_kernels.fatbin"));
+
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub ordinal: usize,
+    pub name: String,
+    pub compute_capability: (i32, i32),
+    pub total_mem: usize,
+    pub sm_count: i32,
+    pub l2_bytes: i32,
+}
+
+/// One kernel argument.
+#[derive(Clone, Copy, Debug)]
+pub enum Arg {
+    Ptr(u64),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+}
+
+impl From<&DevBuf> for Arg {
+    fn from(b: &DevBuf) -> Self {
+        Arg::Ptr(b.ptr)
+    }
+}
+
+/// A device allocation addressed by raw pointer.
+pub struct DevBuf {
+    _slice: CudaSlice<u8>,
+    pub ptr: u64,
+    pub bytes: usize,
+}
+
+impl DevBuf {
+    /// Pointer `off` bytes into the buffer.
+    pub fn at(&self, off: usize) -> u64 {
+        debug_assert!(off <= self.bytes);
+        self.ptr + off as u64
+    }
+}
+
+/// One GPU: context, main stream, the loaded kernel module and its functions.
+pub struct Gpu {
+    pub ctx: Arc<CudaContext>,
+    pub stream: Arc<CudaStream>,
+    pub module: Arc<CudaModule>,
+    pub info: DeviceInfo,
+    funcs: std::sync::Mutex<HashMap<String, CudaFunction>>,
+}
+
+impl Gpu {
+    pub fn new(ordinal: usize) -> Result<Self> {
+        let ctx = CudaContext::new(ordinal).context("creating CUDA context (is an NVIDIA driver installed?)")?;
+        // single stream + graph capture: cudarc's cross-stream event bookkeeping is unnecessary overhead
+        unsafe { ctx.disable_event_tracking() };
+        let attr = |a| ctx.attribute(a).map_err(anyhow::Error::from);
+        let info = DeviceInfo {
+            ordinal,
+            name: ctx.name()?,
+            compute_capability: (
+                attr(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+                attr(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+            ),
+            total_mem: ctx.total_mem()?,
+            sm_count: attr(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+            l2_bytes: attr(Attr::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?,
+        };
+        let (major, minor) = info.compute_capability;
+        anyhow::ensure!(
+            (major, minor) >= (7, 5),
+            "{} has compute capability {major}.{minor}; FlashQwen needs 7.5 or newer (Turing / RTX 20xx and later)",
+            info.name
+        );
+        let module = ctx
+            .load_module(Ptx::from_binary(KERNELS_FATBIN.to_vec()))
+            .context("loading kernel fatbin: this build may not include your GPU architecture (see FLASHQWEN_CUDA_ARCHS)")?;
+        // a real stream: the legacy default stream cannot be captured into a CUDA graph
+        let stream = ctx.new_stream()?;
+        Ok(Self { ctx, stream, module, info, funcs: Default::default() })
+    }
+
+    /// Free VRAM that can really be used: the smaller of CUDA's figure and NVML's device-wide one (on Windows CUDA
+    /// counts other processes' memory as available because the driver can page it out to system RAM).
+    pub fn free_vram(&self) -> Result<usize> {
+        let (cu_free, _) = cudarc::driver::result::mem_get_info()?;
+        let mut buf = [0 as std::ffi::c_char; 32];
+        let r = unsafe { cudarc::driver::sys::cuDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as i32, self.ctx.cu_device()) };
+        let pci = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+        let nv_free = if r == cudarc::driver::sys::CUresult::CUDA_SUCCESS { nvml::free_bytes(&pci) } else { None };
+        Ok(nv_free.map_or(cu_free, |n| cu_free.min(n as usize)))
+    }
+
+    pub fn func(&self, name: &str) -> Result<CudaFunction> {
+        let mut f = self.funcs.lock().unwrap();
+        if let Some(k) = f.get(name) {
+            return Ok(k.clone());
+        }
+        let k = self.module.load_function(name).with_context(|| format!("kernel `{name}` not found"))?;
+        f.insert(name.to_owned(), k.clone());
+        Ok(k)
+    }
+
+    /// Allocate `bytes` of zeroed device memory.
+    pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
+        let slice = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
+        let ptr = raw_ptr(&slice, &self.stream);
+        Ok(DevBuf { ptr, bytes, _slice: slice })
+    }
+
+    /// Upload host bytes into a new device buffer.
+    pub fn upload(&self, data: &[u8]) -> Result<DevBuf> {
+        let slice = self.stream.clone_htod(data)?;
+        let ptr = raw_ptr(&slice, &self.stream);
+        Ok(DevBuf { ptr, bytes: data.len(), _slice: slice })
+    }
+
+    pub fn upload_f32(&self, data: &[f32]) -> Result<DevBuf> {
+        self.upload(as_bytes(data))
+    }
+
+    /// Copy host bytes into an existing device location.
+    pub fn write(&self, dst: u64, data: &[u8]) -> Result<()> {
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, data, self.stream.cu_stream()) }?;
+        Ok(())
+    }
+
+    /// Copy `n` f32 values from device to host (synchronizes the stream).
+    pub fn read_f32(&self, src: u64, n: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; n];
+        unsafe {
+            cudarc::driver::result::memcpy_dtoh_async(
+                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4),
+                src,
+                self.stream.cu_stream(),
+            )
+        }?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        Ok(self.stream.synchronize()?)
+    }
+
+    /// Launch kernel `name` with a 1-D/2-D grid.
+    pub fn launch(&self, name: &str, grid: (u32, u32), block: u32, args: &[Arg]) -> Result<()> {
+        self.launch3(name, (grid.0, grid.1, 1), block, 0, args)
+    }
+
+    /// Launch with a 3-D grid and dynamic shared memory.
+    pub fn launch3(&self, name: &str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
+        let f = self.func(name)?;
+        let mut l = self.stream.launch_builder(&f);
+        for a in args {
+            match a {
+                Arg::Ptr(p) => l.arg(p),
+                Arg::I32(v) => l.arg(v),
+                Arg::I64(v) => l.arg(v),
+                Arg::F32(v) => l.arg(v),
+            };
+        }
+        let cfg = LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: smem };
+        unsafe { l.launch(cfg) }.with_context(|| format!("launching {name}"))?;
+        Ok(())
+    }
+}
+
+fn raw_ptr(slice: &CudaSlice<u8>, stream: &CudaStream) -> u64 {
+    let (ptr, _guard) = slice.device_ptr(stream);
+    ptr
+}
+
+pub fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}

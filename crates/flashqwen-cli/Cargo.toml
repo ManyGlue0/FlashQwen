@@ -1,0 +1,16 @@
+[package]
+name = "flashqwen-cli"
+description = "FlashQwen command line: generate, bench, serve, inspect, smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "flashqwen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+flashqwen-core = { path = "../flashqwen-core" }
+flashqwen-cuda = { path = "../flashqwen-cuda" }
