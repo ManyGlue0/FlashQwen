@@ -147,6 +147,8 @@ pub struct Engine {
     layers: Vec<Layer>,
     engram: Option<Engram>,
     ple_state: Option<DevBuf>,
+    /// RoPE frequencies theta_scale^p (p < n_rot / 2) as ggml computes them in f32
+    rope_freq: DevBuf,
     states: Vec<LayerState>,
     sc: Scratch,
     pub max_ctx: usize,
@@ -242,6 +244,12 @@ impl Loader<'_> {
 
 fn f32buf(gpu: &Gpu, n: usize) -> Result<DevBuf> {
     gpu.alloc(n * 4)
+}
+
+/// RoPE frequencies as ggml computes them: theta_scale = base^(-2 / n_rot), then theta_scale^p, in f32.
+pub fn rope_freqs(base: f32, n_rot: usize) -> Vec<f32> {
+    let ts = base.powf(-2.0 / n_rot as f32);
+    (0..n_rot / 2).map(|p| ts.powf(p as f32)).collect()
 }
 
 fn grid(n: usize) -> (u32, u32) {
@@ -411,7 +419,8 @@ impl Engine {
             next: gpu.alloc(4)?,
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, states, sc, max_ctx, tokens: Vec::new(), trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
+        let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, tokens: Vec::new(), trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -657,7 +666,7 @@ impl Engine {
 
         // QSA: store the raw indexer key and pool the block this cell completes; score the complete blocks and
         // select the cells (every cell while at most `topb` blocks are visible)
-        let rope = [Arg::I32(c.n_rot as i32), Arg::F32(c.rope_base), Arg::F32(c.rms_eps)];
+        let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
         let pos = Arg::Ptr(s.pos.ptr);
         let a = [(&s.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(bs as i32), Arg::I32(hdi as i32)];
         self.gpu.launch3("fq_idx_store_pool", (1, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
@@ -691,7 +700,7 @@ impl Engine {
                 Arg::I32(c.n_head_kv as i32),
                 Arg::I32(hd as i32),
                 Arg::I32(c.n_rot as i32),
-                Arg::F32(c.rope_base),
+                Arg::Ptr(self.rope_freq.ptr),
                 Arg::F32(c.rms_eps),
             ],
         )?;

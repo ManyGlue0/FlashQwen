@@ -36,7 +36,8 @@ fn rope_cpu(t: &mut [f32], pos: usize, n_rot: usize, base: f32) {
     let half = n_rot / 2;
     let src = t.to_vec();
     for i in 0..half {
-        let th = pos as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
+        // the angle as ggml (and the kernel) computes it in float
+        let th = (pos as f32 * base.powf(-2.0 / n_rot as f32).powf(i as f32)) as f64;
         let (s, c) = th.sin_cos();
         t[i] = (src[i] as f64 * c - src[i + half] as f64 * s) as f32;
         t[i + half] = (src[i] as f64 * s + src[i + half] as f64 * c) as f32;
@@ -140,6 +141,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let (bqg, bk, bv, bqn, bkn, bq, bkc, bvc) = (up(&qg)?, up(&kin)?, up(&vin)?, up(&qn)?, up(&kn)?, gpu.alloc(nh * hd * 4)?, up(&kc0)?, up(&vc0)?);
         let eps = 1e-6f32;
         let bpos = gpu.upload(as_bytes(&[pos as i32]))?;
+        let bfreq = up(&crate::model::rope_freqs(base, n_rot))?;
         gpu.launch3(
             "fq_attn_prep",
             ((nh + nkv) as u32, 1, 1),
@@ -147,7 +149,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
             (hd * 4) as u32,
             &[
                 (&bqg).into(), (&bk).into(), (&bv).into(), (&bqn).into(), (&bkn).into(), (&bq).into(), (&bkc).into(), (&bvc).into(),
-                (&bpos).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), Arg::F32(base), Arg::F32(eps),
+                (&bpos).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), (&bfreq).into(), Arg::F32(eps),
             ],
         )?;
         let normed = |x: &[f32], w: &[f32]| {

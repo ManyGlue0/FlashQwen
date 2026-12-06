@@ -137,14 +137,18 @@ FQ_EXTERN void __launch_bounds__(128) fq_dn_out_q8(const float* __restrict__ o, 
 // ---- attention -----------------------------------------------------------------------------------------------
 
 // RoPE (NeoX pairs (i, i + n_rot/2) over the first n_rot dims) of t[0..n_rot) held in shared memory; returns
-// element i. Angles in double: base 1e7 and long positions need more than fast-math float.
-__device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_rot, float base) {
+// element i. The angle as ggml computes it, pos * theta_scale^p in float (freq[p] = theta_scale^p, a host-made
+// table: fast-math powf is too coarse); reduced to [-pi, pi] in double before the fast-math sine and cosine,
+// which are only accurate on small arguments (long positions reach 1e6 radians).
+__device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_rot, const float* __restrict__ freq) {
     if (i >= n_rot) return t[i];
     const int half = n_rot / 2, p = i % half;
-    const double theta = (double)pos * pow((double)base, -2.0 * p / n_rot);
-    double sn, cs;
-    sincos(theta, &sn, &cs);
-    return i < half ? (float)(t[i] * cs - t[i + half] * sn) : (float)(t[i - half] * sn + t[i] * cs);
+    const float theta = (float)pos * freq[p];
+    const double td = (double)theta;
+    const float r = (float)(td - 6.283185307179586 * rint(td * 0.15915494309189535));
+    float sn, cs;
+    __sincosf(r, &sn, &cs);
+    return i < half ? t[i] * cs - t[i + half] * sn : t[i - half] * sn + t[i] * cs;
 }
 
 // grid n_head + n_kv blocks of hd threads. Q heads (qg = per head [q hd | gate hd]): rms * q_norm, rope -> qo.
@@ -152,7 +156,7 @@ __device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_r
 // device memory (*posp), as in every kernel of the step: the step is captured once into a CUDA graph.
 FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
                             const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc,
-                            const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, float base, float eps) {
+                            const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float t[];
     const int b = blockIdx.x, i = threadIdx.x, pos = *posp;
     const bool isq = b < n_head;
@@ -161,7 +165,7 @@ FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restric
     const float ss = block_sum(x * x);
     t[i] = x / sqrtf(ss / hd + eps) * (isq ? qn[i] : kn[i]);
     __syncthreads();
-    const float r = rope_at(t, i, pos, n_rot, base);
+    const float r = rope_at(t, i, pos, n_rot, freq);
     if (isq) {
         qo[b * hd + i] = r;
     } else {
@@ -212,20 +216,20 @@ FQ_EXTERN void __launch_bounds__(256) fq_attn(const float* __restrict__ q, const
 
 // grid = heads, block = hd: y[h] = rope(rms(x[h]) * w, pos) (w shared by the heads)
 FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ posp,
-                            int n_rot, float base, float eps) {
+                            int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float t[];
     const int i = threadIdx.x, pos = *posp;
     const float v = x[blockIdx.x * hd + i];
     const float ss = block_sum(v * v);
     t[i] = v / sqrtf(ss / hd + eps) * w[i];
     __syncthreads();
-    y[blockIdx.x * hd + i] = rope_at(t, i, pos, n_rot, base);
+    y[blockIdx.x * hd + i] = rope_at(t, i, pos, n_rot, freq);
 }
 
 // Store this cell's raw indexer key (kr -> kraw[pos]); when it completes block b = pos / bs, pool the block:
 // rope(rms(mean of its raw keys) * w, pos of the first cell) -> kpool[b]. One block of hd threads.
 FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
-                                 const int* __restrict__ posp, int bs, int hd, int n_rot, float base, float eps) {
+                                 const int* __restrict__ posp, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
     extern __shared__ float t[];
     const int i = threadIdx.x, pos = *posp, b = pos / bs;
     kraw[(size_t)pos * hd + i] = kr[i];  // thread i reads back only element i below: no barrier needed
@@ -236,7 +240,7 @@ FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict
     const float ss = block_sum(m * m);
     t[i] = m / sqrtf(ss / hd + eps) * w[i];
     __syncthreads();
-    kpool[(size_t)b * hd + i] = rope_at(t, i, b * bs, n_rot, base);
+    kpool[(size_t)b * hd + i] = rope_at(t, i, b * bs, n_rot, freq);
 }
 
 // Block scores: warp per complete block b < nblk = (pos + 1) / bs: sum_h relu(qi[h] . kpool[b]) * scale. The grid
