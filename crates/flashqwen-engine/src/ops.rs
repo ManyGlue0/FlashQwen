@@ -94,11 +94,33 @@ pub fn matvec(gpu: &Gpu, w: &Mat, x: u64, q: &Q8, y: u64, add: bool) -> Result<(
     } else {
         let t = tpr(gpu, w.n, w.k, 1);
         let grid = ((w.n * t).div_ceil(256) as u32, 1);
-        gpu.launch("fq_mv_q", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&q.xq).into(), (&q.xd).into(), Arg::Ptr(y), n, k, add, Arg::I32(t as i32)])
+        gpu.launch(&format!("fq_mv_q_{}", w.fmt), grid, 256, &[Arg::Ptr(w.ptr), (&q.xq).into(), (&q.xd).into(), Arg::Ptr(y), n, k, add, Arg::I32(t as i32)])
     }
 }
 
 /// out[i][:] = W[rows[i]] dequantized; `rows` is a device array of i32.
 pub fn gather_rows(gpu: &Gpu, w: &Mat, rows: u64, n_rows: usize, out: u64) -> Result<()> {
     gpu.launch("fq_rows", (n_rows as u32, 1), 128, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(rows), Arg::I32(w.k as i32), Arg::Ptr(out)])
+}
+
+/// MoE matvec: for slot s < slots, y[s] = W[ids[s]] . x[s] with W a stacked expert tensor of `n` rows per expert
+/// (w.n = n * experts) and the slot's activations at q + s * x_stride (x_stride 0: every slot reads the same x).
+pub fn matvec_ex(gpu: &Gpu, w: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize, y: u64, slots: usize) -> Result<()> {
+    let t = tpr(gpu, n, w.k, slots);
+    gpu.launch(
+        &format!("fq_mv_q_ex_{}", w.fmt),
+        ((n * t).div_ceil(256) as u32, slots as u32),
+        256,
+        &[
+            Arg::Ptr(w.ptr),
+            Arg::Ptr(ids),
+            (&q.xq).into(),
+            (&q.xd).into(),
+            Arg::I32(x_stride as i32),
+            Arg::Ptr(y),
+            Arg::I32(n as i32),
+            Arg::I32(w.k as i32),
+            Arg::I32(t as i32),
+        ],
+    )
 }

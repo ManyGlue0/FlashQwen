@@ -116,6 +116,8 @@ struct Scratch {
     pos: DevBuf,
     /// this cell's raw indexer key
     kr: DevBuf,
+    /// per-stream 1 / rms of the fused hyper-connection mix
+    inv: DevBuf,
     /// argmax partials and the greedy next token
     amax_v: DevBuf,
     amax_i: DevBuf,
@@ -149,8 +151,10 @@ pub struct Engine {
     pub tokens: Vec<u32>,
     /// When set, `step` records named intermediate tensors (llama.cpp's names, see tools/refdump) here.
     pub trace: Option<RefCell<Vec<(String, Vec<f32>)>>>,
-    /// The token step captured as a CUDA graph (built on the first step that runs without tracing or profiling).
-    graph: Option<flashqwen_cuda::cudarc::driver::CudaGraph>,
+    /// The token step captured as two CUDA graphs, the layers before the engram's (head) and the rest (tail),
+    /// built on the first step that runs without tracing or profiling: the head runs while the CPU gathers the
+    /// engram rows.
+    graphs: Option<[flashqwen_cuda::cudarc::driver::CudaGraph; 2]>,
     /// Run the step kernel by kernel instead of through the graph (FLASHQWEN_NO_GRAPH=1, tracing, profiling).
     pub eager: bool,
 }
@@ -374,12 +378,13 @@ impl Engine {
             logits: f32buf(&gpu, n_vocab)?,
             pos: gpu.alloc(4)?,
             kr: f32buf(&gpu, cfg.idx_head_dim)?,
+            inv: f32buf(&gpu, cfg.hc)?,
             amax_v: f32buf(&gpu, AMAX_BLOCKS)?,
             amax_i: gpu.alloc(AMAX_BLOCKS * 4)?,
             next: gpu.alloc(4)?,
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, states, sc, max_ctx, tokens: Vec::new(), trace: None, graph: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, states, sc, max_ctx, tokens: Vec::new(), trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -473,16 +478,55 @@ impl Engine {
         self.launch("fq_rms", (groups as u32, 1), 256, &[Arg::Ptr(x), Arg::Ptr(w), Arg::Ptr(y), Arg::I32(d as i32), Arg::I32(w_stride as i32), Arg::F32(self.cfg.rms_eps)])
     }
 
-    /// The hyper-connection mix of `h`: block input into sc.x, inject weights into sc.inject (when fused).
-    fn hc_mix(&self, hc: &Hc) -> Result<()> {
+    /// The hyper-connection mix of `h`: block input into sc.x, inject weights into sc.inject (when fused). With
+    /// `post`, first the pending combine of the previous block's output (`hc_post`).
+    fn hc_mix(&self, hc: &Hc, post: bool) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
+        if self.hc_fused(hc) {
+            let (nr, k) = (hc.down.n, hc.down.k);
+            let (y, inj) = if post { (s.y.ptr, s.inject.ptr) } else { (0, 0) };
+            self.launch(
+                "fq_hc_norm",
+                (c.hc as u32, 1),
+                256,
+                &[(&s.h).into(), Arg::Ptr(y), Arg::Ptr(inj), Arg::Ptr(hc.norm), (&s.q8.xq).into(), (&s.q8.xd).into(), (&s.inv).into(), Arg::I32(c.n_embd as i32), Arg::F32(c.rms_eps)],
+            )?;
+            let t = ops::tpr(&self.gpu, nr, k, 1).clamp(32, 128);
+            let inj = if hc.has_inject { s.inject.ptr } else { 0 };
+            self.launch(
+                &format!("fq_hc_down_{}", hc.down.fmt),
+                ((nr * t).div_ceil(256) as u32, 1),
+                256,
+                &[(&s.q8.xq).into(), (&s.q8.xd).into(), Arg::Ptr(hc.down.ptr), Arg::I32(nr as i32), Arg::I32(k as i32), Arg::I32(c.hc_rank as i32), Arg::I32(c.hc as i32), (&s.lo).into(), Arg::Ptr(inj), Arg::I32(t as i32)],
+            )?;
+            let e = 32 / c.hc;
+            return self.launch(
+                &format!("fq_hc_mix2_{}", hc.up.fmt),
+                ((c.n_embd / e) as u32, 1),
+                256,
+                &[(&s.lo).into(), Arg::Ptr(hc.up.ptr), (&s.h).into(), Arg::Ptr(hc.norm), (&s.inv).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.hc as i32), Arg::I32(c.n_embd as i32)],
+            );
+        }
+        if post {
+            self.hc_post()?;
+        }
         self.rms(s.h.ptr, hc.norm, s.xn.ptr, c.hc, c.n_embd, c.n_embd)?;
         self.mv(&hc.down, s.xn.ptr, s.li.ptr)?;
         let inj = if hc.has_inject { s.inject.ptr } else { 0 };
         self.launch("fq_hc_lo", grid(c.hc_rank + c.hc), 256, &[(&s.li).into(), (&s.lo).into(), Arg::Ptr(inj), Arg::I32(c.hc_rank as i32), Arg::I32(c.hc as i32)])?;
         self.mv(&hc.up, s.lo.ptr, s.gate.ptr)?;
         self.launch("fq_hc_pre", grid(c.n_embd), 256, &[(&s.xn).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32)])
+    }
+
+    /// The fused mix applies: its shape (streams of 256 k <= 4096 values, rank 256, 32 / HC whole) and
+    /// formats with a fused kernel (FLASHQWEN_NO_FUSE=1 turns it off).
+    fn hc_fused(&self, hc: &Hc) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("FLASHQWEN_NO_FUSE").is_ok_and(|v| v == "1"));
+        let c = &self.cfg;
+        let fmts = [8u32, 12, 13, 14, 23];
+        !off && !ops::f32_act() && c.n_embd % 256 == 0 && c.n_embd <= 4096 && c.hc_rank == 256 && 32 % c.hc == 0 && c.n_embd % (32 / c.hc) == 0 && fmts.contains(&hc.down.fmt) && fmts.contains(&hc.up.fmt)
     }
 
     fn hc_post(&self) -> Result<()> {
@@ -501,6 +545,8 @@ impl Engine {
         let fmt = eg.t.ty.id();
         let rb = codecs::row_bytes(fmt, p.head_dim);
         let data = self.model.data(&eg.t);
+        let ranges: Vec<(usize, usize)> = rows.iter().map(|&r| (r as usize * rb, rb)).filter(|&(o, n)| o + n <= data.len()).collect();
+        self.model.prefetch(&eg.t, &ranges);
         let mut e = Vec::with_capacity(p.n_heads() * p.head_dim);
         for &r in &rows {
             let off = r as usize * rb;
@@ -653,46 +699,12 @@ impl Engine {
         ops::matvec(&self.gpu, &m.sh_gate, s.x.ptr, &s.q8, s.sg.ptr, false)?;
         ops::matvec(&self.gpu, &m.sh_up, s.x.ptr, &s.q8, s.su.ptr, false)?;
         for (w, y) in [(&m.gate, &s.eg), (&m.up, &s.eu)] {
-            let t = ops::tpr(&self.gpu, ff, d, eu);
-            self.gpu.launch(
-                "fq_mv_q_ex",
-                ((ff * t).div_ceil(256) as u32, eu as u32),
-                256,
-                &[
-                    Arg::Ptr(w.ptr),
-                    Arg::I32(w.fmt as i32),
-                    (&s.ids).into(),
-                    (&s.q8.xq).into(),
-                    (&s.q8.xd).into(),
-                    Arg::I32(0),
-                    y.into(),
-                    Arg::I32(ff as i32),
-                    Arg::I32(d as i32),
-                    Arg::I32(t as i32),
-                ],
-            )?;
+            ops::matvec_ex(&self.gpu, w, ff, s.ids.ptr, &s.q8, 0, y.ptr, eu)?;
         }
         self.launch("fq_swiglu", grid(eu * ff), 256, &[(&s.eg).into(), (&s.eu).into(), (&s.ea).into(), Arg::I32((eu * ff) as i32)])?;
         self.launch("fq_swiglu", grid(c.n_ff_shexp), 256, &[(&s.sg).into(), (&s.su).into(), (&s.sa).into(), Arg::I32(c.n_ff_shexp as i32)])?;
         s.q8.quantize(&self.gpu, s.ea.ptr, eu * ff)?;
-        let t = ops::tpr(&self.gpu, d, ff, eu);
-        self.gpu.launch(
-            "fq_mv_q_ex",
-            ((d * t).div_ceil(256) as u32, eu as u32),
-            256,
-            &[
-                Arg::Ptr(m.down.ptr),
-                Arg::I32(m.down.fmt as i32),
-                (&s.ids).into(),
-                (&s.q8.xq).into(),
-                (&s.q8.xd).into(),
-                Arg::I32(ff as i32),
-                (&s.ed).into(),
-                Arg::I32(d as i32),
-                Arg::I32(ff as i32),
-                Arg::I32(t as i32),
-            ],
-        )?;
+        ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, eu)?;
         self.mv(&m.sh_down, s.sa.ptr, s.sd.ptr)?;
         self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), (&s.sgate).into(), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
     }
@@ -721,27 +733,45 @@ impl Engine {
         let s = &self.sc;
         self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
         self.gpu.write(s.pos.ptr, &(pos as i32).to_le_bytes())?;
-        self.ple_embed(pos)?;
         if self.eager || self.trace.is_some() || self.gpu.profiling() {
-            return self.forward();
+            let post = self.forward_head()?;
+            self.ple_embed(pos)?;
+            return self.forward_tail(post);
         }
-        if self.graph.is_none() {
+        if self.graphs.is_none() {
             use flashqwen_cuda::cudarc::driver::sys;
-            self.gpu.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-            let r = self.forward();
-            let g = self.gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
-            r.context("capturing the step")?;
-            let g = g.context("instantiating the step graph")?.context("empty step graph")?;
-            g.upload()?;
-            self.graph = Some(g);
+            let capture = |f: &dyn Fn() -> Result<()>| -> Result<flashqwen_cuda::cudarc::driver::CudaGraph> {
+                self.gpu.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+                let r = f();
+                let g = self.gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+                r.context("capturing the step")?;
+                let g = g.context("instantiating the step graph")?.context("empty step graph")?;
+                g.upload()?;
+                Ok(g)
+            };
+            // outside tracing the head always ends with its last combine pending
+            let head = capture(&|| self.forward_head().map(|_| ()))?;
+            let tail = capture(&|| self.forward_tail(true))?;
+            self.graphs = Some([head, tail]);
         }
-        self.graph.as_ref().unwrap().launch().context("launching the step graph")?;
+        let [head, tail] = self.graphs.as_ref().unwrap();
+        head.launch().context("launching the step graph")?;
+        self.ple_embed(pos)?;
+        tail.launch().context("launching the step graph")?;
         Ok(())
     }
 
-    /// The kernels of one step (the token and position already in sc.tok / sc.pos, the engram rows in sc.e),
-    /// through the logits and the greedy next token. Records the trace when tracing.
-    fn forward(&self) -> Result<()> {
+    /// The layer the engram (PLE) enters at, or the layer count without one: the step splits there.
+    fn split_layer(&self) -> usize {
+        self.layers.iter().position(|l| l.ple.is_some()).unwrap_or(self.cfg.n_layer)
+    }
+
+    /// The kernels of one step, in two parts: the head (embedding and the layers before the engram's; the token
+    /// and position already in sc.tok / sc.pos) and the tail (the rest, the engram rows in sc.e) through the logits
+    /// and the greedy next token. Records the trace when tracing. The combine after each mixer / MoE
+    /// (h += y * 2 sigmoid(inject)) is left pending and done by the next mix, except while tracing (the trace
+    /// records h after it): the head returns whether one is pending.
+    fn forward_head(&self) -> Result<bool> {
         let c = &self.cfg;
         let s = &self.sc;
         let (d, hcd) = (c.n_embd, c.hc_dim());
@@ -754,9 +784,42 @@ impl Engine {
         }
         self.tap(|| "model.input_embed".into(), s.x.ptr, d)?;
 
-        for l in 0..c.n_layer {
+        let mut post = false;
+        for l in 0..self.split_layer() {
+            post = self.layer(l, post)?;
+        }
+        Ok(post)
+    }
+
+    fn forward_tail(&self, mut post: bool) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let d = c.n_embd;
+        for l in self.split_layer()..c.n_layer {
+            post = self.layer(l, post)?;
+        }
+        self.gpu.set_tag("out/");
+        self.hc_mix(&self.hc_out, post)?;
+        self.tap(|| "result_norm".into(), s.x.ptr, d)?;
+        self.mv(&self.output, s.x.ptr, s.logits.ptr)?;
+        self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
+        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), Arg::Ptr(0)])?;
+        self.gpu.set_tag("");
+        Ok(())
+    }
+
+    /// Layer l; `post`: a combine is pending. Returns whether one is pending after it.
+    fn layer(&self, l: usize, mut post: bool) -> Result<bool> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let (d, hcd) = (c.n_embd, c.hc_dim());
+        {
             let layer = &self.layers[l];
             if let Some(w) = &layer.ple {
+                if post {
+                    self.hc_post()?;
+                    post = false;
+                }
                 self.gpu.set_tag("ple/");
                 self.tap(|| "ple_embd".into(), s.e.ptr, d)?;
                 self.ple(w)?;
@@ -764,7 +827,7 @@ impl Engine {
                 self.tap(|| format!("ple_conv_out-{l}"), s.pconv.ptr, hcd)?;
             }
             self.gpu.set_tag("hc/");
-            self.hc_mix(&layer.hc_attn)?;
+            self.hc_mix(&layer.hc_attn, post)?;
             self.tap(|| format!("hc_mixed_attn-{l}"), s.x.ptr, d)?;
             if c.is_recurrent[l] {
                 self.gpu.set_tag("delta/");
@@ -777,9 +840,12 @@ impl Engine {
                 self.tap(|| format!("attn_output-{l}"), s.y.ptr, d)?;
             }
             self.gpu.set_tag("hc/");
-            self.hc_post()?;
+            post = self.trace.is_none();
+            if !post {
+                self.hc_post()?;
+            }
             self.tap(|| format!("hc_combine-{l}"), s.h.ptr, hcd)?;
-            self.hc_mix(&layer.hc_ffn)?;
+            self.hc_mix(&layer.hc_ffn, post)?;
             self.tap(|| format!("hc_mixed-{l}"), s.x.ptr, d)?;
             self.tap(|| format!("hc_gate-{l}"), s.gate.ptr, hcd)?;
             self.gpu.set_tag("moe/");
@@ -787,16 +853,12 @@ impl Engine {
             self.tap_moe(l)?;
             self.tap(|| format!("ffn_out-{l}"), s.y.ptr, d)?;
             self.gpu.set_tag("hc/");
-            self.hc_post()?;
+            post = self.trace.is_none();
+            if !post {
+                self.hc_post()?;
+            }
             self.tap(|| format!("l_last-{l}"), s.h.ptr, hcd)?;
         }
-        self.gpu.set_tag("out/");
-        self.hc_mix(&self.hc_out)?;
-        self.tap(|| "result_norm".into(), s.x.ptr, d)?;
-        self.mv(&self.output, s.x.ptr, s.logits.ptr)?;
-        self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
-        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), Arg::Ptr(0)])?;
-        self.gpu.set_tag("");
-        Ok(())
+        Ok(post)
     }
 }

@@ -1,7 +1,7 @@
 // Generic dense kernels for a weight matrix in any supported format: activation quantization, the decode matvec
 // and the row gather (embeddings, tests). Quantized formats go through codecs.cuh with int8 activations (q8_1 blocks
 // of 32, as llama.cpp's mmvq); F32 / F16 / BF16 matrices take f32 activations.
-#include "codecs.cuh"
+#include "mvq.cuh"
 
 // q8_1 activations: one warp per 32-value block, d = amax / 127, xq = round(x / d). n a multiple of 32.
 FQ_EXTERN void fq_quant_q8_1(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int n) {
@@ -15,79 +15,57 @@ FQ_EXTERN void fq_quant_q8_1(const float* __restrict__ x, int8_t* __restrict__ x
     }
 }
 
-// Part of the dot of row `row` (format FM) with the int8 activations: thread t of the TPR threads of the row takes
-// groups t, t + TPR, ...
-template <int FM, int TPR>
-__device__ __forceinline__ float mvq_dot(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd, size_t row,
-                                         int K, int t) {
-    const uint8_t* r = w + row * cdc::row_bytes(FM, K);
-    const cdc::Tabs T = cdc::global_tabs(FM);
-    float acc = 0.0f;
-    for (int g = t; g < K / 32; g += TPR) {
-        const cdc::G32 q = cdc::g32t(FM, r, g, T);
-        const int4 a = *reinterpret_cast<const int4*>(xq + 32 * g), b = *reinterpret_cast<const int4*>(xq + 32 * g + 16);
-        const int x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-        const float s = xd[g];
-        acc += cdc::g32_dot(q, x, s, s);
-    }
-    return acc;
-}
-
-// Sum over the TPR threads of a row (aligned groups of TPR threads; TPR > 32 spans several warps). Every thread of
-// the block must call it; thread 0 of the row gets the sum.
-template <int TPR>
-__device__ __forceinline__ float row_sum(float v) {
-    if (TPR <= 32) {
-#pragma unroll
-        for (int o = TPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        return v;
-    } else {
-        __shared__ float part[8];
-        v = warp_sum(v);
-        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
-        __syncthreads();
-        float s = 0.0f;
-        if (threadIdx.x % TPR == 0) {
-            const int w0 = threadIdx.x >> 5;
-#pragma unroll
-            for (int k = 0; k < TPR / 32; ++k) s += part[w0 + k];
-        }
-        return s;
-    }
-}
-
 // y[row] (+)= W[wrow0 + row] . x with TPR threads per row and 256 / TPR rows per block.
-template <int TPR>
-__device__ __forceinline__ void mvq_rows(const uint8_t* __restrict__ w, int fmt, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+template <int FM, int TPR>
+__device__ __forceinline__ void mvq_rows(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                          float* __restrict__ y, int N, int K, int add, size_t wrow0) {
     const int t = threadIdx.x % TPR, row = blockIdx.x * (256 / TPR) + threadIdx.x / TPR;
-    float acc = 0.0f;
-    if (row < N) {
-#define FQ_MVQ(FM) acc = mvq_dot<FM, TPR>(w, xq, xd, wrow0 + row, K, t)
-        CDC_DISPATCH(fmt, FQ_MVQ)
-#undef FQ_MVQ
-    }
+    float acc = row < N ? mvq_dot<FM, TPR>(w, xq, xd, wrow0 + row, K, t) : 0.0f;
     acc = row_sum<TPR>(acc);
     if (t == 0 && row < N) y[row] = add ? y[row] + acc : acc;
 }
 
-#define FQ_TPR_DISPATCH(tpr, CALL) \
-    switch (tpr) {                \
-        case 8: CALL(8); break;   \
-        case 16: CALL(16); break; \
-        case 64: CALL(64); break; \
-        case 128: CALL(128); break; \
-        default: CALL(32); break; \
+template <int FM>
+__device__ __forceinline__ void mvq_tpr(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                        float* __restrict__ y, int N, int K, int add, size_t wrow0, int tpr) {
+    switch (tpr) {
+        case 8: mvq_rows<FM, 8>(w, xq, xd, y, N, K, add, wrow0); break;
+        case 16: mvq_rows<FM, 16>(w, xq, xd, y, N, K, add, wrow0); break;
+        case 64: mvq_rows<FM, 64>(w, xq, xd, y, N, K, add, wrow0); break;
+        case 128: mvq_rows<FM, 128>(w, xq, xd, y, N, K, add, wrow0); break;
+        default: mvq_rows<FM, 32>(w, xq, xd, y, N, K, add, wrow0); break;
     }
-
-// y[n] (+)= W[n] . x for a quantized W [N][K] in its GGUF block layout. tpr threads per row (8, 16, 32, 64 or 128:
-// short rows take fewer, few rows more), 256 / tpr rows per block. add != 0 accumulates into y.
-FQ_EXTERN void __launch_bounds__(256) fq_mv_q(const uint8_t* __restrict__ w, int fmt, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                              float* __restrict__ y, int N, int K, int add, int tpr) {
-#define FQ_RUN(T) mvq_rows<T>(w, fmt, xq, xd, y, N, K, add, 0)
-    FQ_TPR_DISPATCH(tpr, FQ_RUN)
-#undef FQ_RUN
 }
+
+// One kernel per weight format (fq_mv_q_<ggml id>, fq_mv_q_ex_<ggml id>): a kernel's register count is that of
+// its own decoder, not of the costliest format (one kernel for all ran at 128 registers, a quarter occupancy).
+//
+// fq_mv_q_F: y[n] (+)= W[n] . x for a quantized W [N][K] in its GGUF block layout. tpr threads per row (8, 16, 32,
+// 64 or 128: short rows take fewer, few rows more), 256 / tpr rows per block. add != 0 accumulates into y.
+//
+// fq_mv_q_ex_F, the MoE matvec: grid (N tpr / 256, n_used). Slot s multiplies rows [ids[s] N, ids[s] N + N) of a
+// stacked expert tensor with its activations (xq + s * x_stride; x_stride = 0 when every slot reads the same
+// input) into y + s N.
+#define FQ_MVQ_KERNELS(FM)                                                                                                          FQ_EXTERN void __launch_bounds__(256) fq_mv_q_##FM(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq,                                                                   const float* __restrict__ xd, float* __restrict__ y, int N, int K, int add,                                                        int tpr) {                                                                       mvq_tpr<FM>(w, xq, xd, y, N, K, add, 0, tpr);                                                                               }                                                                                                                               FQ_EXTERN void __launch_bounds__(256) fq_mv_q_ex_##FM(const uint8_t* __restrict__ w, const int* __restrict__ ids,                                                                      const int8_t* __restrict__ xq, const float* __restrict__ xd,                                                                    int x_stride, float* __restrict__ y, int N, int K, int tpr) {                 const int s = blockIdx.y;                                                                                                       mvq_tpr<FM>(w, xq + (size_t)s * x_stride, xd + (size_t)s * x_stride / 32, y + (size_t)s * N, N, K, 0,                                      (size_t)ids[s] * N, tpr);                                                                                       }
+FQ_MVQ_KERNELS(2)
+FQ_MVQ_KERNELS(6)
+FQ_MVQ_KERNELS(7)
+FQ_MVQ_KERNELS(8)
+FQ_MVQ_KERNELS(11)
+FQ_MVQ_KERNELS(12)
+FQ_MVQ_KERNELS(13)
+FQ_MVQ_KERNELS(14)
+FQ_MVQ_KERNELS(16)
+FQ_MVQ_KERNELS(17)
+FQ_MVQ_KERNELS(18)
+FQ_MVQ_KERNELS(19)
+FQ_MVQ_KERNELS(20)
+FQ_MVQ_KERNELS(21)
+FQ_MVQ_KERNELS(22)
+FQ_MVQ_KERNELS(23)
+FQ_MVQ_KERNELS(29)
+FQ_MVQ_KERNELS(39)
+FQ_MVQ_KERNELS(42)
 
 // element i of a float-typed row (ggml ids: 0 F32, 1 F16, 30 BF16)
 __device__ __forceinline__ float fval(const void* row, int fmt, int i) {
@@ -151,20 +129,6 @@ FQ_EXTERN void fq_rows(const uint8_t* __restrict__ w, int fmt, const int* __rest
 #pragma unroll
         for (int i = 0; i < 32; ++i) out[32 * g + i] = (i < 16 ? q.s0 : q.s1) * (float)(int8_t)((q.q[i >> 2] >> (8 * (i & 3))) & 0xff) - q.m;
     }
-}
-
-// MoE matvec: grid (N tpr / 256, n_used). Slot s multiplies rows [ids[s] N, ids[s] N + N) of a stacked expert
-// tensor with its activations (xq + s * x_stride; x_stride = 0 when every slot reads the same input) into y + s N.
-FQ_EXTERN void __launch_bounds__(256) fq_mv_q_ex(const uint8_t* __restrict__ w, int fmt, const int* __restrict__ ids, const int8_t* __restrict__ xq,
-                                                 const float* __restrict__ xd, int x_stride, float* __restrict__ y, int N, int K, int tpr) {
-    const int s = blockIdx.y;
-    const size_t r0 = (size_t)ids[s] * N;
-    xq += (size_t)s * x_stride;
-    xd += (size_t)s * x_stride / 32;
-    y += (size_t)s * N;
-#define FQ_RUN(T) mvq_rows<T>(w, fmt, xq, xd, y, N, K, 0, r0)
-    FQ_TPR_DISPATCH(tpr, FQ_RUN)
-#undef FQ_RUN
 }
 
 // y[n] (+)= W[n] . x with x kept in f32 (no q8_1 rounding of the activations): slower, for accuracy checks.

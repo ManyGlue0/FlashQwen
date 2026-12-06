@@ -73,6 +73,10 @@ fn main() -> Result<()> {
             println!("all kernels ok");
             Ok(())
         }
+        Some("kbench") => {
+            flashqwen_engine::kbench::run(&Gpu::new(0)?, args.get(1).map(String::as_str))?.iter().for_each(|l| println!("{l}"));
+            Ok(())
+        }
         Some("codectest") if args.len() > 1 => codectest(&args[1], args.iter().any(|a| a == "--part")),
         Some("tokenize") if args.len() > 2 => tokenize(&args[1], &args[2], args.iter().any(|a| a == "--special")),
         Some("generate") if args.len() > 2 => run::generate(&args),
@@ -100,7 +104,7 @@ fn main() -> Result<()> {
              \x20 small), --draft-n N (MTP tokens drafted per step, 0 to 4) and --parallel N (1 to 8 streams)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
              \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
-             \x20 flashqwen vraminfo | smoke | selftest | --version\n\
+             \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | --version   (kbench: matvec kernel timings)\n\
              \x20 inspect --all prints long metadata arrays in full; --part reads one file of a split model alone",
             env!("CARGO_PKG_VERSION")
         ),

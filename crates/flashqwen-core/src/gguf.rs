@@ -327,6 +327,30 @@ impl Gguf {
         }
     }
 
+    /// Ask the OS to read byte ranges (offset into tensor `t`, length) of the mapped file in, all at once: random
+    /// rows then load with concurrent I/O instead of one page fault after another.
+    pub fn prefetch(&self, t: &TensorInfo, ranges: &[(usize, usize)]) {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct Range {
+                addr: *mut std::ffi::c_void,
+                len: usize,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn PrefetchVirtualMemory(process: *mut std::ffi::c_void, n: usize, ranges: *const Range, flags: u32) -> i32;
+            }
+            let v: Vec<Range> = ranges.iter().map(|&(o, n)| Range { addr: unsafe { self.mmap.as_ptr().add(t.offset + o) } as *mut _, len: n }).collect();
+            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), v.len(), v.as_ptr(), 0) };
+        }
+        #[cfg(unix)]
+        for &(o, n) in ranges {
+            let _ = self.mmap.advise_range(memmap2::Advice::WillNeed, t.offset + o, n);
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.kv.get(key)
     }

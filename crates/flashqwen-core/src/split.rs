@@ -93,6 +93,12 @@ impl Model {
         self.shards[s].data(t)
     }
 
+    /// Read byte ranges (offset into the tensor, length) of a tensor in with concurrent I/O (see Gguf::prefetch).
+    pub fn prefetch(&self, t: &TensorInfo, ranges: &[(usize, usize)]) {
+        let (s, _) = self.index[&t.name];
+        self.shards[s].prefetch(t, ranges)
+    }
+
     pub fn release(&self, t: &TensorInfo) {
         let (s, _) = self.index[&t.name];
         self.shards[s].release(t)
