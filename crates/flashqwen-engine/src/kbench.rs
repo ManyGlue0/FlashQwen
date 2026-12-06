@@ -196,5 +196,33 @@ pub fn mm_run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         let name = if fmt == codecs::Q8_0R { "Q8_0R".to_string() } else { flashqwen_core::GgmlType::from_id(fmt).name().to_string() };
         lines.push(format!("{label:<16} {name:>7} {n:>7} {k:>6} {us:>9.1} {:>8.1}", macs / us / 1e6));
     }
+    // float weights (fq_mm_f): (label, format 0 F32 / 30 BF16, rows, K)
+    let fcases: [(&str, u32, usize, usize); 3] = [("router", 0, 257, 2048), ("idx q", 30, 512, 2048), ("ple", 30, 8192, 2048)];
+    for &(label, fmt, n, k) in &fcases {
+        if filter.is_some_and(|f| !label.contains(f)) {
+            continue;
+        }
+        let vals: Vec<f32> = (0..n * k).map(|i| ((i * 7919) % 1000) as f32 / 5000.0 - 0.1).collect();
+        let wb = if fmt == 0 { gpu.upload_f32(&vals)? } else { gpu.upload(as_bytes(&vals.iter().map(|v| (v.to_bits() >> 16) as u16).collect::<Vec<u16>>()))? };
+        let w = Mat { ptr: wb.ptr, fmt, n, k };
+        let x: Vec<f32> = (0..t * k).map(|i| ((i * 104729) % 1000) as f32 / 500.0 - 1.0).collect();
+        let xb = gpu.upload_f32(&x)?;
+        let y = gpu.alloc(t * n * 4)?;
+        let ws = gpu.alloc(16 * t * n * 4)?;
+        let call = || ops::mm_f(gpu, &w, xb.ptr, k, y.ptr, n, t, Some(&ws));
+        call()?;
+        gpu.sync()?;
+        let mut us = f64::MAX;
+        for _ in 0..5 {
+            let e0 = gpu.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            for _ in 0..10 {
+                call()?;
+            }
+            let e1 = gpu.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            us = us.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / 10.0);
+        }
+        let name = if fmt == 0 { "F32" } else { "BF16" };
+        lines.push(format!("{label:<16} {name:>7} {n:>7} {k:>6} {us:>9.1} {:>8.1}", (n * k * t) as f64 / us / 1e6));
+    }
     Ok(lines)
 }

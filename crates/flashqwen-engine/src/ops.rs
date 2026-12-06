@@ -309,11 +309,20 @@ fn sum_parts(gpu: &Gpu, s: usize, parts: u64, y: u64, ldy: usize, n: usize, t: u
 #[allow(clippy::too_many_arguments)]
 pub fn mm_f(gpu: &Gpu, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, ws: Option<&DevBuf>) -> Result<()> {
     ensure!(w.k % 16 == 0, "batched float matmul: K = {} is not a multiple of 16", w.k);
-    let grid = (w.n.div_ceil(64), t.div_ceil(64));
-    let (s, kslice) = split_k(gpu, grid.0 * grid.1, w.k, 16, t * ldy, ws);
+    // the BF16 tensor-core kernel (sm_80 on; F32 / BF16, 16-byte aligned rows of a multiple of 32 values)
+    let tc = gpu.info.compute_capability.0 >= 8
+        && (w.fmt == 0 || w.fmt == 30)
+        && w.k % 32 == 0
+        && ldx % 4 == 0
+        && x % 16 == 0
+        && w.ptr % 16 == 0
+        && std::env::var_os("FLASHQWEN_NO_MMF_TC").is_none();
+    let (bm, unit) = if tc { (128, 32) } else { (64, 16) };
+    let grid = (w.n.div_ceil(bm), t.div_ceil(64));
+    let (s, kslice) = split_k(gpu, grid.0 * grid.1, w.k, unit, t * ldy, ws);
     let yo = if s > 1 { ws.unwrap().ptr } else { y };
     gpu.launch3(
-        "fq_mm_f",
+        if tc { "fq_mm_fm" } else { "fq_mm_f" },
         (grid.0 as u32, grid.1 as u32, s as u32),
         256,
         0,

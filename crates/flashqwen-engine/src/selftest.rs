@@ -348,6 +348,12 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         check("batched matmul, BF16 weights", rel(&got, &want), 1e-5);
         crate::ops::mm_f(gpu, &w, bx.ptr, k, yb.ptr, nf, t, Some(&bws))?;
         check("batched matmul, BF16 weights, split K", rel(&gpu.read_f32(yb.ptr, t * nf)?, &want), 1e-5);
+        // F32 weights (the router), K a multiple of 32: the tensor-core kernel on sm_80 on
+        let bw32 = gpu.upload_f32(&wf)?;
+        let w = crate::ops::Mat { ptr: bw32.ptr, fmt: 0, n: nf, k: kf };
+        crate::ops::mm_f(gpu, &w, bx.ptr, k, yb.ptr, nf, t, Some(&bws))?;
+        let want: Vec<f32> = (0..t * nf).map(|i| (0..kf).map(|j| wf[(i % nf) * kf + j] * x[(i / nf) * k + j]).sum()).collect();
+        check("batched matmul, F32 weights", rel(&gpu.read_f32(yb.ptr, t * nf)?, &want), 1e-5);
     }
     Ok(o)
 }

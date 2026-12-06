@@ -500,10 +500,11 @@ impl Engine {
 
     fn attention_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
         let c = &self.cfg;
-        let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_q, idx_k_norm, .. } = &self.layers[l].mixer else { unreachable!() };
+        let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_k_norm, .. } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Attn { k: kc, v: vc, kraw, kpool } = &self.states[l] else { unreachable!() };
         let (hdi, bs, hd) = (c.idx_head_dim, c.idx_block, c.head_dim);
-        self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n), (idx_q, b.qi.ptr, idx_q.n)], true)?;
+        // (the indexer queries only where cells are selected, select_b)
+        self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n)], true)?;
         let pos = Arg::Ptr(b.pos.ptr);
         let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
         self.launch("fq_idx_store_b", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), pos, Arg::I32(hdi as i32)])?;
@@ -623,11 +624,12 @@ impl Engine {
     /// The QSA cell selection of the chunk's tokens (indexer queries, block scores, top-k) into b.cells / b.n_cells.
     fn select_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
         let c = &self.cfg;
-        let Mixer::Attn { idx_q_norm, .. } = &self.layers[l].mixer else { unreachable!() };
+        let Mixer::Attn { idx_q, idx_q_norm, .. } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Attn { kpool, .. } = &self.states[l] else { unreachable!() };
         let (hdi, bs) = (c.idx_head_dim, c.idx_block);
         let pos = Arg::Ptr(b.pos.ptr);
         let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
+        self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(idx_q, b.qi.ptr, idx_q.n)], true)?;
         let a = [(&b.qi).into(), Arg::Ptr(*idx_q_norm), (&b.qi).into(), Arg::I32(hdi as i32), pos];
         self.gpu.launch3("fq_norm_rope_b", (c.idx_n_head as u32, t as u32, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
         self.launch(
