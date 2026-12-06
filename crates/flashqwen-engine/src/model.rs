@@ -125,6 +125,7 @@ struct Scratch {
     /// this cell's raw indexer key
     kr: DevBuf,
     /// per-stream 1 / rms of the fused hyper-connection mix
+    /// the fused hc norm's partial sums of squares [hc][n_embd / 256]
     inv: DevBuf,
     /// argmax partials and the greedy next token
     amax_v: DevBuf,
@@ -437,7 +438,7 @@ impl Engine {
             logits: f32buf(&gpu, n_vocab)?,
             pos: gpu.alloc(4)?,
             kr: f32buf(&gpu, cfg.idx_head_dim)?,
-            inv: f32buf(&gpu, cfg.hc)?,
+            inv: f32buf(&gpu, cfg.hc * cfg.n_embd.div_ceil(256))?,
             amax_v: f32buf(&gpu, AMAX_BLOCKS)?,
             amax_i: gpu.alloc(AMAX_BLOCKS * 4)?,
             next: gpu.alloc(4)?,
@@ -551,10 +552,11 @@ impl Engine {
                 Pending::Moe => (0, s.inject.ptr),
             };
             let (ed, wts, sd, sg) = if pend == Pending::Moe { (s.ed.ptr, s.wts.ptr, s.ed.at(c.n_expert_used * c.n_embd * 4), s.router.at(c.n_expert * 4)) } else { (0, 0, 0, 0) };
+            let nb = c.n_embd / 256;
             self.launch(
                 "fq_hc_norm",
-                (c.hc as u32, 1),
-                1024,
+                (c.hc as u32, nb as u32),
+                256,
                 &[
                     (&s.h).into(),
                     Arg::Ptr(y),
@@ -569,23 +571,48 @@ impl Engine {
                     (&s.q8.xd).into(),
                     (&s.inv).into(),
                     Arg::I32(c.n_embd as i32),
-                    Arg::F32(c.rms_eps),
                 ],
             )?;
-            let t = ops::tpr(&self.gpu, nr, k, 1).clamp(32, 128);
+            let t = ops::tpr(&self.gpu, nr, k, 1).clamp(32, 64);
             let inj = if hc.has_inject { s.inject.ptr } else { 0 };
             self.launch(
                 &format!("fq_hc_down_{}", hc.down.fmt),
                 ((nr * t).div_ceil(256) as u32, 1),
                 256,
-                &[(&s.q8.xq).into(), (&s.q8.xd).into(), Arg::Ptr(hc.down.ptr), Arg::I32(nr as i32), Arg::I32(k as i32), Arg::I32(c.hc_rank as i32), Arg::I32(c.hc as i32), (&s.lo).into(), Arg::Ptr(inj), Arg::I32(t as i32)],
+                &[
+                    (&s.q8.xq).into(),
+                    (&s.q8.xd).into(),
+                    Arg::Ptr(hc.down.ptr),
+                    Arg::I32(nr as i32),
+                    Arg::I32((k / c.hc) as i32),
+                    Arg::I32(c.hc_rank as i32),
+                    Arg::I32(c.hc as i32),
+                    (&s.lo).into(),
+                    Arg::Ptr(inj),
+                    Arg::I32(t as i32),
+                    (&s.inv).into(),
+                    Arg::I32(nb as i32),
+                    Arg::F32(c.rms_eps),
+                ],
             )?;
             let e = 32 / c.hc;
             return self.launch(
                 &format!("fq_hc_mix2_{}", hc.up.fmt),
                 ((c.n_embd / e) as u32, 1),
                 256,
-                &[(&s.lo).into(), Arg::Ptr(hc.up.ptr), (&s.h).into(), Arg::Ptr(hc.norm), (&s.inv).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.hc as i32), Arg::I32(c.n_embd as i32)],
+                &[
+                    (&s.lo).into(),
+                    Arg::Ptr(hc.up.ptr),
+                    (&s.h).into(),
+                    Arg::Ptr(hc.norm),
+                    (&s.inv).into(),
+                    Arg::I32(nb as i32),
+                    Arg::F32(c.rms_eps),
+                    (&s.gate).into(),
+                    (&s.x).into(),
+                    Arg::I32(c.hc as i32),
+                    Arg::I32(c.n_embd as i32),
+                ],
             );
         }
         ensure!(pend != Pending::Moe, "a deferred MoE sum before an unfused mix");
@@ -600,14 +627,14 @@ impl Engine {
         self.launch("fq_hc_pre", grid(c.n_embd), 256, &[(&s.xn).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32)])
     }
 
-    /// The fused mix applies: its shape (streams of 1024 k <= 4096 values, rank 256, 32 / HC whole) and
+    /// The fused mix applies: its shape (at most 8 streams of 256 k <= 4096 values, rank 256, 32 / HC whole) and
     /// formats with a fused kernel (FLASHQWEN_NO_FUSE=1 turns it off).
     fn hc_fused(&self, hc: &Hc) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("FLASHQWEN_NO_FUSE").is_ok_and(|v| v == "1"));
         let c = &self.cfg;
         let fmts = [8u32, 12, 13, 14, 23, codecs::Q8_0R];
-        !off && !ops::f32_act() && c.n_embd % 1024 == 0 && c.n_embd <= 4096 && c.hc_rank == 256 && 32 % c.hc == 0 && c.n_embd % (32 / c.hc) == 0 && fmts.contains(&hc.down.fmt) && fmts.contains(&hc.up.fmt)
+        !off && !ops::f32_act() && c.n_embd % 256 == 0 && c.n_embd <= 4096 && c.hc <= 8 && c.hc_rank == 256 && 32 % c.hc == 0 && c.n_embd % (32 / c.hc) == 0 && fmts.contains(&hc.down.fmt) && fmts.contains(&hc.up.fmt)
     }
 
     fn hc_post(&self) -> Result<()> {
