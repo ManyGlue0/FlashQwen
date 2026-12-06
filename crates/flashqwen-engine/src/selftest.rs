@@ -139,6 +139,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let vc0 = r.vec(t * nkv * hd);
         let (bqg, bk, bv, bqn, bkn, bq, bkc, bvc) = (up(&qg)?, up(&kin)?, up(&vin)?, up(&qn)?, up(&kn)?, gpu.alloc(nh * hd * 4)?, up(&kc0)?, up(&vc0)?);
         let eps = 1e-6f32;
+        let bpos = gpu.upload(as_bytes(&[pos as i32]))?;
         gpu.launch3(
             "fq_attn_prep",
             ((nh + nkv) as u32, 1, 1),
@@ -146,7 +147,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
             (hd * 4) as u32,
             &[
                 (&bqg).into(), (&bk).into(), (&bv).into(), (&bqn).into(), (&bkn).into(), (&bq).into(), (&bkc).into(), (&bvc).into(),
-                Arg::I32(pos as i32), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), Arg::F32(base), Arg::F32(eps),
+                (&bpos).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), Arg::F32(base), Arg::F32(eps),
             ],
         )?;
         let normed = |x: &[f32], w: &[f32]| {
@@ -207,13 +208,8 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let rr = nblk * bs + 2; // token rank: two tail cells
         // quantized scores make ties, a fifth of them zero (rectified)
         let score: Vec<f32> = (0..nblk).map(|_| ((r.f() * 40.0).round().max(0.0)) / 8.0).collect();
-        let (bsc, bc, bn) = (up(&score)?, gpu.alloc((topb * bs + bs) * 4)?, gpu.alloc(4)?);
-        gpu.launch(
-            "fq_qsa_select",
-            (1, 1),
-            1024,
-            &[(&bsc).into(), Arg::I32(nblk as i32), Arg::I32(topb as i32), Arg::I32(bs as i32), Arg::I32(rr as i32), (&bc).into(), (&bn).into()],
-        )?;
+        let (bsc, bc, bn, bp) = (up(&score)?, gpu.alloc((topb * bs + bs) * 4)?, gpu.alloc(4)?, gpu.upload(as_bytes(&[rr as i32]))?);
+        gpu.launch("fq_qsa_select", (1, 1), 1024, &[(&bsc).into(), (&bp).into(), Arg::I32(topb as i32), Arg::I32(bs as i32), (&bc).into(), (&bn).into()])?;
         let n = gpu.read_f32(bn.ptr, 1)?[0].to_bits() as usize;
         let cells: Vec<usize> = gpu.read_f32(bc.ptr, n)?.iter().map(|v| v.to_bits() as usize).collect();
         let mut sorted = score.clone();
@@ -244,6 +240,19 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let same = ids == top;
         check("MoE route: top-8 ids", if same { 0.0 } else { 1.0 }, 0.0);
         check("MoE route: renormalized weights", rel(&w, &ww), 1e-5);
+    }
+
+    // ---- greedy argmax over a vocabulary-sized vector (with a tie at the maximum: the lower index wins)
+    {
+        let n = 248_320usize;
+        let mut x: Vec<f32> = r.vec(n);
+        x[200_001] = 9.0;
+        x[150_007] = 9.0;
+        let (bx, bv, bi, bo) = (up(&x)?, gpu.alloc(128 * 4)?, gpu.alloc(128 * 4)?, gpu.alloc(4)?);
+        gpu.launch("fq_argmax_part", (128, 1), 256, &[(&bx).into(), Arg::I32(n as i32), (&bv).into(), (&bi).into()])?;
+        gpu.launch("fq_argmax_final", (1, 1), 128, &[(&bv).into(), (&bi).into(), Arg::I32(128), (&bo).into(), Arg::Ptr(0)])?;
+        let got = gpu.read::<i32>(bo.ptr, 1)?[0];
+        check("argmax (ties to the lower index)", if got == 150_007 { 0.0 } else { 1.0 }, 0.0);
     }
     Ok(o)
 }

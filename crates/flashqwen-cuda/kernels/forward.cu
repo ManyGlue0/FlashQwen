@@ -126,12 +126,13 @@ __device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_r
 }
 
 // grid n_head + n_kv blocks of hd threads. Q heads (qg = per head [q hd | gate hd]): rms * q_norm, rope -> qo.
-// KV heads: k rms * k_norm, rope -> kc[pos], v -> vc[pos] (caches [ctx][n_kv][hd]).
+// KV heads: k rms * k_norm, rope -> kc[pos], v -> vc[pos] (caches [ctx][n_kv][hd]). The position is read from
+// device memory (*posp), as in every kernel of the step: the step is captured once into a CUDA graph.
 FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
-                            const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc, int pos, int n_head,
-                            int n_kv, int hd, int n_rot, float base, float eps) {
+                            const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc,
+                            const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, float base, float eps) {
     extern __shared__ float t[];
-    const int b = blockIdx.x, i = threadIdx.x;
+    const int b = blockIdx.x, i = threadIdx.x, pos = *posp;
     const bool isq = b < n_head;
     const int kvh = b - n_head;
     const float x = isq ? qg[(size_t)b * 2 * hd + i] : kin[kvh * hd + i];
@@ -188,10 +189,10 @@ FQ_EXTERN void __launch_bounds__(256) fq_attn(const float* __restrict__ q, const
 // ---- QSA block index ------------------------------------------------------------------------------------------
 
 // grid = heads, block = hd: y[h] = rope(rms(x[h]) * w, pos) (w shared by the heads)
-FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, int pos, int n_rot, float base,
-                            float eps) {
+FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ posp,
+                            int n_rot, float base, float eps) {
     extern __shared__ float t[];
-    const int i = threadIdx.x;
+    const int i = threadIdx.x, pos = *posp;
     const float v = x[blockIdx.x * hd + i];
     const float ss = block_sum(v * v);
     t[i] = v / sqrtf(ss / hd + eps) * w[i];
@@ -199,12 +200,14 @@ FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict
     y[blockIdx.x * hd + i] = rope_at(t, i, pos, n_rot, base);
 }
 
-// Pooled key of block b (cells bs*b .. bs*b+bs-1, complete): rope(rms(mean of their raw keys) * w, pos of the
-// first cell) -> kpool[b]. One block of hd threads.
-FQ_EXTERN void fq_idx_pool(const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool, int b, int bs, int hd, int n_rot,
-                           float base, float eps) {
+// Store this cell's raw indexer key (kr -> kraw[pos]); when it completes block b = pos / bs, pool the block:
+// rope(rms(mean of its raw keys) * w, pos of the first cell) -> kpool[b]. One block of hd threads.
+FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
+                                 const int* __restrict__ posp, int bs, int hd, int n_rot, float base, float eps) {
     extern __shared__ float t[];
-    const int i = threadIdx.x;
+    const int i = threadIdx.x, pos = *posp, b = pos / bs;
+    kraw[(size_t)pos * hd + i] = kr[i];  // thread i reads back only element i below: no barrier needed
+    if ((pos + 1) % bs != 0) return;
     float m = 0.0f;
     for (int j = 0; j < bs; ++j) m += kraw[((size_t)b * bs + j) * hd + i];
     m /= (float)bs;
@@ -214,10 +217,11 @@ FQ_EXTERN void fq_idx_pool(const float* __restrict__ kraw, const float* __restri
     kpool[(size_t)b * hd + i] = rope_at(t, i, b * bs, n_rot, base);
 }
 
-// Block scores: warp per block b < nblk: sum_h relu(qi[h] . kpool[b]) * scale
-FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, int nblk, int n_ih, int hd,
-                            float scale) {
-    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+// Block scores: warp per complete block b < nblk = (pos + 1) / bs: sum_h relu(qi[h] . kpool[b]) * scale. The grid
+// covers the largest context; warps past nblk exit.
+FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
+                            int n_ih, int hd, float scale) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, nblk = (*posp + 1) / bs;
     if (b >= nblk) return;
     const float* k = kpool + (size_t)b * hd;
     float tot = 0.0f;
@@ -229,13 +233,20 @@ FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restric
     if (lane == 0) score[b] = tot * scale;
 }
 
-// The cells token r attends to: the cells of its top `topb` complete blocks by score (scores >= 0) plus its tail
-// (cells bs * nblk .. r). One block of 1024 threads; writes cells[] and *n_cells. The k-th largest score is
-// found by bisection on the float bits (non-negative floats order as their bits); ties at it are taken in block
-// order until topb blocks are picked.
-FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, int nblk, int topb, int bs, int r, int* __restrict__ cells,
-                                                     int* __restrict__ n_cells) {
+// The cells token r = *posp attends to: with at most `topb` complete blocks (nblk = (r + 1) / bs) every cell 0..r;
+// past that, the cells of its top `topb` complete blocks by score (scores >= 0) plus its tail (cells bs * nblk .. r).
+// One block of 1024 threads; writes cells[] and *n_cells. The k-th largest score is found by bisection on the
+// float bits (non-negative floats order as their bits); ties at it are taken in block order until topb blocks are
+// picked.
+FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, const int* __restrict__ posp, int topb, int bs,
+                                                     int* __restrict__ cells, int* __restrict__ n_cells) {
     __shared__ int cnt, n_gt, n_eq, pos;
+    const int r = *posp, nblk = (r + 1) / bs;
+    if (nblk <= topb) {
+        for (int t = threadIdx.x; t <= r; t += blockDim.x) cells[t] = t;
+        if (threadIdx.x == 0) *n_cells = r + 1;
+        return;
+    }
     const unsigned* sb = reinterpret_cast<const unsigned*>(score);
     unsigned lo = 0, hi = 0x7f800000u;  // count(>= lo) >= topb > count(>= hi + 1)
     while (lo < hi) {
@@ -350,4 +361,55 @@ FQ_EXTERN void fq_ple_gv(const float* __restrict__ val, const float* __restrict_
 FQ_EXTERN void fq_add2(float* __restrict__ h, const float* __restrict__ a, const float* __restrict__ b, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] += a[i] + b[i];
+}
+
+// ---- greedy sampling -----------------------------------------------------------------------------------------
+
+// (value, index) pair reduction: the larger value wins, ties go to the lower index
+__device__ __forceinline__ void amax_merge(float& v, int& i, float v2, int i2) {
+    if (v2 > v || (v2 == v && i2 < i)) {
+        v = v2;
+        i = i2;
+    }
+}
+
+__device__ __forceinline__ void block_argmax(float& v, int& i) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax_merge(v, i, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, i, o));
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) {
+        sv[w] = v;
+        si[w] = i;
+    }
+    __syncthreads();
+    v = lane < nw ? sv[lane] : -INFINITY;
+    i = lane < nw ? si[lane] : 0x7fffffff;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax_merge(v, i, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, i, o));
+}
+
+// Argmax, pass 1: block b writes the best (value, index) of its grid-strided slice of x[0..n) to pv[b], pi[b].
+FQ_EXTERN void fq_argmax_part(const float* __restrict__ x, int n, float* __restrict__ pv, int* __restrict__ pi) {
+    float v = -INFINITY;
+    int i = 0x7fffffff;
+    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) amax_merge(v, i, x[k], k);
+    block_argmax(v, i);
+    if (threadIdx.x == 0) {
+        pv[blockIdx.x] = v;
+        pi[blockIdx.x] = i;
+    }
+}
+
+// Argmax, pass 2: one block over the m partial results; the index goes to out[0] (and out2[0] when set).
+FQ_EXTERN void fq_argmax_final(const float* __restrict__ pv, const int* __restrict__ pi, int m, int* __restrict__ out, int* __restrict__ out2) {
+    float v = -INFINITY;
+    int i = 0x7fffffff;
+    for (int k = threadIdx.x; k < m; k += blockDim.x) amax_merge(v, i, pv[k], pi[k]);
+    block_argmax(v, i);
+    if (threadIdx.x == 0) {
+        out[0] = i;
+        if (out2) out2[0] = i;
+    }
 }

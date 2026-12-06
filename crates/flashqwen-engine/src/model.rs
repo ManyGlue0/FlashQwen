@@ -112,7 +112,18 @@ struct Scratch {
     pconv: DevBuf,
     tok: DevBuf,
     logits: DevBuf,
+    /// the position of the token being processed (read by the kernels: the step is position-independent)
+    pos: DevBuf,
+    /// this cell's raw indexer key
+    kr: DevBuf,
+    /// argmax partials and the greedy next token
+    amax_v: DevBuf,
+    amax_i: DevBuf,
+    next: DevBuf,
 }
+
+/// Blocks of the first argmax pass.
+const AMAX_BLOCKS: usize = 128;
 
 /// The engram table, read on the CPU from the mapped file.
 struct Engram {
@@ -138,6 +149,10 @@ pub struct Engine {
     pub tokens: Vec<u32>,
     /// When set, `step` records named intermediate tensors (llama.cpp's names, see tools/refdump) here.
     pub trace: Option<RefCell<Vec<(String, Vec<f32>)>>>,
+    /// The token step captured as a CUDA graph (built on the first step that runs without tracing or profiling).
+    graph: Option<flashqwen_cuda::cudarc::driver::CudaGraph>,
+    /// Run the step kernel by kernel instead of through the graph (FLASHQWEN_NO_GRAPH=1, tracing, profiling).
+    pub eager: bool,
 }
 
 /// Uploads tensors and keeps their buffers alive.
@@ -357,9 +372,14 @@ impl Engine {
             pconv: f32buf(&gpu, hcd)?,
             tok: gpu.alloc(4)?,
             logits: f32buf(&gpu, n_vocab)?,
+            pos: gpu.alloc(4)?,
+            kr: f32buf(&gpu, cfg.idx_head_dim)?,
+            amax_v: f32buf(&gpu, AMAX_BLOCKS)?,
+            amax_i: gpu.alloc(AMAX_BLOCKS * 4)?,
+            next: gpu.alloc(4)?,
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, states, sc, max_ctx, tokens: Vec::new(), trace: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, states, sc, max_ctx, tokens: Vec::new(), trace: None, graph: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -549,41 +569,30 @@ impl Engine {
         self.mv(out, s.dn.ptr, s.y.ptr)
     }
 
-    fn attention(&self, l: usize, pos: usize) -> Result<()> {
+    fn attention(&self, l: usize) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
         let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_q, idx_k_norm, idx_q_norm } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Attn { k: kc, v: vc, kraw, kpool } = &self.states[l] else { unreachable!() };
         let (hdi, bs) = (c.idx_head_dim, c.idx_block);
-        self.mv_shared(s.x.ptr, c.n_embd, &[(q, s.qg.ptr), (k, s.kin.ptr), (v, s.vin.ptr), (idx_k, kraw.at(pos * hdi * 4))])?;
+        self.mv_shared(s.x.ptr, c.n_embd, &[(q, s.qg.ptr), (k, s.kin.ptr), (v, s.vin.ptr), (idx_k, s.kr.ptr), (idx_q, s.qi.ptr)])?;
 
-        // QSA: pool the block this cell completes; past `topb` visible blocks, pick the top ones
+        // QSA: store the raw indexer key and pool the block this cell completes; score the complete blocks and
+        // select the cells (every cell while at most `topb` blocks are visible)
         let rope = [Arg::I32(c.n_rot as i32), Arg::F32(c.rope_base), Arg::F32(c.rms_eps)];
-        if (pos + 1) % bs == 0 {
-            let a = [Arg::Ptr(kraw.ptr), Arg::Ptr(*idx_k_norm), Arg::Ptr(kpool.ptr), Arg::I32((pos / bs) as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
-            self.gpu.launch3("fq_idx_pool", (1, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
-        }
-        let (nblk, topb) = ((pos + 1) / bs, c.idx_top_k / bs);
-        let (cells, n_cells) = if nblk > topb {
-            self.mv(idx_q, s.x.ptr, s.qi.ptr)?;
-            let a = [(&s.qi).into(), Arg::Ptr(*idx_q_norm), (&s.qi).into(), Arg::I32(hdi as i32), Arg::I32(pos as i32)];
-            self.gpu.launch3("fq_norm_rope", (c.idx_n_head as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
-            self.launch(
-                "fq_idx_score",
-                (nblk.div_ceil(8) as u32, 1),
-                256,
-                &[(&s.qi).into(), kpool.into(), (&s.iscore).into(), Arg::I32(nblk as i32), Arg::I32(c.idx_n_head as i32), Arg::I32(hdi as i32), Arg::F32(1.0 / (hdi as f32).sqrt())],
-            )?;
-            self.launch(
-                "fq_qsa_select",
-                (1, 1),
-                1024,
-                &[(&s.iscore).into(), Arg::I32(nblk as i32), Arg::I32(topb as i32), Arg::I32(bs as i32), Arg::I32(pos as i32), (&s.cells).into(), (&s.n_cells).into()],
-            )?;
-            (s.cells.ptr, s.n_cells.ptr)
-        } else {
-            (0, 0)
-        };
+        let pos = Arg::Ptr(s.pos.ptr);
+        let a = [(&s.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(bs as i32), Arg::I32(hdi as i32)];
+        self.gpu.launch3("fq_idx_store_pool", (1, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        let a = [(&s.qi).into(), Arg::Ptr(*idx_q_norm), (&s.qi).into(), Arg::I32(hdi as i32), pos];
+        self.gpu.launch3("fq_norm_rope", (c.idx_n_head as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        self.launch(
+            "fq_idx_score",
+            ((self.max_ctx / bs).div_ceil(8).max(1) as u32, 1),
+            256,
+            &[(&s.qi).into(), kpool.into(), (&s.iscore).into(), pos, Arg::I32(bs as i32), Arg::I32(c.idx_n_head as i32), Arg::I32(hdi as i32), Arg::F32(1.0 / (hdi as f32).sqrt())],
+        )?;
+        self.launch("fq_qsa_select", (1, 1), 1024, &[(&s.iscore).into(), pos, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&s.cells).into(), (&s.n_cells).into()])?;
+        let (cells, n_cells) = (s.cells.ptr, s.n_cells.ptr);
         let hd = c.head_dim;
         self.gpu.launch3(
             "fq_attn_prep",
@@ -599,7 +608,7 @@ impl Engine {
                 (&s.qrot).into(),
                 kc.into(),
                 vc.into(),
-                Arg::I32(pos as i32),
+                pos,
                 Arg::I32(c.n_head as i32),
                 Arg::I32(c.n_head_kv as i32),
                 Arg::I32(hd as i32),
@@ -621,7 +630,7 @@ impl Engine {
                 Arg::Ptr(n_cells),
                 (&s.scores).into(),
                 (&s.att).into(),
-                Arg::I32(pos as i32 + 1),
+                Arg::I32(0),
                 Arg::I32(c.n_head as i32),
                 Arg::I32(c.n_head_kv as i32),
                 Arg::I32(hd as i32),
@@ -666,17 +675,54 @@ impl Engine {
 
     /// Run one token through the model at the next position; returns the logits.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.enqueue_step(token)?;
+        self.gpu.read_f32(self.sc.logits.ptr, self.cfg.n_vocab).context("reading logits")
+    }
+
+    /// Run one token through the model; returns the greedy next token (argmax of the logits, on the GPU).
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        self.enqueue_step(token)?;
+        Ok(self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32)
+    }
+
+    /// Queue the step of `token` at the next position: its inputs (token, position, engram rows) are copied in
+    /// and the step runs, through the CUDA graph unless tracing, profiling or `eager`.
+    fn enqueue_step(&mut self, token: u32) -> Result<()> {
         let pos = self.tokens.len();
         if pos >= self.max_ctx {
             bail!("context full ({} tokens)", self.max_ctx);
         }
         ensure!((token as usize) < self.cfg.n_vocab, "token {token} out of range");
         self.tokens.push(token);
+        let s = &self.sc;
+        self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
+        self.gpu.write(s.pos.ptr, &(pos as i32).to_le_bytes())?;
+        self.ple_embed(pos)?;
+        if self.eager || self.trace.is_some() || self.gpu.profiling() {
+            return self.forward();
+        }
+        if self.graph.is_none() {
+            use flashqwen_cuda::cudarc::driver::sys;
+            self.gpu.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+            let r = self.forward();
+            let g = self.gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            r.context("capturing the step")?;
+            let g = g.context("instantiating the step graph")?.context("empty step graph")?;
+            g.upload()?;
+            self.graph = Some(g);
+        }
+        self.graph.as_ref().unwrap().launch().context("launching the step graph")?;
+        Ok(())
+    }
+
+    /// The kernels of one step (the token and position already in sc.tok / sc.pos, the engram rows in sc.e),
+    /// through the logits and the greedy next token. Records the trace when tracing.
+    fn forward(&self) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
         let (d, hcd) = (c.n_embd, c.hc_dim());
 
-        self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
+        self.gpu.set_tag("embd/");
         ops::gather_rows(&self.gpu, &self.embd, s.tok.ptr, 1, s.x.ptr)?;
         self.launch("fq_hc_init", grid(hcd), 256, &[(&s.x).into(), (&s.h).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32)])?;
         if let Some(t) = &self.trace {
@@ -687,36 +733,46 @@ impl Engine {
         for l in 0..c.n_layer {
             let layer = &self.layers[l];
             if let Some(w) = &layer.ple {
-                self.ple_embed(pos)?;
+                self.gpu.set_tag("ple/");
                 self.tap(|| "ple_embd".into(), s.e.ptr, d)?;
                 self.ple(w)?;
                 self.tap(|| format!("ple_gate-{l}"), s.pgate.ptr, c.hc)?;
                 self.tap(|| format!("ple_conv_out-{l}"), s.pconv.ptr, hcd)?;
             }
+            self.gpu.set_tag("hc/");
             self.hc_mix(&layer.hc_attn)?;
             self.tap(|| format!("hc_mixed_attn-{l}"), s.x.ptr, d)?;
             if c.is_recurrent[l] {
+                self.gpu.set_tag("delta/");
                 self.deltanet(l)?;
                 self.tap_delta(l)?;
                 self.tap(|| format!("linear_attn_out-{l}"), s.y.ptr, d)?;
             } else {
-                self.attention(l, pos)?;
+                self.gpu.set_tag("attn/");
+                self.attention(l)?;
                 self.tap(|| format!("attn_output-{l}"), s.y.ptr, d)?;
             }
+            self.gpu.set_tag("hc/");
             self.hc_post()?;
             self.tap(|| format!("hc_combine-{l}"), s.h.ptr, hcd)?;
             self.hc_mix(&layer.hc_ffn)?;
             self.tap(|| format!("hc_mixed-{l}"), s.x.ptr, d)?;
             self.tap(|| format!("hc_gate-{l}"), s.gate.ptr, hcd)?;
+            self.gpu.set_tag("moe/");
             self.moe(l)?;
             self.tap_moe(l)?;
             self.tap(|| format!("ffn_out-{l}"), s.y.ptr, d)?;
+            self.gpu.set_tag("hc/");
             self.hc_post()?;
             self.tap(|| format!("l_last-{l}"), s.h.ptr, hcd)?;
         }
+        self.gpu.set_tag("out/");
         self.hc_mix(&self.hc_out)?;
         self.tap(|| "result_norm".into(), s.x.ptr, d)?;
         self.mv(&self.output, s.x.ptr, s.logits.ptr)?;
-        self.gpu.read_f32(s.logits.ptr, c.n_vocab).context("reading logits")
+        self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
+        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), Arg::Ptr(0)])?;
+        self.gpu.set_tag("");
+        Ok(())
     }
 }

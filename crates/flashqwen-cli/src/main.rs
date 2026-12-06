@@ -77,6 +77,7 @@ fn main() -> Result<()> {
         Some("tokenize") if args.len() > 2 => tokenize(&args[1], &args[2], args.iter().any(|a| a == "--special")),
         Some("generate") if args.len() > 2 => run::generate(&args),
         Some("validate") if args.len() > 2 => run::validate(&args),
+        Some("bench") if args.len() > 1 => run::bench(&args),
         Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
         }
@@ -89,9 +90,9 @@ fn main() -> Result<()> {
              usage:\n\
              \x20 flashqwen serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY]   (planned)\n\
              \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N]   (greedy; special tokens parsed)\n\
-             \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME]   (logits and traced tensors\n\
+             \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME] [--no-trace]   (logits and traced tensors\n\
              \x20   against a tools/refdump dump; --show prints the per-position error of tensors named NAME*)\n\
-             \x20 flashqwen bench <model.gguf> [--ctx N] [--fill 0,8k,32k] [--gen N]                             (planned)\n\
+             \x20 flashqwen bench <model.gguf> [--ctx N] [--gen N] [--profile]   (decode speed; --profile times every kernel)\n\
              \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
              \x20 be in the same folder\n\
              \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type of the sparse\n\
@@ -315,5 +316,23 @@ fn smoke() -> Result<()> {
         best = best.min(t.elapsed().as_secs_f64());
     }
     println!("DRAM read bandwidth: {:.0} GB/s (decode roofline)", bytes as f64 / best / 1e9);
+
+    // host cost of a launch: tiny kernels queued back to back, then one sync
+    let small = gpu.alloc(4096)?;
+    let reps = 2000;
+    for _ in 0..2 {
+        gpu.sync()?;
+        let t = Instant::now();
+        for _ in 0..reps {
+            gpu.launch("fq_axpy_f32", (1, 1), 256, &[flashqwen_cuda::Arg::F32(1.0), (&small).into(), (&small).into(), flashqwen_cuda::Arg::I64(256)])?;
+        }
+        let tq = t.elapsed().as_secs_f64();
+        gpu.sync()?;
+        println!(
+            "launch overhead: {:.1} us/launch queued, {:.1} us/launch with the GPU drained",
+            tq * 1e6 / reps as f64,
+            t.elapsed().as_secs_f64() * 1e6 / reps as f64
+        );
+    }
     Ok(())
 }

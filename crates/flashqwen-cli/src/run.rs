@@ -38,9 +38,9 @@ pub fn generate(args: &[String]) -> Result<()> {
     let eos = eng.model.meta().u64("tokenizer.ggml.eos_token_id").ok().map(|v| v as u32);
 
     let t0 = Instant::now();
-    let mut logits = Vec::new();
+    let mut next = 0;
     for &t in &ids {
-        logits = eng.step(t)?;
+        next = eng.step_greedy(t)?;
     }
     let t_prefill = t0.elapsed().as_secs_f64();
     print!("{prompt}");
@@ -48,7 +48,6 @@ pub fn generate(args: &[String]) -> Result<()> {
     let t1 = Instant::now();
     let mut n = 0;
     while n < max_new {
-        let next = argmax(&logits) as u32;
         if Some(next) == eos {
             break;
         }
@@ -58,7 +57,7 @@ pub fn generate(args: &[String]) -> Result<()> {
         if n == max_new {
             break;
         }
-        logits = eng.step(next)?;
+        next = eng.step_greedy(next)?;
     }
     let t_gen = t1.elapsed().as_secs_f64();
     println!();
@@ -74,6 +73,60 @@ pub fn generate(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn num_arg(args: &[String], flag: &str, default: usize) -> Result<usize> {
+    match args.iter().position(|a| a == flag) {
+        Some(i) => args.get(i + 1).with_context(|| format!("{flag} needs a value"))?.parse().with_context(|| format!("{flag}: not a number")),
+        None => Ok(default),
+    }
+}
+
+/// `bench <model> [--gen N] [--profile]`: decode speed over N greedy steps after a short prompt; --profile then
+/// times every kernel of a few more steps (GPU time per kernel, by model section).
+pub fn bench(args: &[String]) -> Result<()> {
+    let gen_n = num_arg(args, "--gen", 64)?;
+    let mut eng = Engine::load(&args[1], ctx_arg(args, 4096)?)?;
+    let tok = Tokenizer::from_gguf(eng.model.meta())?;
+    let ids = tok.encode("The three largest moons of Jupiter are", true)?;
+    ensure!(ids.len() + gen_n + 8 <= eng.max_ctx, "--gen too large for the context");
+    let t0 = Instant::now();
+    let mut next = 0;
+    for &t in &ids {
+        next = eng.step_greedy(t)?;
+    }
+    let t_pre = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    for _ in 0..gen_n {
+        next = eng.step_greedy(next)?;
+    }
+    let t_gen = t1.elapsed().as_secs_f64();
+    println!(
+        "prompt {} tokens: {:.1} tok/s | decode {gen_n} tokens: {:.2} ms/token, {:.1} tok/s",
+        ids.len(),
+        ids.len() as f64 / t_pre,
+        t_gen * 1e3 / gen_n as f64,
+        gen_n as f64 / t_gen
+    );
+    if args.iter().any(|a| a == "--profile") {
+        let steps = 4;
+        eng.gpu.profile_start();
+        let tp = Instant::now();
+        for _ in 0..steps {
+            next = eng.step_greedy(next)?;
+        }
+        let wall = tp.elapsed().as_secs_f64() * 1e3 / steps as f64;
+        let rep = eng.gpu.profile_report()?;
+        let total: f64 = rep.iter().map(|r| r.2).sum::<f64>() / steps as f64;
+        let launches: usize = rep.iter().map(|r| r.1).sum::<usize>() / steps;
+        println!("profile over {steps} steps: {launches} launches/token, kernels {total:.2} ms/token (wall {wall:.2} ms with event overhead)");
+        println!("{:<28} {:>9} {:>10} {:>9} {:>6}", "kernel", "launches", "ms/token", "us/launch", "%");
+        for (name, n, t) in &rep {
+            let per = t / steps as f64;
+            println!("{name:<28} {:>9} {per:>10.3} {:>9.1} {:>5.1}%", n / steps, t * 1e3 / *n as f64, per / total * 100.0);
+        }
+    }
+    Ok(())
+}
+
 /// `validate <model> <refdir>`: run refdump's tokens through the engine and compare the logits at every position.
 pub fn validate(args: &[String]) -> Result<()> {
     let (path, dir) = (&args[1], Path::new(&args[2]));
@@ -85,7 +138,8 @@ pub fn validate(args: &[String]) -> Result<()> {
     let mut eng = Engine::load(path, ctx_arg(args, ids.len().max(16))?)?;
     ensure!(nv == eng.cfg.n_vocab, "vocabulary sizes differ: reference {nv}, model {}", eng.cfg.n_vocab);
     // intermediate tensors: compared when refdump wrote them (name -> per-token reference, worst relative error)
-    let trace = dir.join("manifest.tsv").exists();
+    // --no-trace: logits only, through the CUDA graph (tracing runs the step kernel by kernel)
+    let trace = dir.join("manifest.tsv").exists() && !args.iter().any(|a| a == "--no-trace");
     if trace {
         eng.trace = Some(Default::default());
     }

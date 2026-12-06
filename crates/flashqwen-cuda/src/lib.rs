@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use cudarc::driver::sys::CUdevice_attribute as Attr;
-use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 
 pub use cudarc;
@@ -65,6 +65,10 @@ pub struct Gpu {
     pub module: Arc<CudaModule>,
     pub info: DeviceInfo,
     funcs: std::sync::Mutex<HashMap<String, CudaFunction>>,
+    /// When set, every launch is bracketed by timing events (see `profile_start` / `profile_report`).
+    prof: std::sync::Mutex<Option<Vec<(String, CudaEvent, CudaEvent)>>>,
+    /// Section name prefixed to kernel names in the profile.
+    tag: std::sync::Mutex<&'static str>,
 }
 
 impl Gpu {
@@ -95,7 +99,7 @@ impl Gpu {
             .context("loading kernel fatbin: this build may not include your GPU architecture (see FLASHQWEN_CUDA_ARCHS)")?;
         // a real stream: the legacy default stream cannot be captured into a CUDA graph
         let stream = ctx.new_stream()?;
-        Ok(Self { ctx, stream, module, info, funcs: Default::default() })
+        Ok(Self { ctx, stream, module, info, funcs: Default::default(), prof: Default::default(), tag: std::sync::Mutex::new("") })
     }
 
     /// Free VRAM that can really be used: the smaller of CUDA's figure and NVML's device-wide one (on Windows CUDA
@@ -157,6 +161,20 @@ impl Gpu {
         Ok(out)
     }
 
+    /// Copy `n` values of a plain type from device to host (synchronizes the stream).
+    pub fn read<T: Copy + Default>(&self, src: u64, n: usize) -> Result<Vec<T>> {
+        let mut out = vec![T::default(); n];
+        unsafe {
+            cudarc::driver::result::memcpy_dtoh_async(
+                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, std::mem::size_of_val(&out[..])),
+                src,
+                self.stream.cu_stream(),
+            )
+        }?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
     pub fn sync(&self) -> Result<()> {
         Ok(self.stream.synchronize()?)
     }
@@ -179,8 +197,46 @@ impl Gpu {
             };
         }
         let cfg = LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: smem };
+        let mut prof = self.prof.lock().unwrap();
+        let ev0 = match prof.as_ref() {
+            Some(_) => Some(self.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?),
+            None => None,
+        };
         unsafe { l.launch(cfg) }.with_context(|| format!("launching {name}"))?;
+        if let (Some(p), Some(e0)) = (prof.as_mut(), ev0) {
+            let e1 = self.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            p.push((format!("{}{name}", self.tag.lock().unwrap()), e0, e1));
+        }
         Ok(())
+    }
+
+    /// Name the section the next launches belong to in the profile (e.g. "moe/").
+    pub fn set_tag(&self, tag: &'static str) {
+        *self.tag.lock().unwrap() = tag;
+    }
+
+    pub fn profiling(&self) -> bool {
+        self.prof.lock().unwrap().is_some()
+    }
+
+    /// Start timing every launch (GPU time between events around each kernel).
+    pub fn profile_start(&self) {
+        *self.prof.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Stop timing; returns (kernel, launches, total ms) sorted by time, the largest first.
+    pub fn profile_report(&self) -> Result<Vec<(String, usize, f64)>> {
+        let Some(v) = self.prof.lock().unwrap().take() else { return Ok(Vec::new()) };
+        self.sync()?;
+        let mut agg: HashMap<String, (usize, f64)> = HashMap::new();
+        for (name, a, b) in &v {
+            let e = agg.entry(name.clone()).or_default();
+            e.0 += 1;
+            e.1 += a.elapsed_ms(b)? as f64;
+        }
+        let mut out: Vec<(String, usize, f64)> = agg.into_iter().map(|(k, (n, t))| (k, n, t)).collect();
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        Ok(out)
     }
 }
 
