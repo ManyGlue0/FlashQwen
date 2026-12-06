@@ -801,7 +801,19 @@ impl Engine {
                 "fq_attn_combine",
                 (c.n_head as u32, 1),
                 hd as u32,
-                &[(&s.attn_part).into(), (&s.attn_ml).into(), (&s.qg).into(), (&s.att).into(), Arg::I32(c.n_head as i32), Arg::I32(c.n_head_kv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32)],
+                &[
+                    (&s.attn_part).into(),
+                    (&s.attn_ml).into(),
+                    (&s.qg).into(),
+                    (&s.att).into(),
+                    Arg::I32(c.n_head as i32),
+                    Arg::I32(c.n_head_kv as i32),
+                    Arg::I32(ns as i32),
+                    Arg::I32(hd as i32),
+                    Arg::Ptr(cells),
+                    Arg::Ptr(n_cells),
+                    Arg::I32(0),
+                ],
             )?;
             return self.mv(out, s.att.ptr, s.y.ptr);
         }

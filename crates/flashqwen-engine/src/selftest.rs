@@ -209,14 +209,14 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
             let split = format!("fq_attn_split_{}", nh / nkv);
             let sa = [(&bq).into(), (&bkc).into(), (&bvc).into(), Arg::Ptr(cl.0), Arg::Ptr(cl.1), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt())];
             gpu.launch(&split, (nkv as u32, ns as u32), 256, &sa)?;
-            gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32)])?;
+            gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), Arg::Ptr(cl.0), Arg::Ptr(cl.1), Arg::I32(t as i32)])?;
             check(name, rel(&gpu.read_f32(bo.ptr, nh * hd)?, &want), 1e-4);
         }
         // a few cells only: most chunks empty
         let few: Vec<i32> = vec![3, 900, 17];
         let (bfew, bnf) = (gpu.upload(as_bytes(&few))?, gpu.upload(as_bytes(&[few.len() as i32]))?);
         gpu.launch(&format!("fq_attn_split_{}", nh / nkv), (nkv as u32, ns as u32), 256, &[(&bq).into(), (&bkc).into(), (&bvc).into(), (&bfew).into(), (&bnf).into(), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt())])?;
-        gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32)])?;
+        gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), (&bfew).into(), (&bnf).into(), Arg::I32(t as i32)])?;
         check("split attention, 3 cells", rel(&gpu.read_f32(bo.ptr, nh * hd)?, &attn_cpu(&[3, 900, 17])), 1e-4);
     }
 
