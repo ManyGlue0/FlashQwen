@@ -654,14 +654,40 @@ impl Engine {
         let s = &self.sc;
         let Mixer::Delta { qkvz, ba, conv, dt_bias, ssm_a, norm, out } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Delta { conv: cst, s: sst } = &self.states[l] else { unreachable!() };
-        self.mv_shared(s.x.ptr, c.n_embd, &[(qkvz, s.qkvz.ptr), (ba, s.ba.ptr)])?;
         let cd = c.ssm_conv_dim();
-        self.launch(
-            "fq_conv",
-            grid(cd),
-            256,
-            &[(&s.qkvz).into(), cst.into(), Arg::Ptr(*conv), (&s.conv).into(), Arg::I32(cd as i32), Arg::I32(c.ssm_conv as i32), Arg::I32(1)],
-        )?;
+        if [8u32, 12, 13, 14, 23, codecs::Q8_0R].contains(&qkvz.fmt) && !ops::f32_act() {
+            // the input projection with the conv as its epilogue (fq_mv_conv), then beta / alpha
+            s.q8.quantize(&self.gpu, s.x.ptr, c.n_embd)?;
+            let t = ops::tpr(&self.gpu, qkvz.n, qkvz.k, 1).clamp(16, 64);
+            self.launch(
+                &format!("fq_mv_conv_{}", qkvz.fmt),
+                ((qkvz.n * t).div_ceil(256) as u32, 1),
+                256,
+                &[
+                    Arg::Ptr(qkvz.ptr),
+                    (&s.q8.xq).into(),
+                    (&s.q8.xd).into(),
+                    (&s.qkvz).into(),
+                    Arg::I32(qkvz.n as i32),
+                    Arg::I32(qkvz.k as i32),
+                    Arg::I32(cd as i32),
+                    cst.into(),
+                    Arg::Ptr(*conv),
+                    (&s.conv).into(),
+                    Arg::I32(c.ssm_conv as i32),
+                    Arg::I32(t as i32),
+                ],
+            )?;
+            ops::matvec(&self.gpu, ba, s.x.ptr, &s.q8, s.ba.ptr, false)?;
+        } else {
+            self.mv_shared(s.x.ptr, c.n_embd, &[(qkvz, s.qkvz.ptr), (ba, s.ba.ptr)])?;
+            self.launch(
+                "fq_conv",
+                grid(cd),
+                256,
+                &[(&s.qkvz).into(), cst.into(), Arg::Ptr(*conv), (&s.conv).into(), Arg::I32(cd as i32), Arg::I32(c.ssm_conv as i32), Arg::I32(1)],
+            )?;
+        }
         let z = s.qkvz.at(cd * 4);
         self.launch(
             "fq_deltanet",
