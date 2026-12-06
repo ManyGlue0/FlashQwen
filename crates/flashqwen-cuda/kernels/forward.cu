@@ -148,18 +148,20 @@ FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restric
     }
 }
 
-// Dense causal attention of one token over cells 0..T-1: grid n_head, block 256 (hd <= 256). scores: scratch
-// [n_head][T]. out[h] = softmax(q k / sqrt(hd)) v * sigmoid(gate[h]) (gate from qg).
-FQ_EXTERN void __launch_bounds__(256) fq_attn_dense(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
-                                                    const float* __restrict__ qg, float* __restrict__ scores, float* __restrict__ out, int T,
-                                                    int n_head, int n_kv, int hd, float scale) {
+// Attention of one token: grid n_head, block 256 (hd <= 256). Over cells 0..T-1, or with `cells` set over the
+// *n_cells cells listed there (the QSA selection). scores: scratch [n_head][T or *n_cells].
+// out[h] = softmax(q k * scale) v * sigmoid(gate[h]) (gate from qg).
+FQ_EXTERN void __launch_bounds__(256) fq_attn(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
+                                              const float* __restrict__ qg, const int* __restrict__ cells, const int* __restrict__ n_cells,
+                                              float* __restrict__ scores, float* __restrict__ out, int T, int n_head, int n_kv, int hd, float scale) {
     const int h = blockIdx.x, kvh = h / (n_head / n_kv), w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    if (cells) T = *n_cells;
     __shared__ float qs[256];
     for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[h * hd + i];
     __syncthreads();
     float* sc = scores + (size_t)h * T;
     for (int t = w; t < T; t += nw) {
-        const float* k = kc + ((size_t)t * n_kv + kvh) * hd;
+        const float* k = kc + ((size_t)(cells ? cells[t] : t) * n_kv + kvh) * hd;
         float d = 0.0f;
         for (int i = lane; i < hd; i += 32) d += qs[i] * k[i];
         d = warp_sum(d);
@@ -178,8 +180,104 @@ FQ_EXTERN void __launch_bounds__(256) fq_attn_dense(const float* __restrict__ q,
     s = block_sum(s);  // its barriers also publish the sc[] writes
     for (int i = threadIdx.x; i < hd; i += blockDim.x) {
         float acc = 0.0f;
-        for (int t = 0; t < T; ++t) acc += sc[t] * vc[((size_t)t * n_kv + kvh) * hd + i];
+        for (int t = 0; t < T; ++t) acc += sc[t] * vc[((size_t)(cells ? cells[t] : t) * n_kv + kvh) * hd + i];
         out[h * hd + i] = acc / s * sigm(qg[(size_t)h * 2 * hd + hd + i]);
+    }
+}
+
+// ---- QSA block index ------------------------------------------------------------------------------------------
+
+// grid = heads, block = hd: y[h] = rope(rms(x[h]) * w, pos) (w shared by the heads)
+FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, int pos, int n_rot, float base,
+                            float eps) {
+    extern __shared__ float t[];
+    const int i = threadIdx.x;
+    const float v = x[blockIdx.x * hd + i];
+    const float ss = block_sum(v * v);
+    t[i] = v / sqrtf(ss / hd + eps) * w[i];
+    __syncthreads();
+    y[blockIdx.x * hd + i] = rope_at(t, i, pos, n_rot, base);
+}
+
+// Pooled key of block b (cells bs*b .. bs*b+bs-1, complete): rope(rms(mean of their raw keys) * w, pos of the
+// first cell) -> kpool[b]. One block of hd threads.
+FQ_EXTERN void fq_idx_pool(const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool, int b, int bs, int hd, int n_rot,
+                           float base, float eps) {
+    extern __shared__ float t[];
+    const int i = threadIdx.x;
+    float m = 0.0f;
+    for (int j = 0; j < bs; ++j) m += kraw[((size_t)b * bs + j) * hd + i];
+    m /= (float)bs;
+    const float ss = block_sum(m * m);
+    t[i] = m / sqrtf(ss / hd + eps) * w[i];
+    __syncthreads();
+    kpool[(size_t)b * hd + i] = rope_at(t, i, b * bs, n_rot, base);
+}
+
+// Block scores: warp per block b < nblk: sum_h relu(qi[h] . kpool[b]) * scale
+FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, int nblk, int n_ih, int hd,
+                            float scale) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= nblk) return;
+    const float* k = kpool + (size_t)b * hd;
+    float tot = 0.0f;
+    for (int h = 0; h < n_ih; ++h) {
+        float d = 0.0f;
+        for (int i = lane; i < hd; i += 32) d += qi[h * hd + i] * k[i];
+        tot += fmaxf(warp_sum(d), 0.0f);
+    }
+    if (lane == 0) score[b] = tot * scale;
+}
+
+// The cells token r attends to: the cells of its top `topb` complete blocks by score (scores >= 0) plus its tail
+// (cells bs * nblk .. r). One block of 1024 threads; writes cells[] and *n_cells. The k-th largest score is
+// found by bisection on the float bits (non-negative floats order as their bits); ties at it are taken in block
+// order until topb blocks are picked.
+FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, int nblk, int topb, int bs, int r, int* __restrict__ cells,
+                                                     int* __restrict__ n_cells) {
+    __shared__ int cnt, n_gt, n_eq, pos;
+    const unsigned* sb = reinterpret_cast<const unsigned*>(score);
+    unsigned lo = 0, hi = 0x7f800000u;  // count(>= lo) >= topb > count(>= hi + 1)
+    while (lo < hi) {
+        const unsigned mid = lo + (hi - lo + 1) / 2;
+        if (threadIdx.x == 0) cnt = 0;
+        __syncthreads();
+        int c = 0;
+        for (int b = threadIdx.x; b < nblk; b += blockDim.x) c += sb[b] >= mid;
+        atomicAdd(&cnt, c);
+        __syncthreads();
+        if (cnt >= topb) lo = mid; else hi = mid - 1;
+        __syncthreads();
+    }
+    const unsigned th = lo;
+    if (threadIdx.x == 0) { n_gt = 0; n_eq = 0; }
+    __syncthreads();
+    int c = 0;
+    for (int b = threadIdx.x; b < nblk; b += blockDim.x) c += sb[b] > th;
+    atomicAdd(&n_gt, c);
+    __syncthreads();
+    const int need_eq = topb - n_gt;
+    // strictly greater: any order; equal: the first need_eq in block order (serial, ties are rare except at 0)
+    if (threadIdx.x == 0) pos = 0;
+    __syncthreads();
+    for (int b = threadIdx.x; b < nblk; b += blockDim.x) {
+        if (sb[b] > th) {
+            const int p = atomicAdd(&pos, bs);
+            for (int j = 0; j < bs; ++j) cells[p + j] = b * bs + j;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int p = pos, e = 0;
+        for (int b = 0; b < nblk && e < need_eq; ++b) {
+            if (sb[b] == th) {
+                for (int j = 0; j < bs; ++j) cells[p + j] = b * bs + j;
+                p += bs;
+                ++e;
+            }
+        }
+        for (int t = nblk * bs; t <= r; ++t) cells[p++] = t;
+        *n_cells = p;
     }
 }
 

@@ -30,7 +30,7 @@ fn ctx_arg(args: &[String], default: usize) -> Result<usize> {
 pub fn generate(args: &[String]) -> Result<()> {
     let (path, prompt) = (&args[1], &args[2]);
     let max_new: usize = args.get(3).filter(|a| !a.starts_with("--")).map_or(Ok(64), |s| s.parse()).context("max_tokens: not a number")?;
-    let mut eng = Engine::load(path, ctx_arg(args, 2048)?)?;
+    let mut eng = Engine::load(path, ctx_arg(args, 4096)?)?;
     let tok = Tokenizer::from_gguf(eng.model.meta())?;
     let ids = tok.encode(prompt, true)?;
     ensure!(!ids.is_empty(), "empty prompt");

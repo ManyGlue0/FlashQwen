@@ -1,8 +1,7 @@
 //! The Qwen4 model on the GPU and its decode step (docs/MODEL.md): one token at a time, f32 activations, the
 //! reference kernels of kernels/forward.cu. This is the correctness baseline the faster paths are checked against.
 //!
-//! Limits of this first version: one sequence, contexts of up to `idx_top_k` tokens (2048: there every QSA layer is
-//! plain causal attention, so the block indexer is not needed yet), no MTP.
+//! Limits of this first version: one sequence, f32 KV cache, no MTP.
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -34,7 +33,7 @@ struct Moe {
 
 enum Mixer {
     Delta { qkvz: Mat, ba: Mat, conv: u64, dt_bias: u64, ssm_a: u64, norm: u64, out: Mat },
-    Attn { q: Mat, k: Mat, v: Mat, q_norm: u64, k_norm: u64, out: Mat },
+    Attn { q: Mat, k: Mat, v: Mat, q_norm: u64, k_norm: u64, out: Mat, idx_k: Mat, idx_q: Mat, idx_k_norm: u64, idx_q_norm: u64 },
 }
 
 struct PleW {
@@ -57,7 +56,8 @@ struct Layer {
 /// Per-layer recurrent state and KV cache.
 enum LayerState {
     Delta { conv: DevBuf, s: DevBuf },
-    Attn { k: DevBuf, v: DevBuf },
+    /// K and V per cell, the indexer's raw key per cell and pooled key per complete block
+    Attn { k: DevBuf, v: DevBuf, kraw: DevBuf, kpool: DevBuf },
 }
 
 /// Device scratch for one decode step.
@@ -83,6 +83,10 @@ struct Scratch {
     qrot: DevBuf,
     att: DevBuf,
     scores: DevBuf,
+    qi: DevBuf,
+    iscore: DevBuf,
+    cells: DevBuf,
+    n_cells: DevBuf,
     // MoE
     router: DevBuf,
     ids: DevBuf,
@@ -196,7 +200,8 @@ impl Engine {
         let model = Model::open(path)?;
         let n_vocab = model.require("token_embd.weight")?.dims[1] as usize;
         let cfg = Config::from_gguf(model.meta())?.with_vocab(n_vocab);
-        ensure!(max_ctx <= cfg.idx_top_k, "this build supports contexts up to {} tokens (QSA block selection is not implemented yet)", cfg.idx_top_k);
+        ensure!(max_ctx <= cfg.context_length, "--ctx {max_ctx} is above the model's context length {}", cfg.context_length);
+        ensure!(cfg.idx_head_dim <= 1024 && cfg.idx_top_k / cfg.idx_block >= 1, "unsupported indexer shape");
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
         ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
         ensure!(cfg.n_expert <= 1024, "too many experts");
@@ -227,6 +232,10 @@ impl Engine {
                     q_norm: ld.vec_f32(&p("attn_q_norm.weight"))?,
                     k_norm: ld.vec_f32(&p("attn_k_norm.weight"))?,
                     out: ld.mat(&p("attn_output.weight"))?,
+                    idx_k: ld.mat(&p("indexer.k_proj.weight"))?,
+                    idx_q: ld.mat(&p("indexer.q_proj.weight"))?,
+                    idx_k_norm: ld.vec_f32(&p("indexer.k_norm.weight"))?,
+                    idx_q_norm: ld.vec_f32(&p("indexer.q_norm.weight"))?,
                 }
             };
             let ple = match &cfg.ple {
@@ -287,7 +296,12 @@ impl Engine {
                 }
             } else {
                 let n = max_ctx * cfg.n_head_kv * cfg.head_dim;
-                LayerState::Attn { k: f32buf(&gpu, n)?, v: f32buf(&gpu, n)? }
+                LayerState::Attn {
+                    k: f32buf(&gpu, n)?,
+                    v: f32buf(&gpu, n)?,
+                    kraw: f32buf(&gpu, max_ctx * cfg.idx_head_dim)?,
+                    kpool: f32buf(&gpu, max_ctx.div_ceil(cfg.idx_block) * cfg.idx_head_dim)?,
+                }
             });
         }
         let ple_state = match &cfg.ple {
@@ -315,7 +329,11 @@ impl Engine {
             vin: f32buf(&gpu, cfg.n_head_kv * cfg.head_dim)?,
             qrot: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
             att: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
-            scores: f32buf(&gpu, cfg.n_head * max_ctx)?,
+            scores: f32buf(&gpu, cfg.n_head * max_ctx.min(cfg.idx_top_k + cfg.idx_block))?,
+            qi: f32buf(&gpu, cfg.idx_n_head * cfg.idx_head_dim)?,
+            iscore: f32buf(&gpu, max_ctx.div_ceil(cfg.idx_block))?,
+            cells: gpu.alloc((cfg.idx_top_k + cfg.idx_block) * 4)?,
+            n_cells: gpu.alloc(4)?,
             router: f32buf(&gpu, cfg.n_expert)?,
             ids: gpu.alloc(eu * 4)?,
             wts: f32buf(&gpu, eu)?,
@@ -495,9 +513,38 @@ impl Engine {
     fn attention(&self, l: usize, pos: usize) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
-        let Mixer::Attn { q, k, v, q_norm, k_norm, out } = &self.layers[l].mixer else { unreachable!() };
-        let LayerState::Attn { k: kc, v: vc } = &self.states[l] else { unreachable!() };
-        self.mv_shared(s.x.ptr, c.n_embd, &[(q, s.qg.ptr), (k, s.kin.ptr), (v, s.vin.ptr)])?;
+        let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_q, idx_k_norm, idx_q_norm } = &self.layers[l].mixer else { unreachable!() };
+        let LayerState::Attn { k: kc, v: vc, kraw, kpool } = &self.states[l] else { unreachable!() };
+        let (hdi, bs) = (c.idx_head_dim, c.idx_block);
+        self.mv_shared(s.x.ptr, c.n_embd, &[(q, s.qg.ptr), (k, s.kin.ptr), (v, s.vin.ptr), (idx_k, kraw.at(pos * hdi * 4))])?;
+
+        // QSA: pool the block this cell completes; past `topb` visible blocks, pick the top ones
+        let rope = [Arg::I32(c.n_rot as i32), Arg::F32(c.rope_base), Arg::F32(c.rms_eps)];
+        if (pos + 1) % bs == 0 {
+            let a = [Arg::Ptr(kraw.ptr), Arg::Ptr(*idx_k_norm), Arg::Ptr(kpool.ptr), Arg::I32((pos / bs) as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
+            self.gpu.launch3("fq_idx_pool", (1, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        }
+        let (nblk, topb) = ((pos + 1) / bs, c.idx_top_k / bs);
+        let (cells, n_cells) = if nblk > topb {
+            self.mv(idx_q, s.x.ptr, s.qi.ptr)?;
+            let a = [(&s.qi).into(), Arg::Ptr(*idx_q_norm), (&s.qi).into(), Arg::I32(hdi as i32), Arg::I32(pos as i32)];
+            self.gpu.launch3("fq_norm_rope", (c.idx_n_head as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+            self.launch(
+                "fq_idx_score",
+                (nblk.div_ceil(8) as u32, 1),
+                256,
+                &[(&s.qi).into(), kpool.into(), (&s.iscore).into(), Arg::I32(nblk as i32), Arg::I32(c.idx_n_head as i32), Arg::I32(hdi as i32), Arg::F32(1.0 / (hdi as f32).sqrt())],
+            )?;
+            self.launch(
+                "fq_qsa_select",
+                (1, 1),
+                1024,
+                &[(&s.iscore).into(), Arg::I32(nblk as i32), Arg::I32(topb as i32), Arg::I32(bs as i32), Arg::I32(pos as i32), (&s.cells).into(), (&s.n_cells).into()],
+            )?;
+            (s.cells.ptr, s.n_cells.ptr)
+        } else {
+            (0, 0)
+        };
         let hd = c.head_dim;
         self.gpu.launch3(
             "fq_attn_prep",
@@ -523,7 +570,7 @@ impl Engine {
             ],
         )?;
         self.launch(
-            "fq_attn_dense",
+            "fq_attn",
             (c.n_head as u32, 1),
             256,
             &[
@@ -531,6 +578,8 @@ impl Engine {
                 kc.into(),
                 vc.into(),
                 (&s.qg).into(),
+                Arg::Ptr(cells),
+                Arg::Ptr(n_cells),
                 (&s.scores).into(),
                 (&s.att).into(),
                 Arg::I32(pos as i32 + 1),
