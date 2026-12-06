@@ -88,7 +88,9 @@ fn main() -> Result<()> {
             "FlashQwen {} - Qwen4-35B-A3B inference on NVIDIA GPUs\n\n\
              usage:\n\
              \x20 flashqwen serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY]   (planned)\n\
-             \x20 flashqwen generate <model.gguf> <prompt> [max_tokens]                                           (planned)\n\
+             \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N]   (greedy; special tokens parsed)\n\
+             \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME]   (logits and traced tensors\n\
+             \x20   against a tools/refdump dump; --show prints the per-position error of tensors named NAME*)\n\
              \x20 flashqwen bench <model.gguf> [--ctx N] [--fill 0,8k,32k] [--gen N]                             (planned)\n\
              \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
              \x20 be in the same folder\n\

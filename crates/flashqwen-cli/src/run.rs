@@ -91,6 +91,8 @@ pub fn validate(args: &[String]) -> Result<()> {
     }
     let mut refs: HashMap<String, Option<npy::Npy>> = HashMap::new();
     let mut errs: Vec<(String, f64, usize)> = Vec::new();
+    // --show NAME: print the per-position error of every traced tensor whose name contains NAME
+    let show = args.iter().position(|a| a == "--show").and_then(|i| args.get(i + 1)).cloned();
 
     println!("{:>5} {:>8}  {:>9} {:>9} {:>9}  {:>7} {:>7}  top-1", "pos", "token", "max|d|", "rms d", "KL", "ref", "ours");
     let (mut agree, mut worst_kl, mut sum_kl) = (0usize, 0f64, 0f64);
@@ -108,6 +110,10 @@ pub fn validate(args: &[String]) -> Result<()> {
                 let rr = &r.data[i * per..(i + 1) * per];
                 let scale = rr.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-20) as f64;
                 let d = v.iter().zip(rr).fold(0f64, |m, (a, b)| m.max((*a as f64 - *b as f64).abs())) / scale;
+                if show.as_ref().is_some_and(|s| name.contains(s.as_str())) {
+                    let rel = (v.iter().zip(rr).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / rr.iter().map(|b| (*b as f64).powi(2)).sum::<f64>().max(1e-30)).sqrt();
+                    println!("        {name:<24} pos {i}: max|d|/max {d:.2e}  rel L2 {rel:.2e}");
+                }
                 match errs.iter_mut().find(|e| e.0 == *name) {
                     Some(e) => {
                         if d > e.1 {

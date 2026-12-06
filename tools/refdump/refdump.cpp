@@ -1,7 +1,7 @@
 // refdump: run the reference llama.cpp on a prompt and dump named intermediate tensors as .npy files.
 // (Adapted from InklingEngine's tools/refdump for Qwen4: the engram table stays in system RAM.)
 //
-//   refdump -m model.gguf -o outdir [-p "text" | -f prompt.txt] [-r regex] [-c n_ctx] [--kv f16|q8_0] [--special] [--every S]
+//   refdump -m model.gguf -o outdir [-p "text" | -f prompt.txt] [-r regex] [-c n_ctx] [--kv f16|f32|q8_0] [--special] [--every S] [--seq]
 //
 // Writes:
 //   outdir/tokens.npy           int32 [n_tokens]
@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -61,6 +62,11 @@ struct dump_state {
     std::regex  re;
     std::ofstream manifest;
     int         n_dumped = 0;
+    // --seq: tensors of the current single-token step (a later tensor of the same name replaces an earlier one, as in a
+    // batch dump), appended to `acc` after each step and written at the end as [n_tokens, elements]
+    bool seq = false;
+    std::map<std::string, std::vector<float>> step, acc;
+    std::map<std::string, std::string> info;
 };
 
 static bool eval_cb(struct ggml_tensor * t, bool ask, void * ud) {
@@ -103,6 +109,12 @@ static bool eval_cb(struct ggml_tensor * t, bool ask, void * ud) {
     std::vector<int64_t> shape;
     int nd = ggml_n_dims(t);
     for (int i = nd - 1; i >= 0; --i) shape.push_back(t->ne[i]);
+    if (st->seq) {
+        st->step[name] = std::move(out);
+        st->info[name] = std::string(ggml_type_name(t->type)) + '\t' + std::to_string(t->ne[0]) + '\t' + std::to_string(t->ne[1]) + '\t' +
+                         std::to_string(t->ne[2]) + '\t' + std::to_string(t->ne[3]) + '\t' + ggml_op_desc(t);
+        return true;
+    }
     std::string fname = name;
     for (auto & c : fname) if (c == '/' || c == '\\' || c == ':' || c == ' ') c = '_';
     write_npy(st->dir / (fname + ".npy"), "<f4", out.data(), sizeof(float), shape);
@@ -124,6 +136,7 @@ int main(int argc, char ** argv) {
     std::string kv = "f16";
     bool special = false;
     int every = 0;
+    bool seq = false;  // decode the prompt one token per llama_decode (the single-token path: mmvq, recurrent delta net)
     std::string lora, toks_file;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -142,6 +155,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv = next();
         else if (a == "--special") special = true;
         else if (a == "--every") every = std::stoi(next());
+        else if (a == "--seq") seq = true;
         else if (a == "--lora") lora = next();
         else if (a == "--tokens") toks_file = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
@@ -192,7 +206,7 @@ int main(int argc, char ** argv) {
     if (every > 0) cp.n_ubatch = 256;
     if (every > 0) st.re = std::regex("^$");
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cp.type_k = cp.type_v = kv == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    cp.type_k = cp.type_v = kv == "q8_0" ? GGML_TYPE_Q8_0 : kv == "f32" ? GGML_TYPE_F32 : GGML_TYPE_F16;
     cp.cb_eval = eval_cb;
     cp.cb_eval_user_data = &st;
     llama_context * ctx = llama_init_from_model(mdl, cp);
@@ -235,6 +249,45 @@ int main(int argc, char ** argv) {
         write_npy(fs::path(outdir) / "tokens.npy", "<i4", ti.data(), sizeof(int32_t), {nt});
         fprintf(stderr, "refdump: %d tokens, logits at %zu positions to %s\n", nt, pos.size(), outdir.c_str());
         llama_batch_free(b);
+        llama_free(ctx);
+        llama_model_free(mdl);
+        return 0;
+    }
+
+    if (seq) {
+        st.seq = true;
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        std::vector<float> logits((size_t) nt * n_vocab);
+        llama_batch b1 = llama_batch_init(1, 0, 1);
+        for (int i = 0; i < nt; ++i) {
+            b1.token[0] = toks[i];
+            b1.pos[0] = i;
+            b1.n_seq_id[0] = 1;
+            b1.seq_id[0][0] = 0;
+            b1.logits[0] = 1;
+            b1.n_tokens = 1;
+            st.step.clear();
+            if (llama_decode(ctx, b1) != 0) { fprintf(stderr, "decode failed at %d\n", i); return 1; }
+            memcpy(&logits[(size_t) i * n_vocab], llama_get_logits_ith(ctx, 0), n_vocab * sizeof(float));
+            for (auto & [k, v] : st.step) {
+                auto & a = st.acc[k];
+                if (a.size() != (size_t) i * v.size()) a.resize((size_t) i * v.size(), NAN);  // missing at earlier steps
+                a.insert(a.end(), v.begin(), v.end());
+            }
+        }
+        for (auto & [k, a] : st.acc) {
+            if (a.size() % nt) continue;
+            std::string fname = k;
+            for (auto & c : fname) if (c == '/' || c == '\\' || c == ':' || c == ' ') c = '_';
+            write_npy(st.dir / (fname + ".npy"), "<f4", a.data(), sizeof(float), {(int64_t) nt, (int64_t) (a.size() / nt)});
+            st.manifest << k << '\t' << st.info[k] << '\n';
+            st.n_dumped++;
+        }
+        write_npy(fs::path(outdir) / "logits.npy", "<f4", logits.data(), sizeof(float), {nt, n_vocab});
+        std::vector<int32_t> ti(toks.begin(), toks.end());
+        write_npy(fs::path(outdir) / "tokens.npy", "<i4", ti.data(), sizeof(int32_t), {nt});
+        fprintf(stderr, "refdump: decoded %d tokens one at a time, wrote %d tensors + logits to %s\n", nt, st.n_dumped, outdir.c_str());
+        llama_batch_free(b1);
         llama_free(ctx);
         llama_model_free(mdl);
         return 0;

@@ -126,3 +126,38 @@ FQ_EXTERN void __launch_bounds__(256) fq_mv_q_ex(const uint8_t* __restrict__ w, 
     acc = warp_sum(acc);
     if (lane == 0) y[(size_t)s * N + row] = acc;
 }
+
+// y[n] (+)= W[n] . x with x kept in f32 (no q8_1 rounding of the activations): slower, for accuracy checks.
+template <int FM>
+__device__ __forceinline__ float mvx_dot(const uint8_t* __restrict__ w, const float* __restrict__ x, size_t row, int K, int lane) {
+    const uint8_t* r = w + row * cdc::row_bytes(FM, K);
+    const cdc::Tabs T = cdc::global_tabs(FM);
+    float acc = 0.0f;
+    for (int g = lane; g < K / 32; g += 32) {
+        const cdc::G32 q = cdc::g32t(FM, r, g, T);
+        const float* xg = x + 32 * g;
+        float t0 = 0.0f, t1 = 0.0f, s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float a = (float)(int8_t)(q.q[i >> 2] >> (8 * (i & 3))), b = (float)(int8_t)(q.q[4 + (i >> 2)] >> (8 * (i & 3)));
+            t0 = fmaf(a, xg[i], t0);
+            t1 = fmaf(b, xg[16 + i], t1);
+            s0 += xg[i];
+            s1 += xg[16 + i];
+        }
+        acc += q.s0 * t0 + q.s1 * t1 - q.m * (s0 + s1);
+    }
+    return acc;
+}
+
+FQ_EXTERN void __launch_bounds__(256) fq_mv_qx(const uint8_t* __restrict__ w, int fmt, const float* __restrict__ x, float* __restrict__ y, int N, int K,
+                                               int add) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= N) return;
+    float acc = 0.0f;
+#define FQ_MVX(FM) acc = mvx_dot<FM>(w, x, row, K, lane)
+    CDC_DISPATCH(fmt, FQ_MVX)
+#undef FQ_MVX
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = add ? y[row] + acc : acc;
+}

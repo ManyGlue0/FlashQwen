@@ -4,9 +4,10 @@
 built for this one model: the Gated DeltaNet layers, Qwen Sparse Attention, the 256-expert MoE, the n-gram
 embedding (engram) and the MTP head each get their own fused, specialized kernels.
 
-> **Status: early work in progress.** The first forward pass is written (a plain f32 reference path, one token at
-> a time) and is being validated against llama.cpp; it is not fast yet. Built in the style of
-> [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
+> **Status: early work in progress.** The first forward pass (a plain f32 reference path, one token at a time)
+> is correct: it matches llama.cpp as closely as llama.cpp's own batched and single-token runs match each other,
+> and it generates coherent text. It is not fast yet (about 7 tok/s on an RTX 3090); speed is the next milestone.
+> Built in the style of [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
 
@@ -33,6 +34,21 @@ cargo run --release -p hfget -- unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF1
 
 It fetches byte ranges over several connections straight from the CDN, resumes an interrupted run, and checks each
 file's SHA-256.
+
+## Validating against llama.cpp
+
+`tools/refdump` runs llama.cpp on a prompt and writes its tokens, logits and named intermediate tensors as `.npy`
+files; `flashqwen validate` replays the tokens and reports, per position, the logit difference, the KL divergence and
+top-1 agreement, then the worst error of every traced tensor (the first layer that goes wrong stands out).
+
+```sh
+refdump -m <model.gguf> -o dumps/jupiter -p "The three largest moons of Jupiter are" --kv f32 --seq
+flashqwen validate <model.gguf> dumps/jupiter [--show linear_attn_out-0]
+```
+
+`--seq` decodes the prompt one token per call, the path FlashQwen takes (without it the prompt runs as one batch,
+through llama.cpp's chunked tensor-core DeltaNet). The two llama.cpp modes differ from each other by about 4e-3
+(relative) after the first layer and by a logit KL of up to 2e-2 over 7 tokens; FlashQwen sits within that band.
 
 ## Documentation
 

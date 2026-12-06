@@ -387,6 +387,45 @@ impl Engine {
         Ok(())
     }
 
+    /// While tracing: q and k after the conv and their l2 norm (as llama.cpp's q/k_conv_predelta).
+    fn tap_delta(&self, l: usize) -> Result<()> {
+        let Some(t) = &self.trace else { return Ok(()) };
+        let c = &self.cfg;
+        let n = c.ssm_k_heads * 128;
+        let conv = self.gpu.read_f32(self.sc.conv.ptr, 2 * n)?;
+        let mut t = t.borrow_mut();
+        t.push((format!("conv_output_silu-{l}"), self.gpu.read_f32(self.sc.conv.ptr, c.ssm_conv_dim())?));
+        for (i, name) in ["q_conv_predelta", "k_conv_predelta"].iter().enumerate() {
+            let mut v = conv[i * n..(i + 1) * n].to_vec();
+            for h in v.chunks_mut(128) {
+                let nrm = h.iter().map(|x| x * x).sum::<f32>().sqrt().max(c.rms_eps);
+                h.iter_mut().for_each(|x| *x /= nrm);
+            }
+            t.push((format!("{name}-{l}"), v));
+        }
+        Ok(())
+    }
+
+    /// While tracing: the routed sum and the gated shared expert, rebuilt on the CPU from the MoE scratch.
+    fn tap_moe(&self, l: usize) -> Result<()> {
+        let Some(t) = &self.trace else { return Ok(()) };
+        let (c, s) = (&self.cfg, &self.sc);
+        let (d, eu) = (c.n_embd, c.n_expert_used);
+        let ed = self.gpu.read_f32(s.ed.ptr, eu * d)?;
+        let wts = self.gpu.read_f32(s.wts.ptr, eu)?;
+        let sd = self.gpu.read_f32(s.sd.ptr, d)?;
+        let sg = self.gpu.read_f32(s.sgate.ptr, 1)?[0];
+        let routed: Vec<f32> = (0..d).map(|i| (0..eu).map(|e| wts[e] * ed[e * d + i]).sum()).collect();
+        let g = 1.0 / (1.0 + (-sg).exp());
+        let mut t = t.borrow_mut();
+        t.push((format!("ffn_moe_out-{l}"), routed));
+        t.push((format!("ffn_moe_logits-{l}"), self.gpu.read_f32(s.router.ptr, c.n_expert)?));
+        t.push((format!("ffn_shexp-{l}"), sd.clone()));
+        t.push((format!("shared_expert_gate-{l}"), vec![sg]));
+        t.push((format!("ffn_shexp_gated-{l}"), sd.iter().map(|v| v * g).collect()));
+        Ok(())
+    }
+
     fn launch(&self, name: &str, grid: (u32, u32), block: u32, args: &[Arg]) -> Result<()> {
         self.gpu.launch(name, grid, block, args)
     }
@@ -655,16 +694,22 @@ impl Engine {
                 self.tap(|| format!("ple_conv_out-{l}"), s.pconv.ptr, hcd)?;
             }
             self.hc_mix(&layer.hc_attn)?;
+            self.tap(|| format!("hc_mixed_attn-{l}"), s.x.ptr, d)?;
             if c.is_recurrent[l] {
                 self.deltanet(l)?;
+                self.tap_delta(l)?;
                 self.tap(|| format!("linear_attn_out-{l}"), s.y.ptr, d)?;
             } else {
                 self.attention(l, pos)?;
                 self.tap(|| format!("attn_output-{l}"), s.y.ptr, d)?;
             }
             self.hc_post()?;
+            self.tap(|| format!("hc_combine-{l}"), s.h.ptr, hcd)?;
             self.hc_mix(&layer.hc_ffn)?;
+            self.tap(|| format!("hc_mixed-{l}"), s.x.ptr, d)?;
+            self.tap(|| format!("hc_gate-{l}"), s.gate.ptr, hcd)?;
             self.moe(l)?;
+            self.tap_moe(l)?;
             self.tap(|| format!("ffn_out-{l}"), s.y.ptr, d)?;
             self.hc_post()?;
             self.tap(|| format!("l_last-{l}"), s.h.ptr, hcd)?;

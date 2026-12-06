@@ -67,11 +67,19 @@ impl Q8 {
 }
 
 /// y (+)= W x. Quantized W reads the activations from `q` (already quantized from x); float W reads x itself.
+/// FLASHQWEN_F32_ACT=1: quantized matvecs read the activations in f32 instead of q8_1 (accuracy experiments).
+pub fn f32_act() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("FLASHQWEN_F32_ACT").is_ok_and(|v| v == "1"))
+}
+
 pub fn matvec(gpu: &Gpu, w: &Mat, x: u64, q: &Q8, y: u64, add: bool) -> Result<()> {
     let grid = (w.n.div_ceil(8) as u32, 1);
     let (n, k, add) = (Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::I32(add as i32));
     if codecs::is_float(w.fmt) {
         gpu.launch("fq_mv_f", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(x), Arg::Ptr(y), n, k, add])
+    } else if f32_act() {
+        gpu.launch("fq_mv_qx", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(x), Arg::Ptr(y), n, k, add])
     } else {
         gpu.launch("fq_mv_q", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&q.xq).into(), (&q.xd).into(), Arg::Ptr(y), n, k, add])
     }
