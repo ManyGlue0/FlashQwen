@@ -90,6 +90,10 @@ struct Scratch {
     qrot: DevBuf,
     att: DevBuf,
     scores: DevBuf,
+    /// split attention: chunks per KV head, partial sums [n_head][attn_ns][head dim] and (max, sum) pairs
+    attn_ns: usize,
+    attn_part: DevBuf,
+    attn_ml: DevBuf,
     qi: DevBuf,
     iscore: DevBuf,
     cells: DevBuf,
@@ -351,6 +355,11 @@ impl Engine {
                     Some(s) => f32::from_le_bytes(model.data(s)[..4].try_into().unwrap()),
                     None => 1.0,
                 };
+                // the table is read at 16 random rows per token: from RAM once this background read is through, not
+                // from the disk (FLASHQWEN_NO_WARM=1 leaves it to the OS cache)
+                if !std::env::var("FLASHQWEN_NO_WARM").is_ok_and(|v| v == "1") {
+                    model.warm(&t);
+                }
                 Some(Engram { t, scale })
             }
             None => None,
@@ -380,6 +389,8 @@ impl Engine {
         };
         let eu = cfg.n_expert_used;
         let qkvz_n = layers.iter().find_map(|l| if let Mixer::Delta { qkvz, .. } = &l.mixer { Some(qkvz.n) } else { None }).unwrap_or(0);
+        // two blocks per SM over the KV heads
+        let attn_ns = (2 * gpu.info.sm_count as usize / cfg.n_head_kv.max(1)).clamp(1, 64);
         let sc = Scratch {
             h: f32buf(&gpu, hcd)?,
             xn: f32buf(&gpu, hcd)?,
@@ -401,6 +412,9 @@ impl Engine {
             qrot: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
             att: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
             scores: f32buf(&gpu, cfg.n_head * max_ctx.min(cfg.idx_top_k + cfg.idx_block))?,
+            attn_ns,
+            attn_part: f32buf(&gpu, cfg.n_head * attn_ns * cfg.head_dim)?,
+            attn_ml: f32buf(&gpu, cfg.n_head * attn_ns * 2)?,
             qi: f32buf(&gpu, cfg.idx_n_head * cfg.idx_head_dim)?,
             iscore: f32buf(&gpu, max_ctx.div_ceil(cfg.idx_block))?,
             cells: gpu.alloc((cfg.idx_top_k + cfg.idx_block) * 4)?,
@@ -615,6 +629,7 @@ impl Engine {
         let rb = codecs::row_bytes(fmt, p.head_dim);
         let data = self.model.data(&eg.t);
         let ranges: Vec<(usize, usize)> = rows.iter().map(|&r| (r as usize * rb, rb)).filter(|&(o, n)| o + n <= data.len()).collect();
+        // rows not yet in RAM (until the background read of the table is through) load concurrently
         self.model.prefetch(&eg.t, &ranges);
         let mut e = Vec::with_capacity(p.n_heads() * p.head_dim);
         for &r in &rows {
@@ -763,6 +778,35 @@ impl Engine {
                 Arg::F32(c.rms_eps),
             ],
         )?;
+        let g = c.n_head / c.n_head_kv;
+        if hd == 256 && [1, 2, 4, 8].contains(&g) {
+            // split over the cells (flash decoding), then the merge with the output gate
+            let ns = s.attn_ns;
+            self.launch(
+                &format!("fq_attn_split_{g}"),
+                (c.n_head_kv as u32, ns as u32),
+                256,
+                &[
+                    (&s.qrot).into(),
+                    kc.into(),
+                    vc.into(),
+                    Arg::Ptr(cells),
+                    Arg::Ptr(n_cells),
+                    (&s.attn_part).into(),
+                    (&s.attn_ml).into(),
+                    Arg::I32(0),
+                    Arg::I32(c.n_head_kv as i32),
+                    Arg::F32(1.0 / (hd as f32).sqrt()),
+                ],
+            )?;
+            self.launch(
+                "fq_attn_combine",
+                (c.n_head as u32, 1),
+                hd as u32,
+                &[(&s.attn_part).into(), (&s.attn_ml).into(), (&s.qg).into(), (&s.att).into(), Arg::I32(c.n_head as i32), Arg::I32(c.n_head_kv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32)],
+            )?;
+            return self.mv(out, s.att.ptr, s.y.ptr);
+        }
         self.launch(
             "fq_attn",
             (c.n_head as u32, 1),

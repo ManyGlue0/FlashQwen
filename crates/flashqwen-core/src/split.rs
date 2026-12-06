@@ -99,6 +99,12 @@ impl Model {
         self.shards[s].prefetch(t, ranges)
     }
 
+    /// Read tensor `t` into RAM in the background (Gguf::warm).
+    pub fn warm(&self, t: &TensorInfo) {
+        let (s, _) = self.index[&t.name];
+        self.shards[s].warm(t)
+    }
+
     pub fn release(&self, t: &TensorInfo) {
         let (s, _) = self.index[&t.name];
         self.shards[s].release(t)

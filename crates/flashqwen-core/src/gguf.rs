@@ -188,12 +188,46 @@ impl TensorInfo {
     }
 }
 
+#[cfg(windows)]
+mod win {
+    pub const PAGE: usize = 4096;
+    #[repr(C)]
+    pub struct Range {
+        pub addr: usize,
+        pub len: usize,
+    }
+    #[repr(C)]
+    pub struct WsInfo {
+        pub addr: usize,
+        pub attr: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        pub fn GetCurrentThread() -> *mut std::ffi::c_void;
+        pub fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        pub fn PrefetchVirtualMemory(process: *mut std::ffi::c_void, n: usize, ranges: *const Range, flags: u32) -> i32;
+        pub fn K32QueryWorkingSetEx(process: *mut std::ffi::c_void, info: *mut WsInfo, cb: u32) -> i32;
+    }
+}
+
 pub struct Gguf {
     mmap: Mmap,
     pub version: u32,
     pub kv: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
     index: HashMap<String, usize>,
+    /// background reads of `warm`: stop flag and thread, stopped and joined before the map goes
+    warmer: std::sync::Mutex<Vec<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
+}
+
+impl Drop for Gguf {
+    fn drop(&mut self) {
+        for (stop, h) in self.warmer.get_mut().unwrap().drain(..) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = h.join();
+        }
+    }
 }
 
 struct Cursor<'a> {
@@ -289,7 +323,7 @@ impl Gguf {
             ensure!(t.offset + t.n_bytes <= mmap.len(), "tensor {} runs past end of file", t.name);
             index.insert(t.name.clone(), i);
         }
-        Ok(Self { mmap, version, kv, tensors, index })
+        Ok(Self { mmap, version, kv, tensors, index, warmer: Default::default() })
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
@@ -328,27 +362,66 @@ impl Gguf {
     }
 
     /// Ask the OS to read byte ranges (offset into tensor `t`, length) of the mapped file in, all at once: random
-    /// rows then load with concurrent I/O instead of one page fault after another.
+    /// rows then load with concurrent I/O instead of one page fault after another. On Windows only the pages not
+    /// in the working set are asked for (once `warm` is through, none: the call costs ~0.2 ms even for cached pages).
     pub fn prefetch(&self, t: &TensorInfo, ranges: &[(usize, usize)]) {
         #[cfg(windows)]
         {
-            #[repr(C)]
-            struct Range {
-                addr: *mut std::ffi::c_void,
-                len: usize,
+            let base = self.mmap.as_ptr() as usize + t.offset;
+            let mut pages: Vec<win::WsInfo> = Vec::new();
+            for &(o, n) in ranges {
+                let (a, b) = ((base + o) & !(win::PAGE - 1), base + o + n.max(1));
+                pages.extend((a..b).step_by(win::PAGE).map(|p| win::WsInfo { addr: p, attr: 0 }));
             }
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetCurrentProcess() -> *mut std::ffi::c_void;
-                fn PrefetchVirtualMemory(process: *mut std::ffi::c_void, n: usize, ranges: *const Range, flags: u32) -> i32;
+            let process = unsafe { win::GetCurrentProcess() };
+            let ok = unsafe { win::K32QueryWorkingSetEx(process, pages.as_mut_ptr(), (pages.len() * std::mem::size_of::<win::WsInfo>()) as u32) } != 0;
+            // attr bit 0: the page is valid (in the working set)
+            let v: Vec<win::Range> = pages.iter().filter(|p| !ok || p.attr & 1 == 0).map(|p| win::Range { addr: p.addr, len: win::PAGE }).collect();
+            if !v.is_empty() {
+                unsafe { win::PrefetchVirtualMemory(process, v.len(), v.as_ptr(), 0) };
             }
-            let v: Vec<Range> = ranges.iter().map(|&(o, n)| Range { addr: unsafe { self.mmap.as_ptr().add(t.offset + o) } as *mut _, len: n }).collect();
-            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), v.len(), v.as_ptr(), 0) };
         }
         #[cfg(unix)]
         for &(o, n) in ranges {
             let _ = self.mmap.advise_range(memmap2::Advice::WillNeed, t.offset + o, n);
         }
+    }
+
+    /// Read tensor `t` in on a background thread, in large sequential chunks, touching every page so it stays in
+    /// the working set: a table read at random rows (the engram) is then served from RAM instead of from the disk
+    /// once the read is through (until then it still works, row by row). Stopped when the Gguf is dropped.
+    pub fn warm(&self, t: &TensorInfo) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if t.n_bytes == 0 {
+            return;
+        }
+        let (base, len) = (self.mmap.as_ptr() as usize + t.offset, t.n_bytes);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let h = std::thread::spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                win::SetThreadPriority(win::GetCurrentThread(), -1); // below normal
+            }
+            const CHUNK: usize = 16 << 20;
+            let mut o = 0;
+            while o < len && !flag.load(Ordering::Relaxed) {
+                let n = CHUNK.min(len - o);
+                #[cfg(windows)]
+                unsafe {
+                    let r = win::Range { addr: base + o, len: n };
+                    win::PrefetchVirtualMemory(win::GetCurrentProcess(), 1, &r, 0);
+                }
+                let mut p = o;
+                while p < o + n {
+                    // the map outlives the thread (joined on drop)
+                    unsafe { std::ptr::read_volatile((base + p) as *const u8) };
+                    p += 4096;
+                }
+                o += n;
+            }
+        });
+        self.warmer.lock().unwrap().push((stop, h));
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
