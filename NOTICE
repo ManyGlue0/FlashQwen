@@ -1,0 +1,20 @@
+FlashQwen
+Copyright (c) 2026 The FlashQwen authors
+Licensed under the MIT License (see LICENSE).
+
+Third-party material
+====================
+
+1. InklingEngine (https://github.com/ManyGlue0/InklingEngine), MIT License
+   Copyright (c) 2026 The InklingEngine authors
+   Parts of FlashQwen (the GGUF reader, the CUDA runtime layer and build script, the NVML helper and
+   other host and kernel code) started as copies of InklingEngine source and were adapted to Qwen4.
+
+2. Qwen4-35B-A3B (Qwen team, Alibaba Cloud)
+   The model is not distributed with FlashQwen. Model files are published by their authors and
+   quantized by Unsloth (https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+
+3. llama.cpp / ggml (https://github.com/ggml-org/llama.cpp), MIT License
+   Copyright (c) 2023-2026 The ggml authors
+   Used as the correctness reference for the forward pass (logits are compared against it). The
+   GGUF file format and quantization layouts FlashQwen reads are defined by ggml.

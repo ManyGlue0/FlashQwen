@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["tools/hfget"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ManyGlue0/FlashQwen"
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+
+[profile.release]
+debug = "line-tables-only"
