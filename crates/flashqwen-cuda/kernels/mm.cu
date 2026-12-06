@@ -55,7 +55,9 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
                                      float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,
                                      const int* __restrict__ n_tiles, int kslice, size_t pstride) {
     constexpr bool TWO = two_sc(FM), MIN = has_min(FM);
-    constexpr int NT = BN / 8;
+    // warp layout: up to 64 tokens, warp w takes rows 16 w and all the tokens; 128 tokens, rows 32 (w % 4) (two
+    // row tiles) and tokens 64 (w / 4) (eight token tiles), so each weight fragment meets twice the tokens
+    constexpr int WR = BN == 128 ? 2 : 1, WN = BN == 128 ? 8 : BN / 8, XP = (BN * GK + 255) / 256;
     __shared__ __align__(16) int sW[GK][BM][8];
     __shared__ __align__(16) int sX[GK][BN][8];
     __shared__ float sS0[GK][BM], sS1[GK][TWO ? BM : 1], sM[GK][MIN ? BM : 1];
@@ -87,29 +89,41 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
     const size_t rb = cdc::row_bytes(FM, K);
     const uint8_t* Wb = W + ((size_t)expert * N) * rb;
     const cdc::Tabs TB = cdc::global_tabs(FM);
+    const int wr0 = BN == 128 ? 32 * (warp & 3) : 16 * warp, wc0 = BN == 128 ? 64 * (warp >> 2) : 0;
 
-    float acc[NT][4];
+    float acc[WR][WN][4];
 #pragma unroll
-    for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    for (int i = 0; i < WR; ++i)
+#pragma unroll
+        for (int j = 0; j < WN; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
 
     // split K (grid z > 1): this block's slice of the groups, its sums to the z-th partial output
     const int kgb = blockIdx.z * (kslice / 32), kge = min(K, (int)(blockIdx.z + 1) * kslice) / 32;
     y += blockIdx.z * pstride;
     // Per stage each thread decodes two weight groups (4 consecutive threads take one row's 4 groups; rows past N
-    // repeat the last row, their sums are never stored) and loads one activation group (BN tokens x 4 groups; the
-    // threads past those load a duplicate). The next stage's loads are issued before the current stage's MMAs.
-    const int gk_l = tid & 3, jx = min(tid >> 2, BN - 1);
+    // repeat the last row, their sums are never stored) and loads XP activation groups (BN tokens x 4 groups); the
+    // next stage's loads are issued once the current stage is in shared memory.
+    const int gk_l = tid & 3;
     const uint8_t* wr[2] = {Wb + (size_t)min(row0 + (tid >> 2), N - 1) * rb, Wb + (size_t)min(row0 + (tid >> 2) + 64, N - 1) * rb};
-    const size_t xa = (size_t)sArow[jx] * K + 32 * gk_l;
+    int jx[XP];
+    size_t xa[XP];
+#pragma unroll
+    for (int p = 0; p < XP; ++p) {
+        jx[p] = min((tid >> 2) + 64 * p, BN - 1);
+        xa[p] = (size_t)sArow[jx[p]] * K + 32 * gk_l;
+    }
     cdc::G32 q[2];
-    int4 xu, xv;
-    float xdv;
+    int4 xu[XP], xv[XP];
+    float xdv[XP];
     auto load = [&](int kg) {
         q[0] = cdc::g32t(FM, wr[0], kg + gk_l, TB);
         q[1] = cdc::g32t(FM, wr[1], kg + gk_l, TB);
-        xu = *reinterpret_cast<const int4*>(xq + xa + 32 * kg);
-        xv = *reinterpret_cast<const int4*>(xq + xa + 32 * kg + 16);
-        xdv = xd[(xa >> 5) + kg];
+#pragma unroll
+        for (int p = 0; p < XP; ++p) {
+            xu[p] = *reinterpret_cast<const int4*>(xq + xa[p] + 32 * kg);
+            xv[p] = *reinterpret_cast<const int4*>(xq + xa[p] + 32 * kg + 16);
+            xdv[p] = xd[(xa[p] >> 5) + kg];
+        }
     };
     load(kgb);
     for (int kg0 = kgb; kg0 < kge; kg0 += GK) {
@@ -121,62 +135,74 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
             if (TWO) sS1[gk_l][r] = q[p].s1;
             if (MIN) sM[gk_l][r] = q[p].m;
         }
-        if (tid < BN * GK) {
-            const int x8[8] = {xu.x, xu.y, xu.z, xu.w, xv.x, xv.y, xv.z, xv.w};
-            st_group(sX[gk_l][jx], x8);
-            sXd[gk_l][jx] = xdv;
-            if (MIN) {
-                int s = 0;
 #pragma unroll
-                for (int w = 0; w < 8; ++w) s = __dp4a(0x01010101, x8[w], s);
-                sXs[gk_l][jx] = xdv * (float)s;
+        for (int p = 0; p < XP; ++p) {
+            if (tid + 256 * p < BN * GK) {
+                const int x8[8] = {xu[p].x, xu[p].y, xu[p].z, xu[p].w, xv[p].x, xv[p].y, xv[p].z, xv[p].w};
+                st_group(sX[gk_l][jx[p]], x8);
+                sXd[gk_l][jx[p]] = xdv[p];
+                if (MIN) {
+                    int s = 0;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) s = __dp4a(0x01010101, x8[w], s);
+                    sXs[gk_l][jx[p]] = xdv[p] * (float)s;
+                }
             }
         }
         __syncthreads();
-        const int r0 = 16 * warp;
 #pragma unroll
         for (int gk = 0; gk < GK; ++gk) {
-            const int2 alo = *reinterpret_cast<const int2*>(&sW[gk][r0 + g][2 * t]);
-            const int2 ahi = *reinterpret_cast<const int2*>(&sW[gk][r0 + g + 8][2 * t]);
-            const float s0a = sS0[gk][r0 + g], s0b = sS0[gk][r0 + g + 8];
-            const float s1a = TWO ? sS1[gk][r0 + g] : s0a, s1b = TWO ? sS1[gk][r0 + g + 8] : s0b;
-            const float ma = MIN ? sM[gk][r0 + g] : 0.0f, mb = MIN ? sM[gk][r0 + g + 8] : 0.0f;
+            int2 alo[WR], ahi[WR];
+            float s0a[WR], s0b[WR], s1a[WR], s1b[WR], ma[WR], mb[WR];
 #pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                const int2 b = *reinterpret_cast<const int2*>(&sX[gk][8 * j + g][2 * t]);
-                const float2 xs = *reinterpret_cast<const float2*>(&sXd[gk][8 * j + 2 * t]);
-                const float2 xm = MIN ? *reinterpret_cast<const float2*>(&sXs[gk][8 * j + 2 * t]) : make_float2(0.0f, 0.0f);
+            for (int i = 0; i < WR; ++i) {
+                const int ra = wr0 + 16 * i + g;
+                alo[i] = *reinterpret_cast<const int2*>(&sW[gk][ra][2 * t]);
+                ahi[i] = *reinterpret_cast<const int2*>(&sW[gk][ra + 8][2 * t]);
+                s0a[i] = sS0[gk][ra], s0b[i] = sS0[gk][ra + 8];
+                s1a[i] = TWO ? sS1[gk][ra] : s0a[i], s1b[i] = TWO ? sS1[gk][ra + 8] : s0b[i];
+                ma[i] = MIN ? sM[gk][ra] : 0.0f, mb[i] = MIN ? sM[gk][ra + 8] : 0.0f;
+            }
+#pragma unroll
+            for (int j = 0; j < WN; ++j) {
+                const int cb = wc0 + 8 * j;
+                const int2 b = *reinterpret_cast<const int2*>(&sX[gk][cb + g][2 * t]);
+                const float2 xs = *reinterpret_cast<const float2*>(&sXd[gk][cb + 2 * t]);
+                const float2 xm = MIN ? *reinterpret_cast<const float2*>(&sXs[gk][cb + 2 * t]) : make_float2(0.0f, 0.0f);
+#pragma unroll
+                for (int i = 0; i < WR; ++i) {
+                    float* a = acc[i][j];
 #if __CUDA_ARCH__ >= 800
-                // w = s q - m: acc += xd (s sum(q x)) - m xd sum(x)
-                if (TWO) {
-                    int lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
-                    mma_k16(lo, alo.x, ahi.x, b.x);
-                    mma_k16(hi, alo.y, ahi.y, b.y);
-                    acc[j][0] = fmaf(xs.x, fmaf(s1a, (float)hi[0], s0a * (float)lo[0]), acc[j][0]);
-                    acc[j][1] = fmaf(xs.y, fmaf(s1a, (float)hi[1], s0a * (float)lo[1]), acc[j][1]);
-                    acc[j][2] = fmaf(xs.x, fmaf(s1b, (float)hi[2], s0b * (float)lo[2]), acc[j][2]);
-                    acc[j][3] = fmaf(xs.y, fmaf(s1b, (float)hi[3], s0b * (float)lo[3]), acc[j][3]);
-                } else {
-                    int c[4] = {0, 0, 0, 0};
-                    mma_k32(c, alo.x, ahi.x, alo.y, ahi.y, b.x, b.y);
-                    acc[j][0] = fmaf((float)c[0], s0a * xs.x, acc[j][0]);
-                    acc[j][1] = fmaf((float)c[1], s0a * xs.y, acc[j][1]);
-                    acc[j][2] = fmaf((float)c[2], s0b * xs.x, acc[j][2]);
-                    acc[j][3] = fmaf((float)c[3], s0b * xs.y, acc[j][3]);
-                }
-                if (MIN) {
-                    acc[j][0] = fmaf(-ma, xm.x, acc[j][0]);
-                    acc[j][1] = fmaf(-ma, xm.y, acc[j][1]);
-                    acc[j][2] = fmaf(-mb, xm.x, acc[j][2]);
-                    acc[j][3] = fmaf(-mb, xm.y, acc[j][3]);
-                }
+                    // w = s q - m: acc += xd (s sum(q x)) - m xd sum(x)
+                    if (TWO) {
+                        int lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
+                        mma_k16(lo, alo[i].x, ahi[i].x, b.x);
+                        mma_k16(hi, alo[i].y, ahi[i].y, b.y);
+                        a[0] = fmaf(xs.x, fmaf(s1a[i], (float)hi[0], s0a[i] * (float)lo[0]), a[0]);
+                        a[1] = fmaf(xs.y, fmaf(s1a[i], (float)hi[1], s0a[i] * (float)lo[1]), a[1]);
+                        a[2] = fmaf(xs.x, fmaf(s1b[i], (float)hi[2], s0b[i] * (float)lo[2]), a[2]);
+                        a[3] = fmaf(xs.y, fmaf(s1b[i], (float)hi[3], s0b[i] * (float)lo[3]), a[3]);
+                    } else {
+                        int c[4] = {0, 0, 0, 0};
+                        mma_k32(c, alo[i].x, ahi[i].x, alo[i].y, ahi[i].y, b.x, b.y);
+                        a[0] = fmaf((float)c[0], s0a[i] * xs.x, a[0]);
+                        a[1] = fmaf((float)c[1], s0a[i] * xs.y, a[1]);
+                        a[2] = fmaf((float)c[2], s0b[i] * xs.x, a[2]);
+                        a[3] = fmaf((float)c[3], s0b[i] * xs.y, a[3]);
+                    }
+                    if (MIN) {
+                        a[0] = fmaf(-ma[i], xm.x, a[0]);
+                        a[1] = fmaf(-ma[i], xm.y, a[1]);
+                        a[2] = fmaf(-mb[i], xm.x, a[2]);
+                        a[3] = fmaf(-mb[i], xm.y, a[3]);
+                    }
 #else
-                // no int8 MMA (before sm_80): the same four sums with dp4a straight from shared memory
-                {
-                    const int* wa = sW[gk][r0 + g];
-                    const int* wb = sW[gk][r0 + g + 8];
-                    const int* x0 = sX[gk][8 * j + 2 * t];
-                    const int* x1 = sX[gk][8 * j + 2 * t + 1];
+                    // no int8 MMA (before sm_80): the same four sums with dp4a straight from shared memory
+                    const int ra = wr0 + 16 * i + g;
+                    const int* wa = sW[gk][ra];
+                    const int* wb = sW[gk][ra + 8];
+                    const int* x0 = sX[gk][cb + 2 * t];
+                    const int* x1 = sX[gk][cb + 2 * t + 1];
                     int l[4] = {0, 0, 0, 0}, h[4] = {0, 0, 0, 0};
 #pragma unroll
                     for (int w = 0; w < 4; ++w) {
@@ -185,31 +211,34 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
                         l[2] = __dp4a(wb[2 * w], x0[2 * w], l[2]), h[2] = __dp4a(wb[2 * w + 1], x0[2 * w + 1], h[2]);
                         l[3] = __dp4a(wb[2 * w], x1[2 * w], l[3]), h[3] = __dp4a(wb[2 * w + 1], x1[2 * w + 1], h[3]);
                     }
-                    acc[j][0] += xs.x * (s0a * (float)l[0] + s1a * (float)h[0]) - ma * xm.x;
-                    acc[j][1] += xs.y * (s0a * (float)l[1] + s1a * (float)h[1]) - ma * xm.y;
-                    acc[j][2] += xs.x * (s0b * (float)l[2] + s1b * (float)h[2]) - mb * xm.x;
-                    acc[j][3] += xs.y * (s0b * (float)l[3] + s1b * (float)h[3]) - mb * xm.y;
-                }
+                    a[0] += xs.x * (s0a[i] * (float)l[0] + s1a[i] * (float)h[0]) - ma[i] * xm.x;
+                    a[1] += xs.y * (s0a[i] * (float)l[1] + s1a[i] * (float)h[1]) - ma[i] * xm.y;
+                    a[2] += xs.x * (s0b[i] * (float)l[2] + s1b[i] * (float)h[2]) - mb[i] * xm.x;
+                    a[3] += xs.y * (s0b[i] * (float)l[3] + s1b[i] * (float)h[3]) - mb[i] * xm.y;
 #endif
+                }
             }
         }
         __syncthreads();
         if (kg0 + GK < kge) load(kg0 + GK);
     }
     // C fragment: (row g, tokens 2t, 2t + 1), (row g + 8, same tokens)
-    const int ra = row0 + 16 * warp + g, rb2 = ra + 8;
 #pragma unroll
-    for (int j = 0; j < NT; ++j) {
-        const int c0 = 8 * j + 2 * t, c1 = c0 + 1;
-        if (c0 < ncol) {
-            float* yo = y + (size_t)sOrow[c0] * ldy;
-            if (ra < N) yo[ra] = acc[j][0];
-            if (rb2 < N) yo[rb2] = acc[j][2];
-        }
-        if (c1 < ncol) {
-            float* yo = y + (size_t)sOrow[c1] * ldy;
-            if (ra < N) yo[ra] = acc[j][1];
-            if (rb2 < N) yo[rb2] = acc[j][3];
+    for (int i = 0; i < WR; ++i) {
+        const int ra = row0 + wr0 + 16 * i + g, rb2 = ra + 8;
+#pragma unroll
+        for (int j = 0; j < WN; ++j) {
+            const int c0 = wc0 + 8 * j + 2 * t, c1 = c0 + 1;
+            if (c0 < ncol) {
+                float* yo = y + (size_t)sOrow[c0] * ldy;
+                if (ra < N) yo[ra] = acc[i][j][0];
+                if (rb2 < N) yo[rb2] = acc[i][j][2];
+            }
+            if (c1 < ncol) {
+                float* yo = y + (size_t)sOrow[c1] * ldy;
+                if (ra < N) yo[ra] = acc[i][j][1];
+                if (rb2 < N) yo[rb2] = acc[i][j][3];
+            }
         }
     }
 }
@@ -229,7 +258,7 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
                             long long pstride) {                                                                       \
         mmq::mm_q<FM, BN>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles, kslice, (size_t)pstride);             \
     }
-#define FQ_MM_Q_ALL(FM) FQ_MM_Q(FM, 8) FQ_MM_Q(FM, 16) FQ_MM_Q(FM, 32) FQ_MM_Q(FM, 64)
+#define FQ_MM_Q_ALL(FM) FQ_MM_Q(FM, 8) FQ_MM_Q(FM, 16) FQ_MM_Q(FM, 32) FQ_MM_Q(FM, 64) FQ_MM_Q(FM, 128)
 FQ_MM_Q_ALL(2)
 FQ_MM_Q_ALL(6)
 FQ_MM_Q_ALL(7)

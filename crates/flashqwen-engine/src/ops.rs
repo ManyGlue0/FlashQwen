@@ -194,9 +194,12 @@ pub fn matvec_q8(gpu: &Gpu, w: &Mat, xq: u64, xd: u64, y: u64, add: bool) -> Res
 /// Formats with a batched matmul kernel (fq_mm_q_F_BN, kernels/mm.cu).
 const MM_FORMATS: [u32; 20] = [2, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 42, codecs::Q8_0R];
 
-/// Tokens per tile of the dense batched matmul for `t` tokens.
-pub fn mm_bn(t: usize) -> usize {
-    if t >= 48 {
+/// Tokens per tile of the dense batched matmul of `n` rows for `t` tokens. 128-token tiles reuse each weight
+/// fragment twice as often but halve the blocks: only when there are still 4 per SM.
+pub fn mm_bn(gpu: &Gpu, n: usize, t: usize) -> usize {
+    if t >= 96 && n.div_ceil(128) * t.div_ceil(128) >= 4 * gpu.info.sm_count as usize {
+        128
+    } else if t >= 48 {
         64
     } else if t >= 24 {
         32
@@ -236,7 +239,10 @@ pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, 
     }
     let (bn, ty) = match grp {
         Some((g, _)) => (g.bn, g.max_tiles),
-        None => (mm_bn(t), t.div_ceil(mm_bn(t))),
+        None => {
+            let bn = mm_bn(gpu, n, t);
+            (bn, t.div_ceil(bn))
+        }
     };
     let (ent, adiv, tiles, nt) = match grp {
         Some((g, adiv)) => (g.ent, adiv, g.tiles, g.n_tiles),

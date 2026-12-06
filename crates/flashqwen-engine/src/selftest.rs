@@ -276,7 +276,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
     // ---- batched matmuls (prefill) against the decode matvec, token by token: every format with a batched kernel,
     // a partial row tile and partial token tiles; dense with each tile width, then grouped by expert (MoE)
     {
-        let (n, k, t) = (200usize, 512usize, 37usize);
+        let (n, k, t) = (200usize, 512usize, 137usize);
         let x = r.vec(t * k);
         let bx = up(&x)?;
         let q = crate::ops::Q8::new(gpu, t * k)?;
@@ -291,7 +291,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
                 crate::ops::matvec_q8(gpu, &m, q.xq.at(i * k), q.xd.at(i * k / 32 * 4), bref.at(i * n * 4), false)?;
             }
             let want = gpu.read_f32(bref.ptr, t * n)?;
-            for bn in [8usize, 16, 32, 64] {
+            for bn in [8usize, 16, 32, 64, 128] {
                 gpu.launch(
                     &format!("fq_mm_q_{}_{bn}", w.fmt),
                     (n.div_ceil(128) as u32, t.div_ceil(bn) as u32),

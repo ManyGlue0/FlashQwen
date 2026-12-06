@@ -33,8 +33,9 @@ const ATTN_NS: usize = 8;
 pub(super) struct Batch {
     cap: usize,
     tok: DevBuf,
-    /// position of the chunk's first token (the kernels add the token's row)
+    /// position of the chunk's first token (the kernels add the token's row), and on the host
     pos: DevBuf,
+    pos0: std::cell::Cell<usize>,
     x: DevBuf,
     h: DevBuf,
     li: DevBuf,
@@ -97,6 +98,7 @@ impl Batch {
             cap,
             tok: gpu.alloc(cap * 4)?,
             pos: gpu.alloc(4)?,
+            pos0: std::cell::Cell::new(0),
             x: b(d)?,
             h: b(hcd)?,
             li: b(c.hc_rank + c.hc)?,
@@ -266,6 +268,7 @@ impl Engine {
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
         self.gpu.write(b.tok.ptr, flashqwen_cuda::as_bytes(&ids))?;
         self.gpu.write(b.pos.ptr, &(pos0 as i32).to_le_bytes())?;
+        b.pos0.set(pos0);
         ops::gather_rows(&self.gpu, &self.embd, b.tok.ptr, t, b.x.ptr)?;
         self.launch("fq_hc_init_b", grid(t * hcd), 256, &[(&b.x).into(), (&b.h).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32), Arg::I32((t * hcd) as i32)])?;
         let split = self.split_layer();
@@ -497,7 +500,7 @@ impl Engine {
 
     fn attention_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
         let c = &self.cfg;
-        let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_q, idx_k_norm, idx_q_norm } = &self.layers[l].mixer else { unreachable!() };
+        let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_q, idx_k_norm, .. } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Attn { k: kc, v: vc, kraw, kpool } = &self.states[l] else { unreachable!() };
         let (hdi, bs, hd) = (c.idx_head_dim, c.idx_block, c.head_dim);
         self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n), (idx_q, b.qi.ptr, idx_q.n)], true)?;
@@ -506,30 +509,18 @@ impl Engine {
         self.launch("fq_idx_store_b", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), pos, Arg::I32(hdi as i32)])?;
         let a = [kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
         self.gpu.launch3("fq_idx_pool_b", ((t / bs + 1) as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
-        let a = [(&b.qi).into(), Arg::Ptr(*idx_q_norm), (&b.qi).into(), Arg::I32(hdi as i32), pos];
-        self.gpu.launch3("fq_norm_rope_b", (c.idx_n_head as u32, t as u32, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
-        self.launch(
-            "fq_idx_score_b",
-            ((self.max_ctx / bs).div_ceil(8).max(1) as u32, t as u32),
-            256,
-            &[
-                (&b.qi).into(),
-                kpool.into(),
-                (&b.iscore).into(),
-                pos,
-                Arg::I32(bs as i32),
-                Arg::I32(c.idx_n_head as i32),
-                Arg::I32(hdi as i32),
-                Arg::F32(1.0 / (hdi as f32).sqrt()),
-                Arg::I32(b.ld_score as i32),
-            ],
-        )?;
-        self.launch(
-            "fq_qsa_select_b",
-            (t as u32, 1),
-            1024,
-            &[(&b.iscore).into(), Arg::I32(b.ld_score as i32), pos, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&b.cells).into(), Arg::I32(b.ld_cells as i32), (&b.n_cells).into()],
-        )?;
+        // Every token below the indexer's top-k attends to its whole prefix (fq_qsa_select): then no selection and
+        // the tensor-core kernel (sm_80 on)
+        let g = c.n_head / c.n_head_kv;
+        let cells = b.pos0.get() + t;
+        let dense = cells / bs <= c.idx_top_k / bs
+            && self.gpu.info.compute_capability.0 >= 8
+            && hd == 256
+            && [1, 2, 4, 8].contains(&g)
+            && std::env::var_os("FLASHQWEN_NO_FATTN").is_none();
+        if !dense {
+            self.select_b(b, l, t)?;
+        }
         self.gpu.launch3(
             "fq_attn_prep_b",
             ((c.n_head + c.n_head_kv) as u32, t as u32, 1),
@@ -553,7 +544,38 @@ impl Engine {
                 Arg::F32(c.rms_eps),
             ],
         )?;
-        let g = c.n_head / c.n_head_kv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        if dense {
+            // cell chunks: at most ATTN_NS (the partials' room), at least 128 cells
+            let ch = cells.div_ceil(ATTN_NS).next_multiple_of(16).max(128);
+            let rows = 64 / g;
+            self.gpu.launch3(
+                &format!("fq_attn_pf_{g}"),
+                (t.div_ceil(rows) as u32, c.n_head_kv as u32, cells.div_ceil(ch) as u32),
+                128,
+                0,
+                &[
+                    (&b.qrot).into(),
+                    kc.into(),
+                    vc.into(),
+                    pos,
+                    (&b.part).into(),
+                    (&b.ml).into(),
+                    Arg::I32(t as i32),
+                    Arg::I32(c.n_head_kv as i32),
+                    Arg::I32(ATTN_NS as i32),
+                    Arg::I32(ch as i32),
+                    Arg::F32(scale),
+                ],
+            )?;
+            self.launch(
+                "fq_attn_pf_combine",
+                (c.n_head as u32, t as u32),
+                hd as u32,
+                &[(&b.part).into(), (&b.ml).into(), (&b.qg).into(), (&b.att).into(), pos, Arg::I32(c.n_head as i32), Arg::I32(ATTN_NS as i32), Arg::I32(ch as i32), Arg::I32(hd as i32)],
+            )?;
+            return self.mm_shared_b(b, b.att.ptr, out.k, t, &[(out, b.y.ptr, c.n_embd)]);
+        }
         if hd != 256 || ![1, 2, 4, 8].contains(&g) {
             bail!("batched attention: head size {hd} with {g} query heads per KV head");
         }
@@ -572,7 +594,7 @@ impl Engine {
                 (&b.ml).into(),
                 Arg::I32(0),
                 Arg::I32(c.n_head_kv as i32),
-                Arg::F32(1.0 / (hd as f32).sqrt()),
+                Arg::F32(scale),
                 Arg::I32(b.ld_cells as i32),
             ],
         )?;
@@ -596,6 +618,40 @@ impl Engine {
             ],
         )?;
         self.mm_shared_b(b, b.att.ptr, out.k, t, &[(out, b.y.ptr, c.n_embd)])
+    }
+
+    /// The QSA cell selection of the chunk's tokens (indexer queries, block scores, top-k) into b.cells / b.n_cells.
+    fn select_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
+        let c = &self.cfg;
+        let Mixer::Attn { idx_q_norm, .. } = &self.layers[l].mixer else { unreachable!() };
+        let LayerState::Attn { kpool, .. } = &self.states[l] else { unreachable!() };
+        let (hdi, bs) = (c.idx_head_dim, c.idx_block);
+        let pos = Arg::Ptr(b.pos.ptr);
+        let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
+        let a = [(&b.qi).into(), Arg::Ptr(*idx_q_norm), (&b.qi).into(), Arg::I32(hdi as i32), pos];
+        self.gpu.launch3("fq_norm_rope_b", (c.idx_n_head as u32, t as u32, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        self.launch(
+            "fq_idx_score_b",
+            ((self.max_ctx / bs).div_ceil(8).max(1) as u32, t as u32),
+            256,
+            &[
+                (&b.qi).into(),
+                kpool.into(),
+                (&b.iscore).into(),
+                pos,
+                Arg::I32(bs as i32),
+                Arg::I32(c.idx_n_head as i32),
+                Arg::I32(hdi as i32),
+                Arg::F32(1.0 / (hdi as f32).sqrt()),
+                Arg::I32(b.ld_score as i32),
+            ],
+        )?;
+        self.launch(
+            "fq_qsa_select_b",
+            (t as u32, 1),
+            1024,
+            &[(&b.iscore).into(), Arg::I32(b.ld_score as i32), pos, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&b.cells).into(), Arg::I32(b.ld_cells as i32), (&b.n_cells).into()],
+        )
     }
 
     fn moe_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
