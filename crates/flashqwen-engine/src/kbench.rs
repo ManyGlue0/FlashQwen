@@ -43,13 +43,13 @@ fn lcg_bytes(n: usize, mut s: u64) -> Vec<u8> {
 
 pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
     let cases = [
-        Case { label: "expert gate/up", fmt: IQ4_XS, n: 512, k: 2048, slots: 8, per_token: 80 },
+        Case { label: "expert gate+up", fmt: IQ4_XS, n: 1024, k: 2048, slots: 8, per_token: 40 },
         Case { label: "expert down", fmt: Q4_K, n: 2048, k: 512, slots: 8, per_token: 40 },
         Case { label: "delta qkvz", fmt: Q5_K, n: 12288, k: 2048, slots: 0, per_token: 30 },
         Case { label: "delta out", fmt: Q8_0, n: 2048, k: 4096, slots: 0, per_token: 30 },
         Case { label: "hc down+inject", fmt: Q8_0, n: 260, k: 8192, slots: 0, per_token: 81 },
         Case { label: "hc up", fmt: Q6_K, n: 8192, k: 256, slots: 0, per_token: 81 },
-        Case { label: "shared gate/up", fmt: Q8_0, n: 512, k: 2048, slots: 0, per_token: 80 },
+        Case { label: "shared gate+up", fmt: Q8_0, n: 1024, k: 2048, slots: 0, per_token: 40 },
         Case { label: "shared down", fmt: Q8_0, n: 2048, k: 512, slots: 0, per_token: 40 },
         Case { label: "output", fmt: Q6_K, n: 248320, k: 2048, slots: 0, per_token: 1 },
     ];
@@ -82,7 +82,7 @@ pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         let mut r = Ok(());
         for i in 0..reps {
             let w = Mat { ptr: bufs[i % copies].ptr, fmt: c.fmt, n: rows, k: c.k };
-            r = r.and(if c.slots > 0 { ops::matvec_ex(gpu, &w, c.n, idb.ptr, &q, 0, y.ptr, c.slots) } else { ops::matvec(gpu, &w, xb.ptr, &q, y.ptr, false) });
+            r = r.and(if c.slots > 0 { ops::matvec_ex(gpu, &w, c.n, idb.ptr, &q, 0, y.ptr, c.n, c.slots) } else { ops::matvec(gpu, &w, xb.ptr, &q, y.ptr, false) });
         }
         let g = gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
         r?;

@@ -322,8 +322,17 @@ __device__ __forceinline__ void block_argmax(float& v, int& i) {
 
 
 // One block of n_expert threads (<= 1024, a multiple of 32): softmax over the router logits, the n_used largest
-// (ties: lower id) by n_used block-wide argmax rounds, weights renormalized over them.
-FQ_EXTERN void fq_moe_route(const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
+// (ties: lower id) by n_used block-wide argmax rounds, weights renormalized over them. Also quantizes the block
+// input x (D values, a multiple of 32; x may be null) to q8_1 for the expert projections, as fq_quant_q8_1.
+FQ_EXTERN void fq_moe_route(const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used,
+                            const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int D) {
+    for (int k = threadIdx.x; x && k < D; k += blockDim.x) {
+        const float v = x[k];
+        const float amax = warp_max(fabsf(v));
+        const float d = amax / 127.0f;
+        xq[k] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+        if ((k & 31) == 0) xd[k >> 5] = d;
+    }
     __shared__ float sel[64];
     const int i = threadIdx.x;
     const float l = i < n_expert ? logits[i] : -INFINITY;
@@ -345,6 +354,19 @@ FQ_EXTERN void fq_moe_route(const float* __restrict__ logits, int* __restrict__ 
     }
     __syncthreads();
     if (i < n_used) wts[i] = sel[i] / tot;
+}
+
+// eg = [S][gate FF | up FF]: silu(gate) * up of slot s quantized to q8_1 at xq + s FF (FF a multiple of 32; the
+// math of fq_swiglu then fq_quant_q8_1)
+FQ_EXTERN void fq_swiglu_q8(const float* __restrict__ eg, int8_t* __restrict__ xq, float* __restrict__ xd, int S, int FF) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= S * FF) return;  // whole warps: S FF is a multiple of 32
+    const int s = i / FF, j = i % FF;
+    const float v = siluf(eg[(size_t)s * 2 * FF + j]) * eg[(size_t)s * 2 * FF + FF + j];
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.0f;
+    xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+    if ((i & 31) == 0) xd[i >> 5] = d;
 }
 
 // out = silu(g) * u

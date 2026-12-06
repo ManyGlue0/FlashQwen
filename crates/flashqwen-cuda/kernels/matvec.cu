@@ -45,8 +45,21 @@ __device__ __forceinline__ void mvq_tpr(const uint8_t* __restrict__ w, const int
 //
 // fq_mv_q_ex_F, the MoE matvec: grid (N tpr / 256, n_used). Slot s multiplies rows [ids[s] N, ids[s] N + N) of a
 // stacked expert tensor with its activations (xq + s * x_stride; x_stride = 0 when every slot reads the same
-// input) into y + s N.
-#define FQ_MVQ_KERNELS(FM)                                                                                                          FQ_EXTERN void __launch_bounds__(256) fq_mv_q_##FM(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq,                                                                   const float* __restrict__ xd, float* __restrict__ y, int N, int K, int add,                                                        int tpr) {                                                                       mvq_tpr<FM>(w, xq, xd, y, N, K, add, 0, tpr);                                                                               }                                                                                                                               FQ_EXTERN void __launch_bounds__(256) fq_mv_q_ex_##FM(const uint8_t* __restrict__ w, const int* __restrict__ ids,                                                                      const int8_t* __restrict__ xq, const float* __restrict__ xd,                                                                    int x_stride, float* __restrict__ y, int N, int K, int tpr) {                 const int s = blockIdx.y;                                                                                                       mvq_tpr<FM>(w, xq + (size_t)s * x_stride, xd + (size_t)s * x_stride / 32, y + (size_t)s * N, N, K, 0,                                      (size_t)ids[s] * N, tpr);                                                                                       }
+// input) into y + s * y_stride.
+#define FQ_MVQ_KERNELS(FM)                                                                                        \
+    FQ_EXTERN void __launch_bounds__(256)                                                                         \
+        fq_mv_q_##FM(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,   \
+                     float* __restrict__ y, int N, int K, int add, int tpr) {                                     \
+        mvq_tpr<FM>(w, xq, xd, y, N, K, add, 0, tpr);                                                             \
+    }                                                                                                             \
+    FQ_EXTERN void __launch_bounds__(256)                                                                         \
+        fq_mv_q_ex_##FM(const uint8_t* __restrict__ w, const int* __restrict__ ids, const int8_t* __restrict__ xq, \
+                        const float* __restrict__ xd, int x_stride, float* __restrict__ y, int y_stride, int N,   \
+                        int K, int tpr) {                                                                         \
+        const int s = blockIdx.y;                                                                                 \
+        mvq_tpr<FM>(w, xq + (size_t)s * x_stride, xd + (size_t)s * x_stride / 32, y + (size_t)s * y_stride, N, K, \
+                    0, (size_t)ids[s] * N, tpr);                                                                  \
+    }
 FQ_MVQ_KERNELS(2)
 FQ_MVQ_KERNELS(6)
 FQ_MVQ_KERNELS(7)

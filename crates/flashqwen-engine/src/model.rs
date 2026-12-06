@@ -20,14 +20,19 @@ struct Hc {
     has_inject: bool,
 }
 
+/// Gate and up projections: stacked row-wise per expert at load ([gate rows | up rows] for each expert) when they
+/// share a format, so one launch computes both.
+enum GateUp {
+    Stacked(Mat),
+    Split(Mat, Mat),
+}
+
 struct Moe {
+    /// the router's n_expert rows and the shared expert's gate row, stacked (F32)
     router: Mat,
-    gate: Mat,
-    up: Mat,
+    gate_up: GateUp,
     down: Mat,
-    sh_gate_inp: Mat,
-    sh_gate: Mat,
-    sh_up: Mat,
+    sh_gate_up: GateUp,
     sh_down: Mat,
 }
 
@@ -88,18 +93,14 @@ struct Scratch {
     cells: DevBuf,
     n_cells: DevBuf,
     // MoE
+    /// router logits, then the shared expert's gate logit
     router: DevBuf,
     ids: DevBuf,
     wts: DevBuf,
+    /// gate | up of each routed slot, then of the shared expert ([n_used + 1][2 ff])
     eg: DevBuf,
-    eu: DevBuf,
-    ea: DevBuf,
     ed: DevBuf,
-    sg: DevBuf,
-    su: DevBuf,
-    sa: DevBuf,
     sd: DevBuf,
-    sgate: DevBuf,
     // PLE
     e: DevBuf,
     key: DevBuf,
@@ -168,10 +169,6 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    fn info(&self, name: &str) -> Result<&TensorInfo> {
-        self.model.require(name)
-    }
-
     fn mat(&mut self, name: &str) -> Result<Mat> {
         let t = self.model.require(name)?.clone();
         let (buf, m) = ops::upload_tensor(self.gpu, self.model, &t)?;
@@ -193,6 +190,42 @@ impl Loader<'_> {
         self.bytes += buf.bytes;
         self.bufs.push(buf);
         Ok(p)
+    }
+
+    /// Tensors with the same row size uploaded as one matrix, stacked row-wise per expert: for each of `experts`
+    /// experts, its rows of every tensor in turn. A single format (`None` otherwise, nothing uploaded).
+    fn stack(&mut self, names: &[String], experts: usize) -> Result<Option<Mat>> {
+        let ts: Vec<TensorInfo> = names.iter().map(|n| self.model.require(n).cloned()).collect::<Result<_>>()?;
+        let (fmt, k) = (ts[0].ty.id(), ts[0].dims[0]);
+        if ts.iter().any(|t| t.ty.id() != fmt || t.dims[0] != k) {
+            return Ok(None);
+        }
+        ensure!(codecs::supported(fmt) || codecs::is_float(fmt), "{}: format {} has no GPU decoder", ts[0].name, ts[0].ty.name());
+        let total: usize = ts.iter().map(|t| t.n_bytes).sum();
+        let buf = self.gpu.alloc(total + ops::PAD)?;
+        let mut off = 0;
+        for e in 0..experts {
+            for t in &ts {
+                let per = t.n_bytes / experts;
+                self.gpu.write(buf.ptr + off as u64, &self.model.data(t)[e * per..(e + 1) * per])?;
+                off += per;
+            }
+        }
+        let rows = ts.iter().map(|t| (t.n_elements() / t.dims[0]) as usize).sum();
+        for t in &ts {
+            self.model.release(t);
+        }
+        let m = Mat { ptr: buf.ptr, fmt, n: rows, k: k as usize };
+        self.bytes += buf.bytes;
+        self.bufs.push(buf);
+        Ok(Some(m))
+    }
+
+    fn gate_up(&mut self, gate: String, up: String, experts: usize) -> Result<GateUp> {
+        Ok(match self.stack(&[gate.clone(), up.clone()], experts)? {
+            Some(m) => GateUp::Stacked(m),
+            None => GateUp::Split(self.mat(&gate)?, self.mat(&up)?),
+        })
     }
 
     fn hc(&mut self, prefix: &str, cfg: &Config, inject: bool) -> Result<Hc> {
@@ -224,6 +257,7 @@ impl Engine {
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
         ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
         ensure!(cfg.n_expert <= 1024, "too many experts");
+        ensure!(cfg.n_ff_shexp == cfg.n_ff_exp && cfg.n_ff_exp % 32 == 0, "shared expert size {} differs from the experts' {}", cfg.n_ff_shexp, cfg.n_ff_exp);
         let gpu = Gpu::new(0)?;
         let mut ld = Loader { gpu: &gpu, model: &model, bufs: Vec::new(), bytes: 0 };
 
@@ -269,18 +303,13 @@ impl Engine {
                 _ => None,
             };
             let moe = Moe {
-                router: ld.mat(&p("ffn_gate_inp.weight"))?,
-                gate: ld.mat(&p("ffn_gate_exps.weight"))?,
-                up: ld.mat(&p("ffn_up_exps.weight"))?,
+                router: ld
+                    .stack(&[p("ffn_gate_inp.weight"), p("ffn_gate_inp_shexp.weight")], 1)?
+                    .filter(|m| m.fmt == codecs::F32)
+                    .context("router and shared-expert gate: expected F32 tensors of the same width")?,
+                gate_up: ld.gate_up(p("ffn_gate_exps.weight"), p("ffn_up_exps.weight"), cfg.n_expert)?,
                 down: ld.mat(&p("ffn_down_exps.weight"))?,
-                sh_gate_inp: {
-                    let t = ld.info(&p("ffn_gate_inp_shexp.weight"))?.clone();
-                    // a [D] vector: one row
-                    let v = ld.vec_f32(&t.name)?;
-                    Mat { ptr: v, fmt: codecs::F32, n: 1, k: t.dims[0] as usize }
-                },
-                sh_gate: ld.mat(&p("ffn_gate_shexp.weight"))?,
-                sh_up: ld.mat(&p("ffn_up_shexp.weight"))?,
+                sh_gate_up: ld.gate_up(p("ffn_gate_shexp.weight"), p("ffn_up_shexp.weight"), 1)?,
                 sh_down: ld.mat(&p("ffn_down_shexp.weight"))?,
             };
             let hc_attn = ld.hc(&p("hc_attn"), &cfg, true)?;
@@ -338,7 +367,7 @@ impl Engine {
             gate: f32buf(&gpu, hcd)?,
             x: f32buf(&gpu, d)?,
             y: f32buf(&gpu, d)?,
-            q8: Q8::new(&gpu, hcd.max(eu * cfg.n_ff_exp).max(cfg.n_head * cfg.head_dim))?,
+            q8: Q8::new(&gpu, hcd.max((eu + 1) * cfg.n_ff_exp).max(cfg.n_head * cfg.head_dim))?,
             qkvz: f32buf(&gpu, qkvz_n)?,
             ba: f32buf(&gpu, 2 * cfg.ssm_v_heads)?,
             conv: f32buf(&gpu, cfg.ssm_conv_dim())?,
@@ -353,18 +382,12 @@ impl Engine {
             iscore: f32buf(&gpu, max_ctx.div_ceil(cfg.idx_block))?,
             cells: gpu.alloc((cfg.idx_top_k + cfg.idx_block) * 4)?,
             n_cells: gpu.alloc(4)?,
-            router: f32buf(&gpu, cfg.n_expert)?,
+            router: f32buf(&gpu, cfg.n_expert + 1)?,
             ids: gpu.alloc(eu * 4)?,
             wts: f32buf(&gpu, eu)?,
-            eg: f32buf(&gpu, eu * cfg.n_ff_exp)?,
-            eu: f32buf(&gpu, eu * cfg.n_ff_exp)?,
-            ea: f32buf(&gpu, eu * cfg.n_ff_exp)?,
+            eg: f32buf(&gpu, (eu + 1) * 2 * cfg.n_ff_exp)?,
             ed: f32buf(&gpu, eu * d)?,
-            sg: f32buf(&gpu, cfg.n_ff_shexp)?,
-            su: f32buf(&gpu, cfg.n_ff_shexp)?,
-            sa: f32buf(&gpu, cfg.n_ff_shexp)?,
             sd: f32buf(&gpu, d)?,
-            sgate: f32buf(&gpu, 1)?,
             e: f32buf(&gpu, d)?,
             key: f32buf(&gpu, hcd)?,
             keyn: f32buf(&gpu, hcd)?,
@@ -439,7 +462,7 @@ impl Engine {
         let ed = self.gpu.read_f32(s.ed.ptr, eu * d)?;
         let wts = self.gpu.read_f32(s.wts.ptr, eu)?;
         let sd = self.gpu.read_f32(s.sd.ptr, d)?;
-        let sg = self.gpu.read_f32(s.sgate.ptr, 1)?[0];
+        let sg = self.gpu.read_f32(s.router.at(c.n_expert * 4), 1)?[0];
         let routed: Vec<f32> = (0..d).map(|i| (0..eu).map(|e| wts[e] * ed[e * d + i]).sum()).collect();
         let g = 1.0 / (1.0 + (-sg).exp());
         let mut t = t.borrow_mut();
@@ -691,22 +714,37 @@ impl Engine {
         let s = &self.sc;
         let m = &self.layers[l].moe;
         let (d, ff, eu) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
-        // router (F32) and shared-expert gate read x in f32; everything else its q8_1 form
+        // router and shared-expert gate (F32, one stacked matrix) read x in f32; the routing kernel also
+        // quantizes x to q8_1 for the projections
         ops::matvec(&self.gpu, &m.router, s.x.ptr, &s.q8, s.router.ptr, false)?;
-        ops::matvec(&self.gpu, &m.sh_gate_inp, s.x.ptr, &s.q8, s.sgate.ptr, false)?;
-        self.launch("fq_moe_route", (1, 1), c.n_expert.next_multiple_of(32) as u32, &[(&s.router).into(), (&s.ids).into(), (&s.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32)])?;
-        s.q8.quantize(&self.gpu, s.x.ptr, d)?;
-        ops::matvec(&self.gpu, &m.sh_gate, s.x.ptr, &s.q8, s.sg.ptr, false)?;
-        ops::matvec(&self.gpu, &m.sh_up, s.x.ptr, &s.q8, s.su.ptr, false)?;
-        for (w, y) in [(&m.gate, &s.eg), (&m.up, &s.eu)] {
-            ops::matvec_ex(&self.gpu, w, ff, s.ids.ptr, &s.q8, 0, y.ptr, eu)?;
+        self.launch(
+            "fq_moe_route",
+            (1, 1),
+            c.n_expert.next_multiple_of(32) as u32,
+            &[(&s.router).into(), (&s.ids).into(), (&s.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32), (&s.x).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32(d as i32)],
+        )?;
+        // gate | up of the routed slots into eg[0..eu], of the shared expert into eg[eu]
+        let sh = s.eg.at(eu * 2 * ff * 4);
+        match &m.gate_up {
+            GateUp::Stacked(w) => ops::matvec_ex(&self.gpu, w, 2 * ff, s.ids.ptr, &s.q8, 0, s.eg.ptr, 2 * ff, eu)?,
+            GateUp::Split(g, u) => {
+                ops::matvec_ex(&self.gpu, g, ff, s.ids.ptr, &s.q8, 0, s.eg.ptr, 2 * ff, eu)?;
+                ops::matvec_ex(&self.gpu, u, ff, s.ids.ptr, &s.q8, 0, s.eg.at(ff * 4), 2 * ff, eu)?;
+            }
         }
-        self.launch("fq_swiglu", grid(eu * ff), 256, &[(&s.eg).into(), (&s.eu).into(), (&s.ea).into(), Arg::I32((eu * ff) as i32)])?;
-        self.launch("fq_swiglu", grid(c.n_ff_shexp), 256, &[(&s.sg).into(), (&s.su).into(), (&s.sa).into(), Arg::I32(c.n_ff_shexp as i32)])?;
-        s.q8.quantize(&self.gpu, s.ea.ptr, eu * ff)?;
-        ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, eu)?;
-        self.mv(&m.sh_down, s.sa.ptr, s.sd.ptr)?;
-        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), (&s.sgate).into(), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
+        match &m.sh_gate_up {
+            GateUp::Stacked(w) => ops::matvec(&self.gpu, w, s.x.ptr, &s.q8, sh, false)?,
+            GateUp::Split(g, u) => {
+                ops::matvec(&self.gpu, g, s.x.ptr, &s.q8, sh, false)?;
+                ops::matvec(&self.gpu, u, s.x.ptr, &s.q8, sh + (ff * 4) as u64, false)?;
+            }
+        }
+        // silu(gate) * up of every slot, quantized: slot s's activations at q8 + s ff
+        self.launch("fq_swiglu_q8", grid((eu + 1) * ff), 256, &[(&s.eg).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32((eu + 1) as i32), Arg::I32(ff as i32)])?;
+        ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, d, eu)?;
+        ops::matvec_q8(&self.gpu, &m.sh_down, s.q8.xq.at(eu * ff), s.q8.xd.at(eu * ff / 32 * 4), s.sd.ptr, false)?;
+        let sgate = s.router.at(c.n_expert * 4);
+        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), Arg::Ptr(sgate), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
     }
 
     /// Run one token through the model at the next position; returns the logits.

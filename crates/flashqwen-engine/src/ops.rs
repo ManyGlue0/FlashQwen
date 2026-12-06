@@ -105,7 +105,8 @@ pub fn gather_rows(gpu: &Gpu, w: &Mat, rows: u64, n_rows: usize, out: u64) -> Re
 
 /// MoE matvec: for slot s < slots, y[s] = W[ids[s]] . x[s] with W a stacked expert tensor of `n` rows per expert
 /// (w.n = n * experts) and the slot's activations at q + s * x_stride (x_stride 0: every slot reads the same x).
-pub fn matvec_ex(gpu: &Gpu, w: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize, y: u64, slots: usize) -> Result<()> {
+/// Slot s's output goes to y + s y_stride (floats).
+pub fn matvec_ex(gpu: &Gpu, w: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize, y: u64, y_stride: usize, slots: usize) -> Result<()> {
     let t = tpr(gpu, n, w.k, slots);
     gpu.launch(
         &format!("fq_mv_q_ex_{}", w.fmt),
@@ -118,9 +119,22 @@ pub fn matvec_ex(gpu: &Gpu, w: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize
             (&q.xd).into(),
             Arg::I32(x_stride as i32),
             Arg::Ptr(y),
+            Arg::I32(y_stride as i32),
             Arg::I32(n as i32),
             Arg::I32(w.k as i32),
             Arg::I32(t as i32),
         ],
+    )
+}
+
+/// y (+)= W x for a quantized W with q8_1 activations at explicit pointers (e.g. one slot of the q8 scratch).
+pub fn matvec_q8(gpu: &Gpu, w: &Mat, xq: u64, xd: u64, y: u64, add: bool) -> Result<()> {
+    let t = tpr(gpu, w.n, w.k, 1);
+    let grid = ((w.n * t).div_ceil(256) as u32, 1);
+    gpu.launch(
+        &format!("fq_mv_q_{}", w.fmt),
+        grid,
+        256,
+        &[Arg::Ptr(w.ptr), Arg::Ptr(xq), Arg::Ptr(xd), Arg::Ptr(y), Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::I32(add as i32), Arg::I32(t as i32)],
     )
 }

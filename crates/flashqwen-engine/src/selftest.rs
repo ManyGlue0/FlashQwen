@@ -229,7 +229,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let (ne, nu) = (256usize, 8usize);
         let logits: Vec<f32> = r.vec(ne).iter().map(|x| x * 4.0).collect();
         let (bl, bi, bw) = (up(&logits)?, gpu.alloc(nu * 4)?, gpu.alloc(nu * 4)?);
-        gpu.launch("fq_moe_route", (1, 1), ne as u32, &[(&bl).into(), (&bi).into(), (&bw).into(), Arg::I32(ne as i32), Arg::I32(nu as i32)])?;
+        gpu.launch("fq_moe_route", (1, 1), ne as u32, &[(&bl).into(), (&bi).into(), (&bw).into(), Arg::I32(ne as i32), Arg::I32(nu as i32), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::I32(0)])?;
         let ids: Vec<usize> = gpu.read_f32(bi.ptr, nu)?.iter().map(|v| v.to_bits() as usize).collect();
         let w = gpu.read_f32(bw.ptr, nu)?;
         let mut order: Vec<usize> = (0..ne).collect();
