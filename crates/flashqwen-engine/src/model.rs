@@ -99,6 +99,8 @@ struct Scratch {
     router: DevBuf,
     ids: DevBuf,
     wts: DevBuf,
+    /// block counter of the router kernel (its last block routes)
+    done: DevBuf,
     /// gate | up of each routed slot, then of the shared expert ([n_used + 1][2 ff])
     eg: DevBuf,
     ed: DevBuf,
@@ -125,6 +127,15 @@ struct Scratch {
     amax_v: DevBuf,
     amax_i: DevBuf,
     next: DevBuf,
+}
+
+/// The combine still to apply to h before the next use (h += y * 2 sigmoid(inject)): none, with y in sc.y, or
+/// with y the MoE output not yet summed (the fused mix sums it itself).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pending {
+    None,
+    Y,
+    Moe,
 }
 
 /// Blocks of the first argmax pass.
@@ -267,7 +278,7 @@ impl Engine {
         ensure!(cfg.idx_head_dim <= 1024 && cfg.idx_top_k / cfg.idx_block >= 1, "unsupported indexer shape");
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
         ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
-        ensure!(cfg.n_expert <= 1024 && cfg.n_embd % 256 == 0, "too many experts or an embedding width not a multiple of 256");
+        ensure!(cfg.n_expert <= 256 && cfg.n_expert_used <= 64 && cfg.n_embd % 256 == 0, "more than 256 experts or an embedding width not a multiple of 256");
         ensure!(cfg.n_ff_shexp == cfg.n_ff_exp && cfg.n_ff_exp % 32 == 0, "shared expert size {} differs from the experts' {}", cfg.n_ff_shexp, cfg.n_ff_exp);
         let gpu = Gpu::new(0)?;
         let mut ld = Loader { gpu: &gpu, model: &model, bufs: Vec::new(), bytes: 0 };
@@ -397,6 +408,7 @@ impl Engine {
             router: f32buf(&gpu, cfg.n_expert + 1)?,
             ids: gpu.alloc(eu * 4)?,
             wts: f32buf(&gpu, eu)?,
+            done: gpu.alloc(4)?,
             eg: f32buf(&gpu, (eu + 1) * 2 * cfg.n_ff_exp)?,
             ed: f32buf(&gpu, eu * d)?,
             sd: f32buf(&gpu, d)?,
@@ -514,19 +526,39 @@ impl Engine {
         self.launch("fq_rms", (groups as u32, 1), 256, &[Arg::Ptr(x), Arg::Ptr(w), Arg::Ptr(y), Arg::I32(d as i32), Arg::I32(w_stride as i32), Arg::F32(self.cfg.rms_eps)])
     }
 
-    /// The hyper-connection mix of `h`: block input into sc.x, inject weights into sc.inject (when fused). With
-    /// `post`, first the pending combine of the previous block's output (`hc_post`).
-    fn hc_mix(&self, hc: &Hc, post: bool) -> Result<()> {
+    /// The hyper-connection mix of `h`: block input into sc.x, inject weights into sc.inject (when fused). First
+    /// the pending combine of the previous block's output (`hc_post`; Pending::Moe only when fused).
+    fn hc_mix(&self, hc: &Hc, pend: Pending) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
         if self.hc_fused(hc) {
             let (nr, k) = (hc.down.n, hc.down.k);
-            let (y, inj) = if post { (s.y.ptr, s.inject.ptr) } else { (0, 0) };
+            let (y, inj) = match pend {
+                Pending::None => (0, 0),
+                Pending::Y => (s.y.ptr, s.inject.ptr),
+                Pending::Moe => (0, s.inject.ptr),
+            };
+            let (ed, wts, sd, sg) = if pend == Pending::Moe { (s.ed.ptr, s.wts.ptr, s.sd.ptr, s.router.at(c.n_expert * 4)) } else { (0, 0, 0, 0) };
             self.launch(
                 "fq_hc_norm",
                 (c.hc as u32, 1),
                 1024,
-                &[(&s.h).into(), Arg::Ptr(y), Arg::Ptr(inj), Arg::Ptr(hc.norm), (&s.q8.xq).into(), (&s.q8.xd).into(), (&s.inv).into(), Arg::I32(c.n_embd as i32), Arg::F32(c.rms_eps)],
+                &[
+                    (&s.h).into(),
+                    Arg::Ptr(y),
+                    Arg::Ptr(inj),
+                    Arg::Ptr(ed),
+                    Arg::Ptr(wts),
+                    Arg::Ptr(sd),
+                    Arg::Ptr(sg),
+                    Arg::I32(c.n_expert_used as i32),
+                    Arg::Ptr(hc.norm),
+                    (&s.q8.xq).into(),
+                    (&s.q8.xd).into(),
+                    (&s.inv).into(),
+                    Arg::I32(c.n_embd as i32),
+                    Arg::F32(c.rms_eps),
+                ],
             )?;
             let t = ops::tpr(&self.gpu, nr, k, 1).clamp(32, 128);
             let inj = if hc.has_inject { s.inject.ptr } else { 0 };
@@ -544,7 +576,8 @@ impl Engine {
                 &[(&s.lo).into(), Arg::Ptr(hc.up.ptr), (&s.h).into(), Arg::Ptr(hc.norm), (&s.inv).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.hc as i32), Arg::I32(c.n_embd as i32)],
             );
         }
-        if post {
+        ensure!(pend != Pending::Moe, "a deferred MoE sum before an unfused mix");
+        if pend == Pending::Y {
             self.hc_post()?;
         }
         self.rms(s.h.ptr, hc.norm, s.xn.ptr, c.hc, c.n_embd, c.n_embd)?;
@@ -727,7 +760,9 @@ impl Engine {
         self.mv(out, s.att.ptr, s.y.ptr)
     }
 
-    fn moe(&self, l: usize) -> Result<()> {
+    /// The MoE block into sc.y; with `defer_sum` the routed and shared outputs stay unsummed (sc.ed, sc.sd) for
+    /// the next fused mix.
+    fn moe(&self, l: usize, defer_sum: bool) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
         let m = &self.layers[l].moe;
@@ -739,13 +774,20 @@ impl Engine {
             "fq_router",
             (r.n.div_ceil(8).max(d.div_ceil(256)) as u32, 1),
             256,
-            &[Arg::Ptr(r.ptr), (&s.x).into(), (&s.router).into(), Arg::I32(r.n as i32), Arg::I32(d as i32), (&s.q8.xq).into(), (&s.q8.xd).into()],
-        )?;
-        self.launch(
-            "fq_moe_route",
-            (1, 1),
-            c.n_expert.next_multiple_of(32) as u32,
-            &[(&s.router).into(), (&s.ids).into(), (&s.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::I32(0)],
+            &[
+                Arg::Ptr(r.ptr),
+                (&s.x).into(),
+                (&s.router).into(),
+                Arg::I32(r.n as i32),
+                Arg::I32(d as i32),
+                (&s.q8.xq).into(),
+                (&s.q8.xd).into(),
+                (&s.ids).into(),
+                (&s.wts).into(),
+                Arg::I32(c.n_expert as i32),
+                Arg::I32(eu as i32),
+                (&s.done).into(),
+            ],
         )?;
         // gate | up of the routed slots into eg[0..eu], of the shared expert into eg[eu]
         let sh = s.eg.at(eu * 2 * ff * 4);
@@ -767,6 +809,9 @@ impl Engine {
         self.launch("fq_swiglu_q8", grid((eu + 1) * ff), 256, &[(&s.eg).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32((eu + 1) as i32), Arg::I32(ff as i32)])?;
         ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, d, eu)?;
         ops::matvec_q8(&self.gpu, &m.sh_down, s.q8.xq.at(eu * ff), s.q8.xd.at(eu * ff / 32 * 4), s.sd.ptr, false)?;
+        if defer_sum {
+            return Ok(());
+        }
         let sgate = s.router.at(c.n_expert * 4);
         self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), Arg::Ptr(sgate), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
     }
@@ -796,9 +841,9 @@ impl Engine {
         self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
         self.gpu.write(s.pos.ptr, &(pos as i32).to_le_bytes())?;
         if self.eager || self.trace.is_some() || self.gpu.profiling() {
-            let post = self.forward_head()?;
+            let pend = self.forward_head()?;
             self.ple_embed(pos)?;
-            return self.forward_tail(post);
+            return self.forward_tail(pend);
         }
         if self.graphs.is_none() {
             use flashqwen_cuda::cudarc::driver::sys;
@@ -811,9 +856,9 @@ impl Engine {
                 g.upload()?;
                 Ok(g)
             };
-            // outside tracing the head always ends with its last combine pending
-            let head = capture(&|| self.forward_head().map(|_| ()))?;
-            let tail = capture(&|| self.forward_tail(true))?;
+            let pend = std::cell::Cell::new(Pending::None);
+            let head = capture(&|| self.forward_head().map(|p| pend.set(p)))?;
+            let tail = capture(&|| self.forward_tail(pend.get()))?;
             self.graphs = Some([head, tail]);
         }
         let [head, tail] = self.graphs.as_ref().unwrap();
@@ -833,7 +878,7 @@ impl Engine {
     /// and the greedy next token. Records the trace when tracing. The combine after each mixer / MoE
     /// (h += y * 2 sigmoid(inject)) is left pending and done by the next mix, except while tracing (the trace
     /// records h after it): the head returns whether one is pending.
-    fn forward_head(&self) -> Result<bool> {
+    fn forward_head(&self) -> Result<Pending> {
         let c = &self.cfg;
         let s = &self.sc;
         let (d, hcd) = (c.n_embd, c.hc_dim());
@@ -846,22 +891,22 @@ impl Engine {
         }
         self.tap(|| "model.input_embed".into(), s.x.ptr, d)?;
 
-        let mut post = false;
+        let mut pend = Pending::None;
         for l in 0..self.split_layer() {
-            post = self.layer(l, post)?;
+            pend = self.layer(l, pend)?;
         }
-        Ok(post)
+        Ok(pend)
     }
 
-    fn forward_tail(&self, mut post: bool) -> Result<()> {
+    fn forward_tail(&self, mut pend: Pending) -> Result<()> {
         let c = &self.cfg;
         let s = &self.sc;
         let d = c.n_embd;
         for l in self.split_layer()..c.n_layer {
-            post = self.layer(l, post)?;
+            pend = self.layer(l, pend)?;
         }
         self.gpu.set_tag("out/");
-        self.hc_mix(&self.hc_out, post)?;
+        self.hc_mix(&self.hc_out, pend)?;
         self.tap(|| "result_norm".into(), s.x.ptr, d)?;
         self.mv(&self.output, s.x.ptr, s.logits.ptr)?;
         self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
@@ -870,18 +915,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Layer l; `post`: a combine is pending. Returns whether one is pending after it.
-    fn layer(&self, l: usize, mut post: bool) -> Result<bool> {
+    /// Layer l after the pending combine `pend`; returns the one pending after it.
+    fn layer(&self, l: usize, mut pend: Pending) -> Result<Pending> {
         let c = &self.cfg;
         let s = &self.sc;
         let (d, hcd) = (c.n_embd, c.hc_dim());
         {
             let layer = &self.layers[l];
             if let Some(w) = &layer.ple {
-                if post {
+                ensure!(pend != Pending::Moe, "a deferred MoE sum before the engram");
+                if pend == Pending::Y {
                     self.hc_post()?;
-                    post = false;
                 }
+                pend = Pending::None;
                 self.gpu.set_tag("ple/");
                 self.tap(|| "ple_embd".into(), s.e.ptr, d)?;
                 self.ple(w)?;
@@ -889,7 +935,7 @@ impl Engine {
                 self.tap(|| format!("ple_conv_out-{l}"), s.pconv.ptr, hcd)?;
             }
             self.gpu.set_tag("hc/");
-            self.hc_mix(&layer.hc_attn, post)?;
+            self.hc_mix(&layer.hc_attn, pend)?;
             self.tap(|| format!("hc_mixed_attn-{l}"), s.x.ptr, d)?;
             if c.is_recurrent[l] {
                 self.gpu.set_tag("delta/");
@@ -902,25 +948,30 @@ impl Engine {
                 self.tap(|| format!("attn_output-{l}"), s.y.ptr, d)?;
             }
             self.gpu.set_tag("hc/");
-            post = self.trace.is_none();
-            if !post {
+            pend = if self.trace.is_none() { Pending::Y } else { Pending::None };
+            if pend == Pending::None {
                 self.hc_post()?;
             }
             self.tap(|| format!("hc_combine-{l}"), s.h.ptr, hcd)?;
-            self.hc_mix(&layer.hc_ffn, post)?;
+            self.hc_mix(&layer.hc_ffn, pend)?;
             self.tap(|| format!("hc_mixed-{l}"), s.x.ptr, d)?;
             self.tap(|| format!("hc_gate-{l}"), s.gate.ptr, hcd)?;
+            // the MoE sum is left to the next mix when that one is fused (not across the engram, not while tracing)
+            let next_fused = match self.layers.get(l + 1) {
+                Some(n) => n.ple.is_none() && self.hc_fused(&n.hc_attn),
+                None => self.hc_fused(&self.hc_out),
+            };
+            pend = if self.trace.is_some() { Pending::None } else if next_fused { Pending::Moe } else { Pending::Y };
             self.gpu.set_tag("moe/");
-            self.moe(l)?;
+            self.moe(l, pend == Pending::Moe)?;
             self.tap_moe(l)?;
             self.tap(|| format!("ffn_out-{l}"), s.y.ptr, d)?;
             self.gpu.set_tag("hc/");
-            post = self.trace.is_none();
-            if !post {
+            if pend == Pending::None {
                 self.hc_post()?;
             }
             self.tap(|| format!("l_last-{l}"), s.h.ptr, hcd)?;
         }
-        Ok(post)
+        Ok(pend)
     }
 }

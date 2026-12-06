@@ -95,12 +95,22 @@ pub fn bench(args: &[String]) -> Result<()> {
     }
     let t_pre = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
-    for _ in 0..gen_n {
+    // per window of 32 tokens too: the median and best windows are steadier figures than the mean (the GPU also
+    // drives the display)
+    let mut windows = Vec::new();
+    let mut tw = Instant::now();
+    for i in 0..gen_n {
         next = eng.step_greedy(next)?;
+        if (i + 1) % 32 == 0 {
+            windows.push(tw.elapsed().as_secs_f64() * 1e3 / 32.0);
+            tw = Instant::now();
+        }
     }
     let t_gen = t1.elapsed().as_secs_f64();
+    windows.sort_by(f64::total_cmp);
+    let win = if windows.is_empty() { String::new() } else { format!(" | 32-token windows: median {:.2} ms ({:.1} tok/s), best {:.2} ms ({:.1} tok/s)", windows[windows.len() / 2], 1e3 / windows[windows.len() / 2], windows[0], 1e3 / windows[0]) };
     println!(
-        "prompt {} tokens: {:.1} tok/s | decode {gen_n} tokens: {:.2} ms/token, {:.1} tok/s",
+        "prompt {} tokens: {:.1} tok/s | decode {gen_n} tokens: {:.2} ms/token, {:.1} tok/s{win}",
         ids.len(),
         ids.len() as f64 / t_pre,
         t_gen * 1e3 / gen_n as f64,

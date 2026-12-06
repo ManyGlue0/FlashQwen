@@ -2,6 +2,7 @@
 // and the row gather (embeddings, tests). Quantized formats go through codecs.cuh with int8 activations (q8_1 blocks
 // of 32, as llama.cpp's mmvq); F32 / F16 / BF16 matrices take f32 activations.
 #include "mvq.cuh"
+#include "route.cuh"
 
 // q8_1 activations: one warp per 32-value block, d = amax / 127, xq = round(x / d). n a multiple of 32.
 FQ_EXTERN void fq_quant_q8_1(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int n) {
@@ -129,9 +130,11 @@ FQ_EXTERN void __launch_bounds__(256) fq_mv_f(const uint8_t* __restrict__ w, int
 }
 
 // The MoE router: y = W x for an F32 W [N][K] (a warp per row, 8 rows per block) and, by the first K / 256 blocks,
-// x quantized to q8_1 (xq, xd) as fq_quant_q8_1 for the expert projections (K a multiple of 256).
+// x quantized to q8_1 (xq, xd) as fq_quant_q8_1 for the expert projections (K a multiple of 256). The last block
+// to finish (counted in *done, zero between launches) routes over the first n_expert logits (moe_route_block).
 FQ_EXTERN void __launch_bounds__(256) fq_router(const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int N, int K,
-                                                int8_t* __restrict__ xq, float* __restrict__ xd) {
+                                                int8_t* __restrict__ xq, float* __restrict__ xd, int* __restrict__ ids, float* __restrict__ wts,
+                                                int n_expert, int n_used, unsigned* __restrict__ done) {
     const int i = blockIdx.x * 256 + threadIdx.x, row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (i < K) {
         const float v = x[i];
@@ -144,6 +147,14 @@ FQ_EXTERN void __launch_bounds__(256) fq_router(const uint8_t* __restrict__ w, c
         const float acc = warp_sum(mvf_dot<0>(w, x, row, K, lane));
         if (lane == 0) y[row] = acc;
     }
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(done, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *done = 0;
+    moe_route_block(y, ids, wts, n_expert, n_used);
 }
 
 // out[b][:] = dequant(W[rows[b]]) for any format, K values per row; grid = number of rows.
