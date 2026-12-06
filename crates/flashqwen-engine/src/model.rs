@@ -12,6 +12,8 @@ use flashqwen_cuda::{Arg, DevBuf, Gpu};
 
 use crate::ops::{self, Mat, Q8};
 
+mod prefill;
+
 /// A hyper-connection mix module: grouped norm weight, down (plus inject rows when fused) and up.
 struct Hc {
     norm: u64,
@@ -180,6 +182,8 @@ pub struct Engine {
     graphs: Option<[flashqwen_cuda::cudarc::driver::CudaGraph; 2]>,
     /// Run the step kernel by kernel instead of through the graph (FLASHQWEN_NO_GRAPH=1, tracing, profiling).
     pub eager: bool,
+    /// Scratch of the batched prefill, allocated on its first use.
+    batch: Option<prefill::Batch>,
 }
 
 /// Uploads tensors and keeps their buffers alive.
@@ -448,7 +452,7 @@ impl Engine {
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
         let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -649,7 +653,16 @@ impl Engine {
 
     /// Engram rows of the token at `pos` of self.tokens, gathered and dequantized on the CPU into sc.e.
     fn ple_embed(&self, pos: usize) -> Result<()> {
-        let (Some(p), Some(eg)) = (&self.cfg.ple, &self.engram) else { return Ok(()) };
+        if self.engram.is_none() {
+            return Ok(());
+        }
+        let e = self.engram_rows(pos)?;
+        self.gpu.write(self.sc.e.ptr, flashqwen_cuda::as_bytes(&e))
+    }
+
+    /// The engram rows of the token at `pos` of self.tokens (n_heads x head_dim values), dequantized and scaled.
+    fn engram_rows(&self, pos: usize) -> Result<Vec<f32>> {
+        let (Some(p), Some(eg)) = (&self.cfg.ple, &self.engram) else { bail!("no engram") };
         let tok = self.tokens[pos];
         let prev: Vec<Option<u32>> = (1..p.ngram).map(|j| pos.checked_sub(j).map(|i| self.tokens[i])).collect();
         let mut rows = vec![0u32; p.n_heads()];
@@ -669,7 +682,7 @@ impl Engine {
         if eg.scale != 1.0 {
             e.iter_mut().for_each(|v| *v *= eg.scale);
         }
-        self.gpu.write(self.sc.e.ptr, flashqwen_cuda::as_bytes(&e))
+        Ok(e)
     }
 
     fn ple(&self, w: &PleW) -> Result<()> {
@@ -826,6 +839,7 @@ impl Engine {
                     Arg::I32(0),
                     Arg::I32(c.n_head_kv as i32),
                     Arg::F32(1.0 / (hd as f32).sqrt()),
+                    Arg::I32(0),
                 ],
             )?;
             self.launch(
@@ -843,6 +857,7 @@ impl Engine {
                     Arg::I32(hd as i32),
                     Arg::Ptr(cells),
                     Arg::Ptr(n_cells),
+                    Arg::I32(0),
                     Arg::I32(0),
                 ],
             )?;
@@ -948,6 +963,11 @@ impl Engine {
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.enqueue_step(token)?;
         self.gpu.read_f32(self.sc.logits.ptr, self.cfg.n_vocab).context("reading logits")
+    }
+
+    /// The logits left by the last step or prefill.
+    pub fn logits(&self) -> Result<Vec<f32>> {
+        self.gpu.read_f32(self.sc.logits.ptr, self.cfg.n_vocab)
     }
 
     /// Run one token through the model; returns the greedy next token (argmax of the logits, on the GPU).

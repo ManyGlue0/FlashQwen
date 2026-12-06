@@ -82,6 +82,7 @@ fn main() -> Result<()> {
         Some("generate") if args.len() > 2 => run::generate(&args),
         Some("validate") if args.len() > 2 => run::validate(&args),
         Some("bench") if args.len() > 1 => run::bench(&args),
+        Some("pcheck") if args.len() > 1 => run::pcheck(&args),
         Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
         }

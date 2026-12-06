@@ -245,9 +245,9 @@ FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict
 
 // Block scores: warp per complete block b < nblk = (pos + 1) / bs: sum_h relu(qi[h] . kpool[b]) * scale. The grid
 // covers the largest context; warps past nblk exit.
-FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
-                            int n_ih, int hd, float scale) {
-    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, nblk = (*posp + 1) / bs;
+__device__ __forceinline__ void idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, int r, int bs, int n_ih,
+                                          int hd, float scale) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, nblk = (r + 1) / bs;
     if (b >= nblk) return;
     const float* k = kpool + (size_t)b * hd;
     float tot = 0.0f;
@@ -259,15 +259,26 @@ FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restric
     if (lane == 0) score[b] = tot * scale;
 }
 
+FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
+                            int n_ih, int hd, float scale) {
+    idx_score(qi, kpool, score, *posp, bs, n_ih, hd, scale);
+}
+
+// Batched: grid (blocks / 8, T), token y at position *posp + y with its query qi + y n_ih hd and scores at score + y ld.
+FQ_EXTERN void fq_idx_score_b(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
+                              int n_ih, int hd, float scale, int ld) {
+    const int y = blockIdx.y;
+    idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y, bs, n_ih, hd, scale);
+}
+
 // The cells token r = *posp attends to: with at most `topb` complete blocks (nblk = (r + 1) / bs) every cell 0..r;
 // past that, the cells of its top `topb` complete blocks by score (scores >= 0) plus its tail (cells bs * nblk .. r).
 // One block of 1024 threads; writes cells[] and *n_cells. The k-th largest score is found by bisection on the
 // float bits (non-negative floats order as their bits); ties at it are taken in block order until topb blocks are
 // picked.
-FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, const int* __restrict__ posp, int topb, int bs,
-                                                     int* __restrict__ cells, int* __restrict__ n_cells) {
+__device__ __forceinline__ void qsa_select(const float* __restrict__ score, int r, int topb, int bs, int* __restrict__ cells, int* __restrict__ n_cells) {
     __shared__ int cnt, n_gt, n_eq, pos;
-    const int r = *posp, nblk = (r + 1) / bs;
+    const int nblk = (r + 1) / bs;
     if (nblk <= topb) {
         for (int t = threadIdx.x; t <= r; t += blockDim.x) cells[t] = t;
         if (threadIdx.x == 0) *n_cells = r + 1;
@@ -316,6 +327,18 @@ FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ s
         for (int t = nblk * bs; t <= r; ++t) cells[p++] = t;
         *n_cells = p;
     }
+}
+
+FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, const int* __restrict__ posp, int topb, int bs,
+                                                     int* __restrict__ cells, int* __restrict__ n_cells) {
+    qsa_select(score, *posp, topb, bs, cells, n_cells);
+}
+
+// Batched: grid T, token x at position *posp + x: scores score + x ld_s, cells + x ld_c, n_cells + x.
+FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select_b(const float* __restrict__ score, int ld_s, const int* __restrict__ posp, int topb, int bs,
+                                                       int* __restrict__ cells, int ld_c, int* __restrict__ n_cells) {
+    const int x = blockIdx.x;
+    qsa_select(score + (size_t)x * ld_s, *posp + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x);
 }
 
 // ---- MoE -----------------------------------------------------------------------------------------------------

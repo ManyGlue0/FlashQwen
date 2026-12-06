@@ -1,0 +1,259 @@
+// Batched prefill: the per-token kernels of forward.cu over T tokens at once (row t of every activation buffer is
+// token t), and the sequential parts (causal convs, the DeltaNet recurrence) as scans over the tokens. Numerics
+// follow the one-token kernels.
+#include "route.cuh"
+
+__device__ __forceinline__ float b_silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float b_sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// ---- hyper-connections: h [T][HC][D], x / y [T][D] ------------------------------------------------------------
+
+// h[t][s][i] = x[t][i]
+FQ_EXTERN void fq_hc_init_b(const float* __restrict__ x, float* __restrict__ h, int D, int HC, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) h[i] = x[(i / (HC * D)) * D + i % D];
+}
+
+// h[t][s][i] += y[t][i] * 2 sigmoid(inject[t][s])
+FQ_EXTERN void fq_hc_post_b(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject, int D, int HC, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) h[i] += y[(i / (HC * D)) * D + i % D] * 2.0f * b_sigm(inject[i / D]);
+}
+
+// Grouped RMS norm over groups of D values (grid = groups); group b takes weight row b % wg (w [wg][D]).
+FQ_EXTERN void fq_rms_b(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int D, int wg, float eps) {
+    x += (size_t)blockIdx.x * D;
+    y += (size_t)blockIdx.x * D;
+    w += (size_t)(blockIdx.x % wg) * D;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
+    const float inv = 1.0f / sqrtf(block_sum(ss) / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) y[i] = x[i] * inv * w[i];
+}
+
+// li [T][NR] (NR = R, or R + HC with inject rows): lo[t] = silu(li[t][:R] / HC), inject[t] = li[t][R:] / HC
+FQ_EXTERN void fq_hc_lo_b(const float* __restrict__ li, float* __restrict__ lo, float* __restrict__ inject, int R, int HC, int NR, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = i / NR, k = i % NR;
+    const float inv = 1.0f / (float)HC;
+    if (k < R) lo[t * R + k] = b_silu(li[i] * inv);
+    else if (inject) inject[t * HC + k - R] = li[i] * inv;
+}
+
+// x[t][i] = mean_s xn[t][s][i] * sigmoid(gate[t][s][i])
+FQ_EXTERN void fq_hc_pre_b(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ x, int D, int HC, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = i / D, j = i % D;
+    float acc = 0.0f;
+    for (int s = 0; s < HC; ++s) {
+        const size_t o = ((size_t)t * HC + s) * D + j;
+        acc += xn[o] * b_sigm(gate[o]);
+    }
+    x[i] = acc / (float)HC;
+}
+
+// ---- causal conv over the tokens ------------------------------------------------------------------------------
+
+// fq_conv (forward.cu) over T tokens: in[t][c] (rows ld_in apart), out[t][c] (rows ld_out apart). Thread per
+// channel; the state (the last (K-1) dil inputs, oldest first, [hist][C]) supplies the inputs before token 0 and
+// is left holding the last ones of the batch.
+FQ_EXTERN void fq_conv_seq(const float* __restrict__ in, int ld_in, float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out,
+                           int ld_out, int C, int K, int dil, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    float wk[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) wk[k] = k < K ? w[c * K + k] : 0.0f;
+    for (int t = 0; t < T; ++t) {
+        float acc = wk[K - 1] * in[(size_t)t * ld_in + c];
+        for (int k = 0; k < K - 1; ++k) {
+            const int src = t - (K - 1 - k) * dil;
+            const float x = src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(hist + src) * C + c];
+            acc += wk[k] * x;
+        }
+        out[(size_t)t * ld_out + c] = b_silu(acc);
+    }
+    // new state j = input T - hist + j: from the batch, or from the old state (index T + j > j, not yet overwritten)
+    for (int j = 0; j < hist; ++j) {
+        const int src = T - hist + j;
+        state[(size_t)j * C + c] = src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(T + j) * C + c];
+    }
+}
+
+// ---- Gated DeltaNet -------------------------------------------------------------------------------------------
+
+// l2 norm of every q and k head of the conv output conv [T][ld] = [q (nk heads) | k (nk) | v]: x / sqrt(sum x^2 +
+// eps), q also times 1/sqrt(128) (as fq_deltanet). Grid (2 nk, T), 128 threads; in place.
+FQ_EXTERN void __launch_bounds__(128) fq_l2norm_qk_b(float* __restrict__ conv, int ld, int nk, float eps) {
+    float* p = conv + (size_t)blockIdx.y * ld + blockIdx.x * 128;
+    const float v = p[threadIdx.x];
+    const float ss = block_sum(v * v);
+    p[threadIdx.x] = v / sqrtf(ss + eps) * ((int)blockIdx.x < nk ? rsqrtf(128.0f) : 1.0f);
+}
+
+// The recurrence of fq_deltanet over T tokens (q, k already normalized by fq_l2norm_qk_b): grid (nv, 4), 128
+// threads, the block's 128 x 32 slice of the state in registers throughout. conv [T][ldc], ba [T][ldba] =
+// [beta (nv) | alpha (nv)], o [T][nv 128]. Two barriers per token: q / k of the next token are staged in the other
+// half of the double buffers before the first.
+FQ_EXTERN void __launch_bounds__(128) fq_deltanet_seq(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
+                                                      const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
+                                                      float* __restrict__ o, int nk, int nv, int T) {
+    constexpr int DH = 128;
+    const int h = blockIdx.x, kh = h % nk, t = threadIdx.x, lane = t & 31, w = t >> 5, j = 32 * blockIdx.y + lane;
+    __shared__ float qs[2][DH], ks[2][DH], red[2][4][32], red2[2][4][32];
+    float* Sh = S + (size_t)h * DH * DH + (size_t)(32 * w) * DH + j;
+    float s[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s[i] = Sh[i * DH];
+    const float A = ssm_a[h], db = dt_bias[h];
+    qs[0][t] = conv[kh * DH + t];
+    ks[0][t] = conv[(nk + kh) * DH + t];
+    __syncthreads();
+    for (int tk = 0; tk < T; ++tk) {
+        const int b = tk & 1;
+        const float* ct = conv + (size_t)tk * ldc;
+        const float v = ct[2 * nk * DH + h * DH + j];
+        const float beta = b_sigm(ba[(size_t)tk * ldba + h]);
+        const float a = ba[(size_t)tk * ldba + nv + h] + db;
+        const float sp = a > 20.0f ? a : log1pf(expf(a));
+        const float decay = expf(sp * A);
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) kv += s[i] * ks[b][32 * w + i];
+        red[b][w][lane] = kv;
+        if (tk + 1 < T) {
+            qs[b ^ 1][t] = ct[ldc + kh * DH + t];
+            ks[b ^ 1][t] = ct[ldc + (nk + kh) * DH + t];
+        }
+        __syncthreads();
+        kv = red[b][0][lane] + red[b][1][lane] + red[b][2][lane] + red[b][3][lane];
+        const float delta = (v - decay * kv) * beta;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            s[i] = s[i] * decay + ks[b][32 * w + i] * delta;
+            acc += s[i] * qs[b][32 * w + i];
+        }
+        red2[b][w][lane] = acc;
+        __syncthreads();
+        if (w == 0) o[(size_t)tk * nv * DH + h * DH + j] = red2[b][0][lane] + red2[b][1][lane] + red2[b][2][lane] + red2[b][3][lane];
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) Sh[i * DH] = s[i];
+}
+
+// fq_dn_out_q8 over T tokens: grid (nv, T), 128 threads. o [T][nv 128], z rows ldz apart; q8_1 out [T][nv 128].
+FQ_EXTERN void __launch_bounds__(128) fq_dn_out_q8_b(const float* __restrict__ o, const float* __restrict__ z, int ldz, const float* __restrict__ norm_w,
+                                                     int8_t* __restrict__ xq, float* __restrict__ xd, float eps) {
+    constexpr int DH = 128;
+    const size_t i = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * DH + threadIdx.x;
+    const float v = o[i];
+    const float so = block_sum(v * v);
+    const float r = v / sqrtf(so / DH + eps) * norm_w[threadIdx.x] * b_sigm(z[(size_t)blockIdx.y * ldz + blockIdx.x * DH + threadIdx.x]);
+    const float amax = warp_max(fabsf(r));
+    const float d = amax / 127.0f;
+    xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);
+    if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
+}
+
+// ---- attention ------------------------------------------------------------------------------------------------
+
+// rope_at of forward.cu
+__device__ __forceinline__ float b_rope_at(const float* t, int i, int pos, int n_rot, const float* __restrict__ freq) {
+    if (i >= n_rot) return t[i];
+    const int half = n_rot / 2, p = i % half;
+    const float theta = (float)pos * freq[p];
+    const double td = (double)theta;
+    const float r = (float)(td - 6.283185307179586 * rint(td * 0.15915494309189535));
+    float sn, cs;
+    __sincosf(r, &sn, &cs);
+    return i < half ? t[i] * cs - t[i + half] * sn : t[i - half] * sn + t[i] * cs;
+}
+
+// fq_attn_prep over T tokens: grid (n_head + n_kv, T), hd threads; token y at position *posp + y. qg [T][n_head 2
+// hd], kin / vin [T][n_kv hd], qo [T][n_head hd].
+FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
+                              const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc,
+                              const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+    extern __shared__ float tb[];
+    const int b = blockIdx.x, y = blockIdx.y, i = threadIdx.x, pos = *posp + y;
+    const bool isq = b < n_head;
+    const int kvh = b - n_head;
+    const float x = isq ? qg[((size_t)y * n_head + b) * 2 * hd + i] : kin[((size_t)y * n_kv + kvh) * hd + i];
+    const float ss = block_sum(x * x);
+    tb[i] = x / sqrtf(ss / hd + eps) * (isq ? qn[i] : kn[i]);
+    __syncthreads();
+    const float r = b_rope_at(tb, i, pos, n_rot, freq);
+    if (isq) {
+        qo[((size_t)y * n_head + b) * hd + i] = r;
+    } else {
+        const size_t c = ((size_t)pos * n_kv + kvh) * hd + i;
+        kc[c] = r;
+        vc[c] = vin[((size_t)y * n_kv + kvh) * hd + i];
+    }
+}
+
+// fq_norm_rope over T tokens: grid (heads, T), hd threads; x / y [T][heads][hd]
+FQ_EXTERN void fq_norm_rope_b(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ posp, int n_rot,
+                              const float* __restrict__ freq, float eps) {
+    extern __shared__ float tb[];
+    const int i = threadIdx.x, pos = *posp + blockIdx.y;
+    const size_t o = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * hd;
+    const float v = x[o + i];
+    const float ss = block_sum(v * v);
+    tb[i] = v / sqrtf(ss / hd + eps) * w[i];
+    __syncthreads();
+    y[o + i] = b_rope_at(tb, i, pos, n_rot, freq);
+}
+
+// The raw indexer keys of T tokens into kraw (grid T, hd threads), then (fq_idx_pool_b) every block they complete
+// pooled as fq_idx_store_pool does it: grid T / bs + 1, block i the i-th block completed in the batch (if any).
+FQ_EXTERN void fq_idx_store_b(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ posp, int hd) {
+    kraw[((size_t)*posp + blockIdx.x) * hd + threadIdx.x] = kr[(size_t)blockIdx.x * hd + threadIdx.x];
+}
+
+FQ_EXTERN void fq_idx_pool_b(const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool, const int* __restrict__ posp, int T,
+                             int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+    extern __shared__ float tb[];
+    const int p0 = *posp, i = threadIdx.x;
+    const int first = (p0 + bs) / bs - 1, last = (p0 + T) / bs - 1;  // blocks whose last cell is in p0 .. p0 + T - 1
+    const int b = first + blockIdx.x;
+    if (b > last) return;
+    float m = 0.0f;
+    for (int j = 0; j < bs; ++j) m += kraw[((size_t)b * bs + j) * hd + i];
+    m /= (float)bs;
+    const float ss = block_sum(m * m);
+    tb[i] = m / sqrtf(ss / hd + eps) * w[i];
+    __syncthreads();
+    kpool[(size_t)b * hd + i] = b_rope_at(tb, i, b * bs, n_rot, freq);
+}
+
+// ---- MoE ------------------------------------------------------------------------------------------------------
+
+// The routing of T tokens: grid T, 32 threads; logits rows ld apart, ids / wts [T][n_used].
+FQ_EXTERN void fq_moe_route_b(const float* __restrict__ logits, int ld, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
+    const int t = blockIdx.x;
+    moe_route_warp(logits + (size_t)t * ld, ids + t * n_used, wts + t * n_used, n_expert, n_used);
+}
+
+// y[t][i] = sum_s wts[t][s] ed[t n_used + s][i] + sigmoid(logits[t][n_expert]) sd[t][i]
+FQ_EXTERN void fq_moe_sum_b(const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd, const float* __restrict__ logits, int ld,
+                            int n_expert, float* __restrict__ y, int D, int n_used, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = i / D, j = i % D;
+    float acc = 0.0f;
+    for (int s = 0; s < n_used; ++s) acc += wts[t * n_used + s] * ed[((size_t)t * n_used + s) * D + j];
+    y[i] = acc + b_sigm(logits[(size_t)t * ld + n_expert]) * sd[i];
+}
+
+// ---- PLE ------------------------------------------------------------------------------------------------------
+
+// gv[t][s][i] = val[t][i] * gate[t][s]
+FQ_EXTERN void fq_ple_gv_b(const float* __restrict__ val, const float* __restrict__ gate, float* __restrict__ gv, int D, int HC, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) gv[i] = val[(i / (HC * D)) * D + i % D] * gate[i / D];
+}

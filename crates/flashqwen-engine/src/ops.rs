@@ -190,3 +190,83 @@ pub fn matvec_q8(gpu: &Gpu, w: &Mat, xq: u64, xd: u64, y: u64, add: bool) -> Res
         &[Arg::Ptr(w.ptr), Arg::Ptr(xq), Arg::Ptr(xd), Arg::Ptr(y), Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::I32(add as i32), Arg::I32(t as i32)],
     )
 }
+
+/// Formats with a batched matmul kernel (fq_mm_q_F_BN, kernels/mm.cu).
+const MM_FORMATS: [u32; 20] = [2, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 42, codecs::Q8_0R];
+
+/// Tokens per tile of the dense batched matmul for `t` tokens.
+pub fn mm_bn(t: usize) -> usize {
+    if t >= 48 {
+        64
+    } else if t >= 24 {
+        32
+    } else if t >= 12 {
+        16
+    } else {
+        8
+    }
+}
+
+/// The MoE entries of a batch grouped by expert (fq_moe_group): entry list, tiles of `bn` entries of one expert,
+/// their count (device) and its bound.
+pub struct Groups {
+    pub ent: u64,
+    pub tiles: u64,
+    pub n_tiles: u64,
+    pub max_tiles: usize,
+    pub bn: usize,
+}
+
+/// Y[T][N] (output rows `ldy` floats apart) = X W^T for a quantized W of `n` rows (per expert, when grouped) and the
+/// tokens' q8_1 activations at xq / xd (rows of w.k values). Grouped (MoE): column c of the expert tiles reads
+/// activation row ent[c] / adiv and writes output row ent[c]. Formats or shapes without a batched kernel fall back
+/// to one matvec per token (not grouped).
+#[allow(clippy::too_many_arguments)]
+pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, t: usize, grp: Option<(&Groups, usize)>) -> Result<()> {
+    if !MM_FORMATS.contains(&w.fmt) || w.k % 128 != 0 {
+        ensure!(grp.is_none(), "format {} has no batched expert kernel", w.fmt);
+        let m = Mat { n, ..*w };
+        for i in 0..t {
+            matvec_q8(gpu, &m, xq + (i * w.k) as u64, xd + (i * w.k / 32 * 4) as u64, y + (i * ldy * 4) as u64, false)?;
+        }
+        return Ok(());
+    }
+    let (bn, ty) = match grp {
+        Some((g, _)) => (g.bn, g.max_tiles),
+        None => (mm_bn(t), t.div_ceil(mm_bn(t))),
+    };
+    let (ent, adiv, tiles, nt) = match grp {
+        Some((g, adiv)) => (g.ent, adiv, g.tiles, g.n_tiles),
+        None => (0, 1, 0, 0),
+    };
+    gpu.launch(
+        &format!("fq_mm_q_{}_{bn}", w.fmt),
+        (n.div_ceil(128) as u32, ty as u32),
+        256,
+        &[
+            Arg::Ptr(w.ptr),
+            Arg::I32(n as i32),
+            Arg::I32(w.k as i32),
+            Arg::Ptr(xq),
+            Arg::Ptr(xd),
+            Arg::Ptr(y),
+            Arg::I32(ldy as i32),
+            Arg::I32(t as i32),
+            Arg::Ptr(ent),
+            Arg::I32(adiv as i32),
+            Arg::Ptr(tiles),
+            Arg::Ptr(nt),
+        ],
+    )
+}
+
+/// Y[T][N] (rows `ldy` apart) = X W^T for a float W (F32 / F16 / BF16) and f32 activations (rows `ldx` apart).
+pub fn mm_f(gpu: &Gpu, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+    ensure!(w.k % 16 == 0, "batched float matmul: K = {} is not a multiple of 16", w.k);
+    gpu.launch(
+        "fq_mm_f",
+        (w.n.div_ceil(64) as u32, t.div_ceil(64) as u32),
+        256,
+        &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::Ptr(x), Arg::I32(ldx as i32), Arg::Ptr(y), Arg::I32(ldy as i32), Arg::I32(t as i32)],
+    )
+}

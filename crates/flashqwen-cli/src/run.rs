@@ -38,10 +38,7 @@ pub fn generate(args: &[String]) -> Result<()> {
     let eos = eng.model.meta().u64("tokenizer.ggml.eos_token_id").ok().map(|v| v as u32);
 
     let t0 = Instant::now();
-    let mut next = 0;
-    for &t in &ids {
-        next = eng.step_greedy(t)?;
-    }
+    let mut next = eng.prefill(&ids)?;
     let t_prefill = t0.elapsed().as_secs_f64();
     print!("{prompt}");
     std::io::stdout().flush()?;
@@ -80,19 +77,47 @@ fn num_arg(args: &[String], flag: &str, default: usize) -> Result<usize> {
     }
 }
 
-/// `bench <model> [--gen N] [--profile]`: decode speed over N greedy steps after a short prompt; --profile then
-/// times every kernel of a few more steps (GPU time per kernel, by model section).
+/// A prompt of about `n` tokens: numbered sentences of ordinary prose.
+fn long_prompt(tok: &Tokenizer, n: usize) -> Result<Vec<u32>> {
+    const S: [&str; 6] = [
+        "The river runs past the old mill, where the miller keeps a ledger of every sack of grain.",
+        "In the spring the meadows flood, and the children count the herons standing in the shallows.",
+        "A merchant from the coast arrived with salt, copper pots and news of a ship lost near the cape.",
+        "The council met in the long hall to decide whether the bridge should be rebuilt in stone.",
+        "Each winter the observatory on the hill records the positions of Jupiter's four largest moons.",
+        "The baker's daughter wrote the figures in a careful hand: rye, barley, oats and a little wheat.",
+    ];
+    let mut text = String::new();
+    let mut ids = tok.encode("", true)?;
+    let mut i = 0;
+    while ids.len() < n {
+        text.push_str(&format!("{}. {} ", i + 1, S[i % S.len()]));
+        i += 1;
+        if i % 8 == 0 {
+            ids = tok.encode(&text, true)?;
+        }
+    }
+    ids.truncate(n);
+    Ok(ids)
+}
+
+/// `bench <model> [--gen N] [--prompt N] [--profile]`: prefill speed over a prompt (default a short sentence; --prompt N:
+/// N tokens of prose), then decode speed over N greedy steps; --profile then times every kernel of a few more steps
+/// (GPU time per kernel, by model section).
 pub fn bench(args: &[String]) -> Result<()> {
     let gen_n = num_arg(args, "--gen", 64)?;
+    let prompt_n = num_arg(args, "--prompt", 0)?;
     let mut eng = Engine::load(&args[1], ctx_arg(args, 4096)?)?;
     let tok = Tokenizer::from_gguf(eng.model.meta())?;
-    let ids = tok.encode("The three largest moons of Jupiter are", true)?;
-    ensure!(ids.len() + gen_n + 8 <= eng.max_ctx, "--gen too large for the context");
-    let t0 = Instant::now();
-    let mut next = 0;
-    for &t in &ids {
-        next = eng.step_greedy(t)?;
+    let ids = if prompt_n > 0 { long_prompt(&tok, prompt_n)? } else { tok.encode("The three largest moons of Jupiter are", true)? };
+    ensure!(ids.len() + gen_n + 8 <= eng.max_ctx, "--prompt / --gen too large for the context");
+    if prompt_n > 0 {
+        // a first run allocates the batch scratch and warms the kernels; the timed one starts from an empty sequence
+        eng.prefill(&ids[..ids.len().min(64)])?;
+        eng.reset()?;
     }
+    let t0 = Instant::now();
+    let mut next = eng.prefill(&ids)?;
     let t_pre = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     // per window of 32 tokens too: the median and best windows are steadier figures than the mean (the GPU also
@@ -149,7 +174,9 @@ pub fn validate(args: &[String]) -> Result<()> {
     ensure!(nv == eng.cfg.n_vocab, "vocabulary sizes differ: reference {nv}, model {}", eng.cfg.n_vocab);
     // intermediate tensors: compared when refdump wrote them (name -> per-token reference, worst relative error)
     // --no-trace: logits only, through the CUDA graph (tracing runs the step kernel by kernel)
-    let trace = dir.join("manifest.tsv").exists() && !args.iter().any(|a| a == "--no-trace");
+    // --batch: every position's logits from one batched prefill of all the tokens (no trace)
+    let batch = args.iter().any(|a| a == "--batch");
+    let trace = dir.join("manifest.tsv").exists() && !args.iter().any(|a| a == "--no-trace") && !batch;
     if trace {
         eng.trace = Some(Default::default());
     }
@@ -161,8 +188,9 @@ pub fn validate(args: &[String]) -> Result<()> {
     println!("{:>5} {:>8}  {:>9} {:>9} {:>9}  {:>7} {:>7}  top-1", "pos", "token", "max|d|", "rms d", "KL", "ref", "ours");
     let (mut agree, mut worst_kl, mut sum_kl) = (0usize, 0f64, 0f64);
     let t0 = Instant::now();
+    let all = if batch { eng.prefill_logits(&ids)? } else { Vec::new() };
     for (i, &t) in ids.iter().enumerate() {
-        let ours = eng.step(t)?;
+        let ours = if batch { all[i * nv..(i + 1) * nv].to_vec() } else { eng.step(t)? };
         if let Some(tr) = &eng.trace {
             for (name, v) in tr.borrow().iter() {
                 let r = refs.entry(name.clone()).or_insert_with(|| npy::read(dir.join(format!("{name}.npy"))).ok());
@@ -229,5 +257,51 @@ pub fn validate(args: &[String]) -> Result<()> {
         sum_kl / n as f64,
         worst_kl
     );
+    Ok(())
+}
+
+fn kl(r: &[f32], o: &[f32]) -> f64 {
+    let lse = |v: &[f32]| {
+        let m = v.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x)) as f64;
+        m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+    };
+    let (lr, lo) = (lse(r), lse(o));
+    r.iter().zip(o).map(|(&a, &b)| (a as f64 - lr).exp() * ((a as f64 - lr) - (b as f64 - lo))).sum()
+}
+
+/// `pcheck <model> [--prompt N] [--gen N]`: batched prefill against the token-by-token step on a prompt of N tokens of
+/// prose (default 2600: past the QSA's dense window): KL of the last position's logits and the greedy continuations.
+pub fn pcheck(args: &[String]) -> Result<()> {
+    let n = num_arg(args, "--prompt", 2600)?;
+    let gen_n = num_arg(args, "--gen", 16)?;
+    let mut eng = Engine::load(&args[1], ctx_arg(args, n + gen_n + 16)?)?;
+    let tok = Tokenizer::from_gguf(eng.model.meta())?;
+    let ids = long_prompt(&tok, n)?;
+    let cont = |eng: &mut Engine, mut next: u32| -> Result<Vec<u32>> {
+        let mut v = vec![next];
+        for _ in 1..gen_n {
+            next = eng.step_greedy(next)?;
+            v.push(next);
+        }
+        Ok(v)
+    };
+    let t0 = Instant::now();
+    let next_b = eng.prefill(&ids)?;
+    let tb = t0.elapsed().as_secs_f64();
+    let lb = eng.logits()?;
+    let gb = cont(&mut eng, next_b)?;
+    eng.reset()?;
+    let t1 = Instant::now();
+    let mut next_s = 0;
+    for &t in &ids {
+        next_s = eng.step_greedy(t)?;
+    }
+    let ts = t1.elapsed().as_secs_f64();
+    let ls = eng.logits()?;
+    let gs = cont(&mut eng, next_s)?;
+    let same = gb.iter().zip(&gs).take_while(|(a, b)| a == b).count();
+    println!("{n} tokens: prefill {:.2} s, steps {:.2} s | last position KL {:.2e}, argmax {} / {} | greedy continuations agree on {same}/{gen_n} tokens", tb, ts, kl(&ls, &lb), argmax(&lb), argmax(&ls));
+    println!("  prefill: {}", tok.decode(&gb, false).replace('\n', " "));
+    println!("  steps:   {}", tok.decode(&gs, false).replace('\n', " "));
     Ok(())
 }

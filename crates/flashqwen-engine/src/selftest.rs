@@ -207,16 +207,16 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let (bp, bml) = (gpu.alloc(nh * ns * hd * 4)?, gpu.alloc(nh * ns * 2 * 4)?);
         for (name, cl, want) in [("split attention, dense", (0u64, 0u64), attn_cpu(&all)), ("split attention, cell list", (bcells.ptr, bn.ptr), attn_cpu(&sel))] {
             let split = format!("fq_attn_split_{}", nh / nkv);
-            let sa = [(&bq).into(), (&bkc).into(), (&bvc).into(), Arg::Ptr(cl.0), Arg::Ptr(cl.1), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt())];
+            let sa = [(&bq).into(), (&bkc).into(), (&bvc).into(), Arg::Ptr(cl.0), Arg::Ptr(cl.1), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt()), Arg::I32(0)];
             gpu.launch(&split, (nkv as u32, ns as u32), 256, &sa)?;
-            gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), Arg::Ptr(cl.0), Arg::Ptr(cl.1), Arg::I32(t as i32)])?;
+            gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), Arg::Ptr(cl.0), Arg::Ptr(cl.1), Arg::I32(t as i32), Arg::I32(0)])?;
             check(name, rel(&gpu.read_f32(bo.ptr, nh * hd)?, &want), 1e-4);
         }
         // a few cells only: most chunks empty
         let few: Vec<i32> = vec![3, 900, 17];
         let (bfew, bnf) = (gpu.upload(as_bytes(&few))?, gpu.upload(as_bytes(&[few.len() as i32]))?);
-        gpu.launch(&format!("fq_attn_split_{}", nh / nkv), (nkv as u32, ns as u32), 256, &[(&bq).into(), (&bkc).into(), (&bvc).into(), (&bfew).into(), (&bnf).into(), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt())])?;
-        gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), (&bfew).into(), (&bnf).into(), Arg::I32(t as i32)])?;
+        gpu.launch(&format!("fq_attn_split_{}", nh / nkv), (nkv as u32, ns as u32), 256, &[(&bq).into(), (&bkc).into(), (&bvc).into(), (&bfew).into(), (&bnf).into(), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::F32(1.0 / (hd as f32).sqrt()), Arg::I32(0)])?;
+        gpu.launch("fq_attn_combine", (nh as u32, 1), hd as u32, &[(&bp).into(), (&bml).into(), (&bqg).into(), (&bo).into(), Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(ns as i32), Arg::I32(hd as i32), (&bfew).into(), (&bnf).into(), Arg::I32(t as i32), Arg::I32(0)])?;
         check("split attention, 3 cells", rel(&gpu.read_f32(bo.ptr, nh * hd)?, &attn_cpu(&[3, 900, 17])), 1e-4);
     }
 
@@ -272,5 +272,88 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let got = gpu.read::<i32>(bo.ptr, 1)?[0];
         check("argmax (ties to the lower index)", if got == 150_007 { 0.0 } else { 1.0 }, 0.0);
     }
+
+    // ---- batched matmuls (prefill) against the decode matvec, token by token: every format with a batched kernel,
+    // a partial row tile and partial token tiles; dense with each tile width, then grouped by expert (MoE)
+    {
+        let (n, k, t) = (200usize, 512usize, 37usize);
+        let x = r.vec(t * k);
+        let bx = up(&x)?;
+        let q = crate::ops::Q8::new(gpu, t * k)?;
+        q.quantize(gpu, bx.ptr, t * k)?;
+        let (by, bref) = (gpu.alloc(t * n * 4)?, gpu.alloc(t * n * 4)?);
+        let mut worst = (0f64, 0u32);
+        for fmt in [2u32, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 42, flashqwen_core::codecs::Q8_0] {
+            let rb = flashqwen_core::codecs::row_bytes(fmt, k);
+            let (_wb, w) = crate::ops::upload_matrix(gpu, fmt, k, &lcg_bytes(4 * n * rb, 77 + fmt as u64))?;
+            let m = crate::ops::Mat { n, ..w };
+            for i in 0..t {
+                crate::ops::matvec_q8(gpu, &m, q.xq.at(i * k), q.xd.at(i * k / 32 * 4), bref.at(i * n * 4), false)?;
+            }
+            let want = gpu.read_f32(bref.ptr, t * n)?;
+            for bn in [8usize, 16, 32, 64] {
+                gpu.launch(
+                    &format!("fq_mm_q_{}_{bn}", w.fmt),
+                    (n.div_ceil(128) as u32, t.div_ceil(bn) as u32),
+                    256,
+                    &[Arg::Ptr(w.ptr), Arg::I32(n as i32), Arg::I32(k as i32), (&q.xq).into(), (&q.xd).into(), (&by).into(), Arg::I32(n as i32), Arg::I32(t as i32), Arg::Ptr(0), Arg::I32(1), Arg::Ptr(0), Arg::Ptr(0)],
+                )?;
+                let e = rel(&gpu.read_f32(by.ptr, t * n)?, &want);
+                if e > worst.0 {
+                    worst = (e, fmt);
+                }
+            }
+            // grouped: 4 experts of n rows stacked; token i's slot j (entry 2 i + j) uses expert (3 i + j) % 4
+            if fmt == 23 || fmt == 12 {
+                let ids: Vec<i32> = (0..2 * t).map(|e| ((3 * (e / 2) + e % 2) % 4) as i32).collect();
+                let bids = gpu.upload(as_bytes(&ids))?;
+                let (bent, btiles, bnt) = (gpu.alloc(2 * t * 4)?, gpu.alloc(64 * 16)?, gpu.alloc(4)?);
+                gpu.launch("fq_moe_group", (1, 1), 1024, &[(&bids).into(), Arg::I32(2 * t as i32), Arg::I32(4), Arg::I32(16), (&bent).into(), (&btiles).into(), (&bnt).into()])?;
+                let bg = gpu.alloc(2 * t * n * 4)?;
+                gpu.launch(
+                    &format!("fq_mm_q_{}_16", w.fmt),
+                    (n.div_ceil(128) as u32, 64),
+                    256,
+                    &[Arg::Ptr(w.ptr), Arg::I32(n as i32), Arg::I32(k as i32), (&q.xq).into(), (&q.xd).into(), (&bg).into(), Arg::I32(n as i32), Arg::I32(t as i32), (&bent).into(), Arg::I32(2), (&btiles).into(), (&bnt).into()],
+                )?;
+                let got = gpu.read_f32(bg.ptr, 2 * t * n)?;
+                let mut want = vec![0f32; 2 * t * n];
+                let bw = gpu.alloc(n * 4)?;
+                for e in 0..2 * t {
+                    let me = m.rows(ids[e] as usize * n, n);
+                    crate::ops::matvec_q8(gpu, &me, q.xq.at(e / 2 * k), q.xd.at(e / 2 * k / 32 * 4), bw.ptr, false)?;
+                    want[e * n..(e + 1) * n].copy_from_slice(&gpu.read_f32(bw.ptr, n)?);
+                }
+                check(&format!("batched matmul, grouped (format {fmt})"), rel(&got, &want), 1e-5);
+            }
+        }
+        check(&format!("batched matmul vs matvec (worst: {})", worst.1), worst.0, 1e-5);
+
+        // float weights: BF16 against the CPU
+        let (nf, kf) = (70usize, 96usize);
+        let wf: Vec<f32> = r.vec(nf * kf);
+        let wb: Vec<u16> = wf.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let bw = gpu.upload(as_bytes(&wb))?;
+        let w = crate::ops::Mat { ptr: bw.ptr, fmt: 30, n: nf, k: kf };
+        let yb = gpu.alloc(t * nf * 4)?;
+        crate::ops::mm_f(gpu, &w, bx.ptr, k, yb.ptr, nf, t)?;
+        let got = gpu.read_f32(yb.ptr, t * nf)?;
+        let want: Vec<f32> = (0..t * nf).map(|i| (0..kf).map(|j| f32::from_bits((wb[(i % nf) * kf + j] as u32) << 16) * x[(i / nf) * k + j]).sum()).collect();
+        check("batched matmul, BF16 weights", rel(&got, &want), 1e-5);
+    }
     Ok(o)
+}
+
+/// Random block bytes with small finite f16 scales (every 16-bit word's high byte keeps its exponent low).
+fn lcg_bytes(n: usize, mut s: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n + 8);
+    while v.len() < n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        v.extend_from_slice(&(s >> 16).to_le_bytes()[..6]);
+    }
+    v.truncate(n);
+    for b in v.iter_mut().skip(1).step_by(2) {
+        *b &= 0x3b;
+    }
+    v
 }
