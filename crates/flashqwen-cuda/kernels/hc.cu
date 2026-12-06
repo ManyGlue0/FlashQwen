@@ -86,6 +86,7 @@ template <int FM, int TPR>
 __device__ __forceinline__ void hc_mix2(const float* __restrict__ lo, const uint8_t* __restrict__ W, const float* __restrict__ h,
                                         const float* __restrict__ nw, const float* __restrict__ ssp, int NB, float eps, float* __restrict__ gate,
                                         float* __restrict__ x, int HC, int D) {
+    static_assert(TPR == 8, "one group of the R = 256 row per thread");
     constexpr int R = 32 * TPR, RPB = 256 / TPR;
     __shared__ __align__(16) int8_t sxq[R];
     __shared__ float sxd[R / 32];
@@ -93,6 +94,10 @@ __device__ __forceinline__ void hc_mix2(const float* __restrict__ lo, const uint
     __shared__ float inv[8];
     const int t = threadIdx.x;
     if (t < HC) inv[t] = hc_inv(ssp, t, NB, D, eps);
+    const int E = RPB / HC, j = t / TPR, s = j / E, e = j % E, i = blockIdx.x * E + e, row = s * D + i, tr = t % TPR;
+    // this thread's weight group and the row's stream value first: they do not depend on lo
+    const cdc::G32 q = cdc::g32t(FM, W + (size_t)row * cdc::row_bytes(FM, R), tr, cdc::global_tabs(FM));
+    const float hv = tr == 0 ? h[row] * nw[row] : 0.0f;
     for (int k = t; k < R; k += 256) {
         const float v = lo[k];
         const float amax = warp_max(fabsf(v));
@@ -101,12 +106,13 @@ __device__ __forceinline__ void hc_mix2(const float* __restrict__ lo, const uint
         if ((k & 31) == 0) sxd[k >> 5] = d;
     }
     __syncthreads();
-    const int E = RPB / HC, j = t / TPR, s = j / E, e = j % E, i = blockIdx.x * E + e, row = s * D + i, tr = t % TPR;
-    float acc = mvq_dot<FM, TPR>(W, sxq, sxd, row, R, tr);
+    const int4 u = *reinterpret_cast<const int4*>(sxq + 32 * tr), b = *reinterpret_cast<const int4*>(sxq + 32 * tr + 16);
+    const int xv[8] = {u.x, u.y, u.z, u.w, b.x, b.y, b.z, b.w};
+    float acc = cdc::g32_dot(q, xv, sxd[tr], sxd[tr]);
     acc = row_sum<TPR>(acc);
     if (tr == 0) {
         gate[row] = acc;
-        sg[j] = h[row] * inv[s] * nw[row] * hc_sigm(acc);
+        sg[j] = hv * inv[s] * hc_sigm(acc);
     }
     __syncthreads();
     if (t < E) {
