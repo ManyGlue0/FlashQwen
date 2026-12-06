@@ -1,0 +1,255 @@
+// The Qwen4 decode step, one token at a time, all in f32 (docs/MODEL.md). These are the reference kernels the
+// first milestone validates against llama.cpp: simple, one launch per op. The fused and batched kernels come later.
+#include "common.cuh"
+
+__device__ __forceinline__ float siluf(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// ---- hyper-connections ---------------------------------------------------------------------------------------
+
+// h[s][i] = x[i] for every stream s
+FQ_EXTERN void fq_hc_init(const float* __restrict__ x, float* __restrict__ h, int D, int HC) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < D * HC) h[i] = x[i % D];
+}
+
+// Grouped RMS norm: grid = groups, y[g][i] = x[g][i] / sqrt(mean_i x[g]^2 + eps) * w[g * w_stride + i]
+// (w_stride = D: one weight per group, 0: shared; w may be null). Used for every RMS norm of the model.
+FQ_EXTERN void fq_rms(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int D, int w_stride, float eps) {
+    x += (size_t)blockIdx.x * D;
+    y += (size_t)blockIdx.x * D;
+    if (w) w += (size_t)blockIdx.x * w_stride;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
+    const float inv = 1.0f / sqrtf(block_sum(ss) / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) y[i] = x[i] * inv * (w ? w[i] : 1.0f);
+}
+
+// li = [down . xn | inject . xn] (R + HC values): lo = silu(li[:R] / HC), inject = li[R:] / HC (inject may be null)
+FQ_EXTERN void fq_hc_lo(const float* __restrict__ li, float* __restrict__ lo, float* __restrict__ inject, int R, int HC) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float inv = 1.0f / (float)HC;
+    if (i < R) {
+        lo[i] = siluf(li[i] * inv);
+    } else if (i < R + HC && inject) {
+        inject[i - R] = li[i] * inv;
+    }
+}
+
+// x[i] = mean_s xn[s][i] * sigmoid(gate[s][i])
+FQ_EXTERN void fq_hc_pre(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ x, int D, int HC) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    float acc = 0.0f;
+    for (int s = 0; s < HC; ++s) acc += xn[s * D + i] * sigm(gate[s * D + i]);
+    x[i] = acc / (float)HC;
+}
+
+// h[s][i] += y[i] * 2 sigmoid(inject[s])
+FQ_EXTERN void fq_hc_post(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject, int D, int HC) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D * HC) return;
+    h[i] += y[i % D] * 2.0f * sigm(inject[i / D]);
+}
+
+// ---- causal convolutions -------------------------------------------------------------------------------------
+
+// Depthwise causal conv over C channels with kernel K and dilation dil, then silu:
+//   out[c] = silu(sum_k w[c][k] * x[c][t - (K-1-k) dil])
+// `in` is this token's input, `state` the last (K-1) dil inputs per channel, oldest first ([hist][C]); it is
+// shifted by one token. w is [C][K] (ggml [K, C]).
+FQ_EXTERN void fq_conv(const float* __restrict__ in, float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out, int C, int K,
+                       int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    const float x = in[c];
+    float acc = w[c * K + K - 1] * x;
+    for (int k = 0; k < K - 1; ++k) acc += w[c * K + k] * state[(size_t)(hist - (K - 1 - k) * dil) * C + c];
+    for (int j = 0; j < hist - 1; ++j) state[(size_t)j * C + c] = state[(size_t)(j + 1) * C + c];
+    state[(size_t)(hist - 1) * C + c] = x;
+    out[c] = siluf(acc);
+}
+
+// ---- Gated DeltaNet ------------------------------------------------------------------------------------------
+
+// One V head per block (128 threads, thread j = value channel j). conv = silu'd [q (nk heads) | k (nk) | v (nv)],
+// ba = [beta (nv) | alpha (nv)], z = output gate [nv][128]. S = state [nv][128 (key i)][128 (value j)].
+// out[h] = rms(o) * norm_w * sigmoid(z[h]) with o = S^T q / sqrt(128) after the delta rule update.
+FQ_EXTERN void __launch_bounds__(128) fq_deltanet(const float* __restrict__ conv, const float* __restrict__ ba, const float* __restrict__ z,
+                                                  const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+                                                  const float* __restrict__ norm_w, float* __restrict__ S, float* __restrict__ out, int nk, int nv,
+                                                  float eps) {
+    constexpr int DH = 128;
+    const int h = blockIdx.x, j = threadIdx.x, kh = h % nk;
+    __shared__ float qs[DH], ks[DH];
+    float q = conv[kh * DH + j], k = conv[(nk + kh) * DH + j];
+    const float v = conv[2 * nk * DH + h * DH + j];
+    // l2 norms (x / sqrt(sum x^2 + eps)); q also takes the 1/sqrt(d) attention scale
+    const float sq = block_sum(q * q), sk = block_sum(k * k);
+    q = q / sqrtf(sq + eps) * rsqrtf((float)DH);
+    k = k / sqrtf(sk + eps);
+    qs[j] = q;
+    ks[j] = k;
+    __syncthreads();
+    const float beta = sigm(ba[h]);
+    const float a = ba[nv + h] + dt_bias[h];
+    const float sp = a > 20.0f ? a : log1pf(expf(a));
+    const float decay = expf(sp * ssm_a[h]);
+    float* Sh = S + (size_t)h * DH * DH;
+    float kv = 0.0f;
+#pragma unroll 8
+    for (int i = 0; i < DH; ++i) kv += Sh[i * DH + j] * ks[i];
+    const float delta = (v - decay * kv) * beta;
+    float o = 0.0f;
+#pragma unroll 8
+    for (int i = 0; i < DH; ++i) {
+        const float s = Sh[i * DH + j] * decay + ks[i] * delta;
+        Sh[i * DH + j] = s;
+        o += s * qs[i];
+    }
+    const float so = block_sum(o * o);
+    out[h * DH + j] = o / sqrtf(so / DH + eps) * norm_w[j] * sigm(z[h * DH + j]);
+}
+
+// ---- attention -----------------------------------------------------------------------------------------------
+
+// RoPE (NeoX pairs (i, i + n_rot/2) over the first n_rot dims) of t[0..n_rot) held in shared memory; returns
+// element i. Angles in double: base 1e7 and long positions need more than fast-math float.
+__device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_rot, float base) {
+    if (i >= n_rot) return t[i];
+    const int half = n_rot / 2, p = i % half;
+    const double theta = (double)pos * pow((double)base, -2.0 * p / n_rot);
+    double sn, cs;
+    sincos(theta, &sn, &cs);
+    return i < half ? (float)(t[i] * cs - t[i + half] * sn) : (float)(t[i - half] * sn + t[i] * cs);
+}
+
+// grid n_head + n_kv blocks of hd threads. Q heads (qg = per head [q hd | gate hd]): rms * q_norm, rope -> qo.
+// KV heads: k rms * k_norm, rope -> kc[pos], v -> vc[pos] (caches [ctx][n_kv][hd]).
+FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
+                            const float* __restrict__ kn, float* __restrict__ qo, float* __restrict__ kc, float* __restrict__ vc, int pos, int n_head,
+                            int n_kv, int hd, int n_rot, float base, float eps) {
+    extern __shared__ float t[];
+    const int b = blockIdx.x, i = threadIdx.x;
+    const bool isq = b < n_head;
+    const int kvh = b - n_head;
+    const float x = isq ? qg[(size_t)b * 2 * hd + i] : kin[kvh * hd + i];
+    const float ss = block_sum(x * x);
+    t[i] = x / sqrtf(ss / hd + eps) * (isq ? qn[i] : kn[i]);
+    __syncthreads();
+    const float r = rope_at(t, i, pos, n_rot, base);
+    if (isq) {
+        qo[b * hd + i] = r;
+    } else {
+        const size_t c = ((size_t)pos * n_kv + kvh) * hd + i;
+        kc[c] = r;
+        vc[c] = vin[kvh * hd + i];
+    }
+}
+
+// Dense causal attention of one token over cells 0..T-1: grid n_head, block 256 (hd <= 256). scores: scratch
+// [n_head][T]. out[h] = softmax(q k / sqrt(hd)) v * sigmoid(gate[h]) (gate from qg).
+FQ_EXTERN void __launch_bounds__(256) fq_attn_dense(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc,
+                                                    const float* __restrict__ qg, float* __restrict__ scores, float* __restrict__ out, int T,
+                                                    int n_head, int n_kv, int hd, float scale) {
+    const int h = blockIdx.x, kvh = h / (n_head / n_kv), w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    __shared__ float qs[256];
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[h * hd + i];
+    __syncthreads();
+    float* sc = scores + (size_t)h * T;
+    for (int t = w; t < T; t += nw) {
+        const float* k = kc + ((size_t)t * n_kv + kvh) * hd;
+        float d = 0.0f;
+        for (int i = lane; i < hd; i += 32) d += qs[i] * k[i];
+        d = warp_sum(d);
+        if (lane == 0) sc[t] = d * scale;
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    for (int t = threadIdx.x; t < T; t += blockDim.x) m = fmaxf(m, sc[t]);
+    m = block_max(m);
+    float s = 0.0f;
+    for (int t = threadIdx.x; t < T; t += blockDim.x) {
+        const float p = expf(sc[t] - m);
+        sc[t] = p;
+        s += p;
+    }
+    s = block_sum(s);  // its barriers also publish the sc[] writes
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int t = 0; t < T; ++t) acc += sc[t] * vc[((size_t)t * n_kv + kvh) * hd + i];
+        out[h * hd + i] = acc / s * sigm(qg[(size_t)h * 2 * hd + hd + i]);
+    }
+}
+
+// ---- MoE -----------------------------------------------------------------------------------------------------
+
+// One block of n_expert threads (<= 1024): softmax over the router logits, the n_used largest (ties: lower id),
+// weights renormalized over them.
+FQ_EXTERN void fq_moe_route(const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
+    __shared__ float p[1024];
+    const int i = threadIdx.x;
+    const float l = i < n_expert ? logits[i] : -INFINITY;
+    const float m = block_max(l);
+    const float e = i < n_expert ? expf(l - m) : 0.0f;
+    const float s = block_sum(e);
+    if (i < n_expert) p[i] = e / s;
+    __syncthreads();
+    if (i == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            int best = 0;
+            for (int x = 1; x < n_expert; ++x)
+                if (p[x] > p[best]) best = x;
+            ids[k] = best;
+            wts[k] = p[best];
+            tot += p[best];
+            p[best] = -1.0f;
+        }
+        for (int k = 0; k < n_used; ++k) wts[k] /= tot;
+    }
+}
+
+// out = silu(g) * u
+FQ_EXTERN void fq_swiglu(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = siluf(g[i]) * u[i];
+}
+
+// y[i] = sum_s wts[s] * yd[s][i] + sigmoid(sg[0]) * ysh[i]
+FQ_EXTERN void fq_moe_sum(const float* __restrict__ yd, const float* __restrict__ wts, const float* __restrict__ ysh, const float* __restrict__ sg,
+                          float* __restrict__ y, int D, int n_used) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    float acc = 0.0f;
+    for (int s = 0; s < n_used; ++s) acc += wts[s] * yd[s * D + i];
+    y[i] = acc + sigm(sg[0]) * ysh[i];
+}
+
+// ---- PLE -----------------------------------------------------------------------------------------------------
+
+// grid HC: s = key[s] . query[s] / sqrt(D), gate[s] = sigmoid(sign(s) sqrt(max(|s|, 1e-6)))
+FQ_EXTERN void fq_ple_gate(const float* __restrict__ key, const float* __restrict__ query, float* __restrict__ gate, int D) {
+    key += (size_t)blockIdx.x * D;
+    query += (size_t)blockIdx.x * D;
+    float d = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) d += key[i] * query[i];
+    const float s = block_sum(d) / sqrtf((float)D);
+    if (threadIdx.x == 0) {
+        const float sg = s > 0.0f ? 1.0f : s < 0.0f ? -1.0f : 0.0f;
+        gate[blockIdx.x] = sigm(sg * sqrtf(fmaxf(fabsf(s), 1e-6f)));
+    }
+}
+
+// gv[s][i] = val[i] * gate[s]
+FQ_EXTERN void fq_ple_gv(const float* __restrict__ val, const float* __restrict__ gate, float* __restrict__ gv, int D, int HC) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < D * HC) gv[i] = val[i % D] * gate[i / D];
+}
+
+// h += a + b
+FQ_EXTERN void fq_add2(float* __restrict__ h, const float* __restrict__ a, const float* __restrict__ b, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) h[i] += a[i] + b[i];
+}

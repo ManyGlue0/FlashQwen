@@ -1,3 +1,5 @@
+mod run;
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -66,6 +68,8 @@ fn main() -> Result<()> {
         Some("inspect") if args.len() > 1 => inspect(&args[1], args.iter().any(|a| a == "--all"), args.iter().any(|a| a == "--part")),
         Some("codectest") if args.len() > 1 => codectest(&args[1], args.iter().any(|a| a == "--part")),
         Some("tokenize") if args.len() > 2 => tokenize(&args[1], &args[2], args.iter().any(|a| a == "--special")),
+        Some("generate") if args.len() > 2 => run::generate(&args),
+        Some("validate") if args.len() > 2 => run::validate(&args),
         Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
         }

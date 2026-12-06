@@ -109,3 +109,20 @@ FQ_EXTERN void fq_rows(const uint8_t* __restrict__ w, int fmt, const int* __rest
         for (int i = 0; i < 32; ++i) out[32 * g + i] = (i < 16 ? q.s0 : q.s1) * (float)(int8_t)((q.q[i >> 2] >> (8 * (i & 3))) & 0xff) - q.m;
     }
 }
+
+// MoE matvec: grid (N / 8, n_used). Slot s multiplies rows [ids[s] N, ids[s] N + N) of a stacked expert tensor
+// with its activations (xq + s * x_stride; x_stride = 0 when every slot reads the same input) into y + s N.
+FQ_EXTERN void __launch_bounds__(256) fq_mv_q_ex(const uint8_t* __restrict__ w, int fmt, const int* __restrict__ ids, const int8_t* __restrict__ xq,
+                                                 const float* __restrict__ xd, int x_stride, float* __restrict__ y, int N, int K) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, s = blockIdx.y;
+    if (row >= N) return;
+    const size_t r = (size_t)ids[s] * N + row;
+    xq += (size_t)s * x_stride;
+    xd += (size_t)s * x_stride / 32;
+    float acc = 0.0f;
+#define FQ_MVQ(FM) acc = mvq_dot<FM>(w, xq, xd, r, K, lane)
+    CDC_DISPATCH(fmt, FQ_MVQ)
+#undef FQ_MVQ
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t)s * N + row] = acc;
+}

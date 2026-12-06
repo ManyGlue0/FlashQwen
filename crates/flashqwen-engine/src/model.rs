@@ -1,0 +1,628 @@
+//! The Qwen4 model on the GPU and its decode step (docs/MODEL.md): one token at a time, f32 activations, the
+//! reference kernels of kernels/forward.cu. This is the correctness baseline the faster paths are checked against.
+//!
+//! Limits of this first version: one sequence, contexts of up to `idx_top_k` tokens (2048: there every QSA layer is
+//! plain causal attention, so the block indexer is not needed yet), no MTP.
+
+use std::cell::RefCell;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use flashqwen_core::{Config, Model, TensorInfo, codecs};
+use flashqwen_cuda::{Arg, DevBuf, Gpu};
+
+use crate::ops::{self, Mat, Q8};
+
+/// A hyper-connection mix module: grouped norm weight, down (plus inject rows when fused) and up.
+struct Hc {
+    norm: u64,
+    down: Mat,
+    up: Mat,
+    has_inject: bool,
+}
+
+struct Moe {
+    router: Mat,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+    sh_gate_inp: Mat,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
+}
+
+enum Mixer {
+    Delta { qkvz: Mat, ba: Mat, conv: u64, dt_bias: u64, ssm_a: u64, norm: u64, out: Mat },
+    Attn { q: Mat, k: Mat, v: Mat, q_norm: u64, k_norm: u64, out: Mat },
+}
+
+struct PleW {
+    key: Mat,
+    value: Mat,
+    norm_key: u64,
+    norm_query: u64,
+    norm_conv: u64,
+    conv: u64,
+}
+
+struct Layer {
+    hc_attn: Hc,
+    hc_ffn: Hc,
+    mixer: Mixer,
+    moe: Moe,
+    ple: Option<PleW>,
+}
+
+/// Per-layer recurrent state and KV cache.
+enum LayerState {
+    Delta { conv: DevBuf, s: DevBuf },
+    Attn { k: DevBuf, v: DevBuf },
+}
+
+/// Device scratch for one decode step.
+struct Scratch {
+    h: DevBuf,
+    xn: DevBuf,
+    li: DevBuf,
+    lo: DevBuf,
+    inject: DevBuf,
+    gate: DevBuf,
+    x: DevBuf,
+    y: DevBuf,
+    q8: Q8,
+    // DeltaNet
+    qkvz: DevBuf,
+    ba: DevBuf,
+    conv: DevBuf,
+    dn: DevBuf,
+    // attention
+    qg: DevBuf,
+    kin: DevBuf,
+    vin: DevBuf,
+    qrot: DevBuf,
+    att: DevBuf,
+    scores: DevBuf,
+    // MoE
+    router: DevBuf,
+    ids: DevBuf,
+    wts: DevBuf,
+    eg: DevBuf,
+    eu: DevBuf,
+    ea: DevBuf,
+    ed: DevBuf,
+    sg: DevBuf,
+    su: DevBuf,
+    sa: DevBuf,
+    sd: DevBuf,
+    sgate: DevBuf,
+    // PLE
+    e: DevBuf,
+    key: DevBuf,
+    keyn: DevBuf,
+    qn: DevBuf,
+    pgate: DevBuf,
+    val: DevBuf,
+    gv: DevBuf,
+    u: DevBuf,
+    pconv: DevBuf,
+    tok: DevBuf,
+    logits: DevBuf,
+}
+
+/// The engram table, read on the CPU from the mapped file.
+struct Engram {
+    t: TensorInfo,
+    scale: f32,
+}
+
+pub struct Engine {
+    pub gpu: Gpu,
+    pub cfg: Config,
+    pub model: Model,
+    _weights: Vec<DevBuf>,
+    embd: Mat,
+    output: Mat,
+    hc_out: Hc,
+    layers: Vec<Layer>,
+    engram: Option<Engram>,
+    ple_state: Option<DevBuf>,
+    states: Vec<LayerState>,
+    sc: Scratch,
+    pub max_ctx: usize,
+    /// tokens processed so far (the sequence)
+    pub tokens: Vec<u32>,
+    /// When set, `step` records named intermediate tensors (llama.cpp's names, see tools/refdump) here.
+    pub trace: Option<RefCell<Vec<(String, Vec<f32>)>>>,
+}
+
+/// Uploads tensors and keeps their buffers alive.
+struct Loader<'a> {
+    gpu: &'a Gpu,
+    model: &'a Model,
+    bufs: Vec<DevBuf>,
+    bytes: usize,
+}
+
+impl Loader<'_> {
+    fn info(&self, name: &str) -> Result<&TensorInfo> {
+        self.model.require(name)
+    }
+
+    fn mat(&mut self, name: &str) -> Result<Mat> {
+        let t = self.model.require(name)?.clone();
+        let (buf, m) = ops::upload_tensor(self.gpu, self.model, &t)?;
+        self.bytes += buf.bytes;
+        self.bufs.push(buf);
+        self.model.release(&t);
+        Ok(m)
+    }
+
+    /// A vector (norm weights, biases, conv kernels) as f32, whatever its stored type.
+    fn vec_f32(&mut self, name: &str) -> Result<u64> {
+        let t = self.model.require(name)?.clone();
+        let fmt = t.ty.id();
+        ensure!(codecs::is_float(fmt), "{name}: expected a float tensor, found {}", t.ty.name());
+        let n = t.n_elements() as usize;
+        let v = codecs::dequant_row(fmt, self.model.data(&t), n);
+        let buf = self.gpu.upload_f32(&v)?;
+        let p = buf.ptr;
+        self.bytes += buf.bytes;
+        self.bufs.push(buf);
+        Ok(p)
+    }
+
+    fn hc(&mut self, prefix: &str, cfg: &Config, inject: bool) -> Result<Hc> {
+        let down_name = if inject { format!("{prefix}_down_inject.weight") } else { format!("{prefix}_down.weight") };
+        let hc = Hc { norm: self.vec_f32(&format!("{prefix}_norm.weight"))?, down: self.mat(&down_name)?, up: self.mat(&format!("{prefix}_up.weight"))?, has_inject: inject };
+        ensure!(hc.down.k == cfg.hc_dim() && hc.down.n == cfg.hc_rank + if inject { cfg.hc } else { 0 }, "{down_name}: unexpected shape");
+        ensure!(hc.up.k == cfg.hc_rank && hc.up.n == cfg.hc_dim(), "{prefix}_up: unexpected shape");
+        Ok(hc)
+    }
+}
+
+fn f32buf(gpu: &Gpu, n: usize) -> Result<DevBuf> {
+    gpu.alloc(n * 4)
+}
+
+fn grid(n: usize) -> (u32, u32) {
+    (n.div_ceil(256) as u32, 1)
+}
+
+impl Engine {
+    /// Load the model (every part of a split GGUF) onto GPU 0.
+    pub fn load(path: &str, max_ctx: usize) -> Result<Self> {
+        let t0 = Instant::now();
+        let model = Model::open(path)?;
+        let n_vocab = model.require("token_embd.weight")?.dims[1] as usize;
+        let cfg = Config::from_gguf(model.meta())?.with_vocab(n_vocab);
+        ensure!(max_ctx <= cfg.idx_top_k, "this build supports contexts up to {} tokens (QSA block selection is not implemented yet)", cfg.idx_top_k);
+        ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
+        ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
+        ensure!(cfg.n_expert <= 1024, "too many experts");
+        let gpu = Gpu::new(0)?;
+        let mut ld = Loader { gpu: &gpu, model: &model, bufs: Vec::new(), bytes: 0 };
+
+        let embd = ld.mat("token_embd.weight")?;
+        let output = ld.mat("output.weight")?;
+        let hc_out = ld.hc("output_hc", &cfg, false)?;
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for l in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let mixer = if cfg.is_recurrent[l] {
+                Mixer::Delta {
+                    qkvz: ld.mat(&p("attn_qkv_gate.weight"))?,
+                    ba: ld.mat(&p("ssm_beta_alpha.weight"))?,
+                    conv: ld.vec_f32(&p("ssm_conv1d.weight"))?,
+                    dt_bias: ld.vec_f32(&p("ssm_dt.bias"))?,
+                    ssm_a: ld.vec_f32(&p("ssm_a"))?,
+                    norm: ld.vec_f32(&p("ssm_norm.weight"))?,
+                    out: ld.mat(&p("ssm_out.weight"))?,
+                }
+            } else {
+                Mixer::Attn {
+                    q: ld.mat(&p("attn_q.weight"))?,
+                    k: ld.mat(&p("attn_k.weight"))?,
+                    v: ld.mat(&p("attn_v.weight"))?,
+                    q_norm: ld.vec_f32(&p("attn_q_norm.weight"))?,
+                    k_norm: ld.vec_f32(&p("attn_k_norm.weight"))?,
+                    out: ld.mat(&p("attn_output.weight"))?,
+                }
+            };
+            let ple = match &cfg.ple {
+                Some(pc) if pc.layer == l => Some(PleW {
+                    key: ld.mat(&p("ple_key.weight"))?,
+                    value: ld.mat(&p("ple_value.weight"))?,
+                    norm_key: ld.vec_f32(&p("ple_norm_key.weight"))?,
+                    norm_query: ld.vec_f32(&p("ple_norm_query.weight"))?,
+                    norm_conv: ld.vec_f32(&p("ple_norm_conv.weight"))?,
+                    conv: ld.vec_f32(&p("ple_conv1d.weight"))?,
+                }),
+                _ => None,
+            };
+            let moe = Moe {
+                router: ld.mat(&p("ffn_gate_inp.weight"))?,
+                gate: ld.mat(&p("ffn_gate_exps.weight"))?,
+                up: ld.mat(&p("ffn_up_exps.weight"))?,
+                down: ld.mat(&p("ffn_down_exps.weight"))?,
+                sh_gate_inp: {
+                    let t = ld.info(&p("ffn_gate_inp_shexp.weight"))?.clone();
+                    // a [D] vector: one row
+                    let v = ld.vec_f32(&t.name)?;
+                    Mat { ptr: v, fmt: codecs::F32, n: 1, k: t.dims[0] as usize }
+                },
+                sh_gate: ld.mat(&p("ffn_gate_shexp.weight"))?,
+                sh_up: ld.mat(&p("ffn_up_shexp.weight"))?,
+                sh_down: ld.mat(&p("ffn_down_shexp.weight"))?,
+            };
+            let hc_attn = ld.hc(&p("hc_attn"), &cfg, true)?;
+            let hc_ffn = ld.hc(&p("hc_ffn"), &cfg, true)?;
+            layers.push(Layer { hc_attn, hc_ffn, mixer, moe, ple });
+            eprint!("\rloading: layer {}/{} ({:.1} GB)", l + 1, cfg.n_layer, ld.bytes as f64 / 1e9);
+        }
+        eprintln!();
+        let weight_bytes = ld.bytes;
+        let weights = std::mem::take(&mut ld.bufs);
+
+        let engram = match &cfg.ple {
+            Some(_) => {
+                let t = model.require("per_layer_token_embd.weight")?.clone();
+                ensure!(t.dims[0] as usize == cfg.ple.as_ref().unwrap().head_dim, "engram row size {} differs from the PLE head size", t.dims[0]);
+                let scale = match model.tensor("per_layer_token_embd.scale") {
+                    Some(s) => f32::from_le_bytes(model.data(s)[..4].try_into().unwrap()),
+                    None => 1.0,
+                };
+                Some(Engram { t, scale })
+            }
+            None => None,
+        };
+
+        let (d, hcd) = (cfg.n_embd, cfg.hc_dim());
+        let mut states = Vec::with_capacity(cfg.n_layer);
+        for l in 0..cfg.n_layer {
+            states.push(if cfg.is_recurrent[l] {
+                LayerState::Delta {
+                    conv: f32buf(&gpu, (cfg.ssm_conv - 1) * cfg.ssm_conv_dim())?,
+                    s: f32buf(&gpu, cfg.ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim)?,
+                }
+            } else {
+                let n = max_ctx * cfg.n_head_kv * cfg.head_dim;
+                LayerState::Attn { k: f32buf(&gpu, n)?, v: f32buf(&gpu, n)? }
+            });
+        }
+        let ple_state = match &cfg.ple {
+            Some(p) => Some(f32buf(&gpu, (p.conv_kernel - 1) * p.ngram * hcd)?),
+            None => None,
+        };
+        let eu = cfg.n_expert_used;
+        let qkvz_n = layers.iter().find_map(|l| if let Mixer::Delta { qkvz, .. } = &l.mixer { Some(qkvz.n) } else { None }).unwrap_or(0);
+        let sc = Scratch {
+            h: f32buf(&gpu, hcd)?,
+            xn: f32buf(&gpu, hcd)?,
+            li: f32buf(&gpu, cfg.hc_rank + cfg.hc)?,
+            lo: f32buf(&gpu, cfg.hc_rank)?,
+            inject: f32buf(&gpu, cfg.hc)?,
+            gate: f32buf(&gpu, hcd)?,
+            x: f32buf(&gpu, d)?,
+            y: f32buf(&gpu, d)?,
+            q8: Q8::new(&gpu, hcd.max(eu * cfg.n_ff_exp).max(cfg.n_head * cfg.head_dim))?,
+            qkvz: f32buf(&gpu, qkvz_n)?,
+            ba: f32buf(&gpu, 2 * cfg.ssm_v_heads)?,
+            conv: f32buf(&gpu, cfg.ssm_conv_dim())?,
+            dn: f32buf(&gpu, cfg.ssm_value_dim())?,
+            qg: f32buf(&gpu, 2 * cfg.n_head * cfg.head_dim)?,
+            kin: f32buf(&gpu, cfg.n_head_kv * cfg.head_dim)?,
+            vin: f32buf(&gpu, cfg.n_head_kv * cfg.head_dim)?,
+            qrot: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
+            att: f32buf(&gpu, cfg.n_head * cfg.head_dim)?,
+            scores: f32buf(&gpu, cfg.n_head * max_ctx)?,
+            router: f32buf(&gpu, cfg.n_expert)?,
+            ids: gpu.alloc(eu * 4)?,
+            wts: f32buf(&gpu, eu)?,
+            eg: f32buf(&gpu, eu * cfg.n_ff_exp)?,
+            eu: f32buf(&gpu, eu * cfg.n_ff_exp)?,
+            ea: f32buf(&gpu, eu * cfg.n_ff_exp)?,
+            ed: f32buf(&gpu, eu * d)?,
+            sg: f32buf(&gpu, cfg.n_ff_shexp)?,
+            su: f32buf(&gpu, cfg.n_ff_shexp)?,
+            sa: f32buf(&gpu, cfg.n_ff_shexp)?,
+            sd: f32buf(&gpu, d)?,
+            sgate: f32buf(&gpu, 1)?,
+            e: f32buf(&gpu, d)?,
+            key: f32buf(&gpu, hcd)?,
+            keyn: f32buf(&gpu, hcd)?,
+            qn: f32buf(&gpu, hcd)?,
+            pgate: f32buf(&gpu, cfg.hc)?,
+            val: f32buf(&gpu, d)?,
+            gv: f32buf(&gpu, hcd)?,
+            u: f32buf(&gpu, hcd)?,
+            pconv: f32buf(&gpu, hcd)?,
+            tok: gpu.alloc(4)?,
+            logits: f32buf(&gpu, n_vocab)?,
+        };
+        eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, states, sc, max_ctx, tokens: Vec::new(), trace: None })
+    }
+
+    /// Forget the sequence: zero every recurrent state.
+    pub fn reset(&mut self) -> Result<()> {
+        let zero = |b: &DevBuf| self.gpu.write(b.ptr, &vec![0u8; b.bytes]);
+        for s in &self.states {
+            if let LayerState::Delta { conv, s } = s {
+                zero(conv)?;
+                zero(s)?;
+            }
+        }
+        if let Some(p) = &self.ple_state {
+            zero(p)?;
+        }
+        self.tokens.clear();
+        Ok(())
+    }
+
+    /// Record `n` floats at `ptr` under `name` when tracing.
+    fn tap(&self, name: impl FnOnce() -> String, ptr: u64, n: usize) -> Result<()> {
+        if let Some(t) = &self.trace {
+            let v = self.gpu.read_f32(ptr, n)?;
+            t.borrow_mut().push((name(), v));
+        }
+        Ok(())
+    }
+
+    fn launch(&self, name: &str, grid: (u32, u32), block: u32, args: &[Arg]) -> Result<()> {
+        self.gpu.launch(name, grid, block, args)
+    }
+
+    /// y (+)= W x with x quantized into the shared q8 scratch first (for quantized W).
+    fn mv(&self, w: &Mat, x: u64, y: u64) -> Result<()> {
+        if !codecs::is_float(w.fmt) {
+            self.sc.q8.quantize(&self.gpu, x, w.k)?;
+        }
+        ops::matvec(&self.gpu, w, x, &self.sc.q8, y, false)
+    }
+
+    /// Several matrices reading the same x: quantize once.
+    fn mv_shared(&self, x: u64, k: usize, outs: &[(&Mat, u64)]) -> Result<()> {
+        if outs.iter().any(|(w, _)| !codecs::is_float(w.fmt)) {
+            self.sc.q8.quantize(&self.gpu, x, k)?;
+        }
+        for (w, y) in outs {
+            ops::matvec(&self.gpu, w, x, &self.sc.q8, *y, false)?;
+        }
+        Ok(())
+    }
+
+    fn rms(&self, x: u64, w: u64, y: u64, groups: usize, d: usize, w_stride: usize) -> Result<()> {
+        self.launch("fq_rms", (groups as u32, 1), 256, &[Arg::Ptr(x), Arg::Ptr(w), Arg::Ptr(y), Arg::I32(d as i32), Arg::I32(w_stride as i32), Arg::F32(self.cfg.rms_eps)])
+    }
+
+    /// The hyper-connection mix of `h`: block input into sc.x, inject weights into sc.inject (when fused).
+    fn hc_mix(&self, hc: &Hc) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        self.rms(s.h.ptr, hc.norm, s.xn.ptr, c.hc, c.n_embd, c.n_embd)?;
+        self.mv(&hc.down, s.xn.ptr, s.li.ptr)?;
+        let inj = if hc.has_inject { s.inject.ptr } else { 0 };
+        self.launch("fq_hc_lo", grid(c.hc_rank + c.hc), 256, &[(&s.li).into(), (&s.lo).into(), Arg::Ptr(inj), Arg::I32(c.hc_rank as i32), Arg::I32(c.hc as i32)])?;
+        self.mv(&hc.up, s.lo.ptr, s.gate.ptr)?;
+        self.launch("fq_hc_pre", grid(c.n_embd), 256, &[(&s.xn).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32)])
+    }
+
+    fn hc_post(&self) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        self.launch("fq_hc_post", grid(c.hc_dim()), 256, &[(&s.h).into(), (&s.y).into(), (&s.inject).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32)])
+    }
+
+    /// Engram rows of the token at `pos` of self.tokens, gathered and dequantized on the CPU into sc.e.
+    fn ple_embed(&self, pos: usize) -> Result<()> {
+        let (Some(p), Some(eg)) = (&self.cfg.ple, &self.engram) else { return Ok(()) };
+        let tok = self.tokens[pos];
+        let prev: Vec<Option<u32>> = (1..p.ngram).map(|j| pos.checked_sub(j).map(|i| self.tokens[i])).collect();
+        let mut rows = vec![0u32; p.n_heads()];
+        p.rows(tok, &prev, &mut rows);
+        let fmt = eg.t.ty.id();
+        let rb = codecs::row_bytes(fmt, p.head_dim);
+        let data = self.model.data(&eg.t);
+        let mut e = Vec::with_capacity(p.n_heads() * p.head_dim);
+        for &r in &rows {
+            let off = r as usize * rb;
+            ensure!(off + rb <= data.len(), "engram row {r} out of range");
+            codecs::dequant_row_into(fmt, &data[off..off + rb], p.head_dim, &mut e);
+        }
+        if eg.scale != 1.0 {
+            e.iter_mut().for_each(|v| *v *= eg.scale);
+        }
+        self.gpu.write(self.sc.e.ptr, flashqwen_cuda::as_bytes(&e))
+    }
+
+    fn ple(&self, w: &PleW) -> Result<()> {
+        let c = &self.cfg;
+        let p = c.ple.as_ref().unwrap();
+        let s = &self.sc;
+        let (d, hcn, hcd) = (c.n_embd, c.hc, c.hc_dim());
+        self.mv_shared(s.e.ptr, d, &[(&w.key, s.key.ptr), (&w.value, s.val.ptr)])?;
+        self.rms(s.key.ptr, w.norm_key, s.keyn.ptr, hcn, d, d)?;
+        self.rms(s.h.ptr, w.norm_query, s.qn.ptr, hcn, d, d)?;
+        self.launch("fq_ple_gate", (hcn as u32, 1), 256, &[(&s.keyn).into(), (&s.qn).into(), (&s.pgate).into(), Arg::I32(d as i32)])?;
+        self.launch("fq_ple_gv", grid(hcd), 256, &[(&s.val).into(), (&s.pgate).into(), (&s.gv).into(), Arg::I32(d as i32), Arg::I32(hcn as i32)])?;
+        self.rms(s.gv.ptr, w.norm_conv, s.u.ptr, hcn, d, d)?;
+        let st = self.ple_state.as_ref().unwrap();
+        self.launch(
+            "fq_conv",
+            grid(hcd),
+            256,
+            &[(&s.u).into(), st.into(), Arg::Ptr(w.conv), (&s.pconv).into(), Arg::I32(hcd as i32), Arg::I32(p.conv_kernel as i32), Arg::I32(p.ngram as i32)],
+        )?;
+        self.launch("fq_add2", grid(hcd), 256, &[(&s.h).into(), (&s.gv).into(), (&s.pconv).into(), Arg::I32(hcd as i32)])
+    }
+
+    fn deltanet(&self, l: usize) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let Mixer::Delta { qkvz, ba, conv, dt_bias, ssm_a, norm, out } = &self.layers[l].mixer else { unreachable!() };
+        let LayerState::Delta { conv: cst, s: sst } = &self.states[l] else { unreachable!() };
+        self.mv_shared(s.x.ptr, c.n_embd, &[(qkvz, s.qkvz.ptr), (ba, s.ba.ptr)])?;
+        let cd = c.ssm_conv_dim();
+        self.launch(
+            "fq_conv",
+            grid(cd),
+            256,
+            &[(&s.qkvz).into(), cst.into(), Arg::Ptr(*conv), (&s.conv).into(), Arg::I32(cd as i32), Arg::I32(c.ssm_conv as i32), Arg::I32(1)],
+        )?;
+        let z = s.qkvz.at(cd * 4);
+        self.launch(
+            "fq_deltanet",
+            (c.ssm_v_heads as u32, 1),
+            128,
+            &[
+                (&s.conv).into(),
+                (&s.ba).into(),
+                Arg::Ptr(z),
+                Arg::Ptr(*dt_bias),
+                Arg::Ptr(*ssm_a),
+                Arg::Ptr(*norm),
+                sst.into(),
+                (&s.dn).into(),
+                Arg::I32(c.ssm_k_heads as i32),
+                Arg::I32(c.ssm_v_heads as i32),
+                Arg::F32(c.rms_eps),
+            ],
+        )?;
+        self.mv(out, s.dn.ptr, s.y.ptr)
+    }
+
+    fn attention(&self, l: usize, pos: usize) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let Mixer::Attn { q, k, v, q_norm, k_norm, out } = &self.layers[l].mixer else { unreachable!() };
+        let LayerState::Attn { k: kc, v: vc } = &self.states[l] else { unreachable!() };
+        self.mv_shared(s.x.ptr, c.n_embd, &[(q, s.qg.ptr), (k, s.kin.ptr), (v, s.vin.ptr)])?;
+        let hd = c.head_dim;
+        self.gpu.launch3(
+            "fq_attn_prep",
+            ((c.n_head + c.n_head_kv) as u32, 1, 1),
+            hd as u32,
+            (hd * 4) as u32,
+            &[
+                (&s.qg).into(),
+                (&s.kin).into(),
+                (&s.vin).into(),
+                Arg::Ptr(*q_norm),
+                Arg::Ptr(*k_norm),
+                (&s.qrot).into(),
+                kc.into(),
+                vc.into(),
+                Arg::I32(pos as i32),
+                Arg::I32(c.n_head as i32),
+                Arg::I32(c.n_head_kv as i32),
+                Arg::I32(hd as i32),
+                Arg::I32(c.n_rot as i32),
+                Arg::F32(c.rope_base),
+                Arg::F32(c.rms_eps),
+            ],
+        )?;
+        self.launch(
+            "fq_attn_dense",
+            (c.n_head as u32, 1),
+            256,
+            &[
+                (&s.qrot).into(),
+                kc.into(),
+                vc.into(),
+                (&s.qg).into(),
+                (&s.scores).into(),
+                (&s.att).into(),
+                Arg::I32(pos as i32 + 1),
+                Arg::I32(c.n_head as i32),
+                Arg::I32(c.n_head_kv as i32),
+                Arg::I32(hd as i32),
+                Arg::F32(1.0 / (hd as f32).sqrt()),
+            ],
+        )?;
+        self.mv(out, s.att.ptr, s.y.ptr)
+    }
+
+    fn moe(&self, l: usize) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let m = &self.layers[l].moe;
+        let (d, ff, eu) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
+        // router (F32) and shared-expert gate read x in f32; everything else its q8_1 form
+        ops::matvec(&self.gpu, &m.router, s.x.ptr, &s.q8, s.router.ptr, false)?;
+        ops::matvec(&self.gpu, &m.sh_gate_inp, s.x.ptr, &s.q8, s.sgate.ptr, false)?;
+        self.launch("fq_moe_route", (1, 1), c.n_expert.next_multiple_of(32) as u32, &[(&s.router).into(), (&s.ids).into(), (&s.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32)])?;
+        s.q8.quantize(&self.gpu, s.x.ptr, d)?;
+        ops::matvec(&self.gpu, &m.sh_gate, s.x.ptr, &s.q8, s.sg.ptr, false)?;
+        ops::matvec(&self.gpu, &m.sh_up, s.x.ptr, &s.q8, s.su.ptr, false)?;
+        for (w, y) in [(&m.gate, &s.eg), (&m.up, &s.eu)] {
+            self.gpu.launch(
+                "fq_mv_q_ex",
+                (ff.div_ceil(8) as u32, eu as u32),
+                256,
+                &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&s.ids).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32(0), y.into(), Arg::I32(ff as i32), Arg::I32(d as i32)],
+            )?;
+        }
+        self.launch("fq_swiglu", grid(eu * ff), 256, &[(&s.eg).into(), (&s.eu).into(), (&s.ea).into(), Arg::I32((eu * ff) as i32)])?;
+        self.launch("fq_swiglu", grid(c.n_ff_shexp), 256, &[(&s.sg).into(), (&s.su).into(), (&s.sa).into(), Arg::I32(c.n_ff_shexp as i32)])?;
+        s.q8.quantize(&self.gpu, s.ea.ptr, eu * ff)?;
+        self.gpu.launch(
+            "fq_mv_q_ex",
+            (d.div_ceil(8) as u32, eu as u32),
+            256,
+            &[Arg::Ptr(m.down.ptr), Arg::I32(m.down.fmt as i32), (&s.ids).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32(ff as i32), (&s.ed).into(), Arg::I32(d as i32), Arg::I32(ff as i32)],
+        )?;
+        self.mv(&m.sh_down, s.sa.ptr, s.sd.ptr)?;
+        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), (&s.sgate).into(), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
+    }
+
+    /// Run one token through the model at the next position; returns the logits.
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        let pos = self.tokens.len();
+        if pos >= self.max_ctx {
+            bail!("context full ({} tokens)", self.max_ctx);
+        }
+        ensure!((token as usize) < self.cfg.n_vocab, "token {token} out of range");
+        self.tokens.push(token);
+        let c = &self.cfg;
+        let s = &self.sc;
+        let (d, hcd) = (c.n_embd, c.hc_dim());
+
+        self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
+        ops::gather_rows(&self.gpu, &self.embd, s.tok.ptr, 1, s.x.ptr)?;
+        self.launch("fq_hc_init", grid(hcd), 256, &[(&s.x).into(), (&s.h).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32)])?;
+        if let Some(t) = &self.trace {
+            t.borrow_mut().clear();
+        }
+        self.tap(|| "model.input_embed".into(), s.x.ptr, d)?;
+
+        for l in 0..c.n_layer {
+            let layer = &self.layers[l];
+            if let Some(w) = &layer.ple {
+                self.ple_embed(pos)?;
+                self.tap(|| "ple_embd".into(), s.e.ptr, d)?;
+                self.ple(w)?;
+                self.tap(|| format!("ple_gate-{l}"), s.pgate.ptr, c.hc)?;
+                self.tap(|| format!("ple_conv_out-{l}"), s.pconv.ptr, hcd)?;
+            }
+            self.hc_mix(&layer.hc_attn)?;
+            if c.is_recurrent[l] {
+                self.deltanet(l)?;
+                self.tap(|| format!("linear_attn_out-{l}"), s.y.ptr, d)?;
+            } else {
+                self.attention(l, pos)?;
+                self.tap(|| format!("attn_output-{l}"), s.y.ptr, d)?;
+            }
+            self.hc_post()?;
+            self.hc_mix(&layer.hc_ffn)?;
+            self.moe(l)?;
+            self.tap(|| format!("ffn_out-{l}"), s.y.ptr, d)?;
+            self.hc_post()?;
+            self.tap(|| format!("l_last-{l}"), s.h.ptr, hcd)?;
+        }
+        self.hc_mix(&self.hc_out)?;
+        self.tap(|| "result_norm".into(), s.x.ptr, d)?;
+        self.mv(&self.output, s.x.ptr, s.logits.ptr)?;
+        self.gpu.read_f32(s.logits.ptr, c.n_vocab).context("reading logits")
+    }
+}

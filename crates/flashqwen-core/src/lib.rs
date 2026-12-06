@@ -5,6 +5,7 @@ pub mod codec_tables;
 pub mod codecs;
 pub mod config;
 pub mod gguf;
+pub mod npy;
 pub mod split;
 pub mod tokenizer;
 
