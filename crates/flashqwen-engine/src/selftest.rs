@@ -281,7 +281,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let bx = up(&x)?;
         let q = crate::ops::Q8::new(gpu, t * k)?;
         q.quantize(gpu, bx.ptr, t * k)?;
-        let (by, bref) = (gpu.alloc(t * n * 4)?, gpu.alloc(t * n * 4)?);
+        let (by, bref, bws) = (gpu.alloc(t * n * 4)?, gpu.alloc(t * n * 4)?, gpu.alloc(16 * t * n * 4)?);
         let mut worst = (0f64, 0u32);
         for fmt in [2u32, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 42, flashqwen_core::codecs::Q8_0] {
             let rb = flashqwen_core::codecs::row_bytes(fmt, k);
@@ -296,12 +296,18 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
                     &format!("fq_mm_q_{}_{bn}", w.fmt),
                     (n.div_ceil(128) as u32, t.div_ceil(bn) as u32),
                     256,
-                    &[Arg::Ptr(w.ptr), Arg::I32(n as i32), Arg::I32(k as i32), (&q.xq).into(), (&q.xd).into(), (&by).into(), Arg::I32(n as i32), Arg::I32(t as i32), Arg::Ptr(0), Arg::I32(1), Arg::Ptr(0), Arg::Ptr(0)],
+                    &[Arg::Ptr(w.ptr), Arg::I32(n as i32), Arg::I32(k as i32), (&q.xq).into(), (&q.xd).into(), (&by).into(), Arg::I32(n as i32), Arg::I32(t as i32), Arg::Ptr(0), Arg::I32(1), Arg::Ptr(0), Arg::Ptr(0), Arg::I32(k as i32), Arg::I64(0)],
                 )?;
                 let e = rel(&gpu.read_f32(by.ptr, t * n)?, &want);
                 if e > worst.0 {
                     worst = (e, fmt);
                 }
+            }
+            // split K (two slices of 256 values)
+            crate::ops::mm_q(gpu, &m, n, q.xq.ptr, q.xd.ptr, by.ptr, n, t, None, Some(&bws))?;
+            let e = rel(&gpu.read_f32(by.ptr, t * n)?, &want);
+            if e > worst.0 {
+                worst = (e, fmt);
             }
             // grouped: 4 experts of n rows stacked; token i's slot j (entry 2 i + j) uses expert (3 i + j) % 4
             if fmt == 23 || fmt == 12 {
@@ -314,7 +320,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
                     &format!("fq_mm_q_{}_16", w.fmt),
                     (n.div_ceil(128) as u32, 64),
                     256,
-                    &[Arg::Ptr(w.ptr), Arg::I32(n as i32), Arg::I32(k as i32), (&q.xq).into(), (&q.xd).into(), (&bg).into(), Arg::I32(n as i32), Arg::I32(t as i32), (&bent).into(), Arg::I32(2), (&btiles).into(), (&bnt).into()],
+                    &[Arg::Ptr(w.ptr), Arg::I32(n as i32), Arg::I32(k as i32), (&q.xq).into(), (&q.xd).into(), (&bg).into(), Arg::I32(n as i32), Arg::I32(t as i32), (&bent).into(), Arg::I32(2), (&btiles).into(), (&bnt).into(), Arg::I32(k as i32), Arg::I64(0)],
                 )?;
                 let got = gpu.read_f32(bg.ptr, 2 * t * n)?;
                 let mut want = vec![0f32; 2 * t * n];
@@ -336,10 +342,12 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let bw = gpu.upload(as_bytes(&wb))?;
         let w = crate::ops::Mat { ptr: bw.ptr, fmt: 30, n: nf, k: kf };
         let yb = gpu.alloc(t * nf * 4)?;
-        crate::ops::mm_f(gpu, &w, bx.ptr, k, yb.ptr, nf, t)?;
+        crate::ops::mm_f(gpu, &w, bx.ptr, k, yb.ptr, nf, t, None)?;
         let got = gpu.read_f32(yb.ptr, t * nf)?;
         let want: Vec<f32> = (0..t * nf).map(|i| (0..kf).map(|j| f32::from_bits((wb[(i % nf) * kf + j] as u32) << 16) * x[(i / nf) * k + j]).sum()).collect();
         check("batched matmul, BF16 weights", rel(&got, &want), 1e-5);
+        crate::ops::mm_f(gpu, &w, bx.ptr, k, yb.ptr, nf, t, Some(&bws))?;
+        check("batched matmul, BF16 weights, split K", rel(&gpu.read_f32(yb.ptr, t * nf)?, &want), 1e-5);
     }
     Ok(o)
 }

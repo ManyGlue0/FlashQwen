@@ -221,8 +221,11 @@ pub struct Groups {
 /// tokens' q8_1 activations at xq / xd (rows of w.k values). Grouped (MoE): column c of the expert tiles reads
 /// activation row ent[c] / adiv and writes output row ent[c]. Formats or shapes without a batched kernel fall back
 /// to one matvec per token (not grouped).
+///
+/// `ws`: scratch for split-K partial sums. A dense product with too few blocks to fill the GPU splits K over up to 16
+/// slices when the partials fit in it, summed in slice order afterwards (fq_sum_parts).
 #[allow(clippy::too_many_arguments)]
-pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, t: usize, grp: Option<(&Groups, usize)>) -> Result<()> {
+pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, t: usize, grp: Option<(&Groups, usize)>, ws: Option<&DevBuf>) -> Result<()> {
     if !MM_FORMATS.contains(&w.fmt) || w.k % 128 != 0 {
         ensure!(grp.is_none(), "format {} has no batched expert kernel", w.fmt);
         let m = Mat { n, ..*w };
@@ -239,34 +242,88 @@ pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, 
         Some((g, adiv)) => (g.ent, adiv, g.tiles, g.n_tiles),
         None => (0, 1, 0, 0),
     };
-    gpu.launch(
+    let blocks = n.div_ceil(128) * ty;
+    let (s, kslice) = if grp.is_none() { split_k(gpu, blocks, w.k, 128, t * ldy, ws) } else { (1, w.k) };
+    let yo = if s > 1 { ws.unwrap().ptr } else { y };
+    gpu.launch3(
         &format!("fq_mm_q_{}_{bn}", w.fmt),
-        (n.div_ceil(128) as u32, ty as u32),
+        (n.div_ceil(128) as u32, ty as u32, s as u32),
         256,
+        0,
         &[
             Arg::Ptr(w.ptr),
             Arg::I32(n as i32),
             Arg::I32(w.k as i32),
             Arg::Ptr(xq),
             Arg::Ptr(xd),
-            Arg::Ptr(y),
+            Arg::Ptr(yo),
             Arg::I32(ldy as i32),
             Arg::I32(t as i32),
             Arg::Ptr(ent),
             Arg::I32(adiv as i32),
             Arg::Ptr(tiles),
             Arg::Ptr(nt),
+            Arg::I32(kslice as i32),
+            Arg::I64((t * ldy) as i64),
         ],
+    )?;
+    sum_parts(gpu, s, yo, y, ldy, n, t)
+}
+
+/// K slices for a product of `blocks` blocks over k values (slices multiples of `unit`): enough to fill the GPU
+/// twice, at most 16, at least 2 units each, and partials (`per` floats per slice) that fit in `ws`.
+fn split_k(gpu: &Gpu, blocks: usize, k: usize, unit: usize, per: usize, ws: Option<&DevBuf>) -> (usize, usize) {
+    let Some(ws) = ws else { return (1, k) };
+    let sm = gpu.info.sm_count as usize;
+    if blocks >= sm {
+        return (1, k);
+    }
+    let s = (2 * sm).div_ceil(blocks).min(16).min(k / (2 * unit)).min(ws.bytes / (4 * per).max(1));
+    if s <= 1 {
+        return (1, k);
+    }
+    let kslice = k.div_ceil(s).div_ceil(unit) * unit;
+    (k.div_ceil(kslice), kslice)
+}
+
+fn sum_parts(gpu: &Gpu, s: usize, parts: u64, y: u64, ldy: usize, n: usize, t: usize) -> Result<()> {
+    if s <= 1 {
+        return Ok(());
+    }
+    gpu.launch(
+        "fq_sum_parts",
+        ((n * t).div_ceil(256) as u32, 1),
+        256,
+        &[Arg::Ptr(parts), Arg::I32(s as i32), Arg::I64((t * ldy) as i64), Arg::Ptr(y), Arg::I32(ldy as i32), Arg::I32(n as i32), Arg::I32(t as i32)],
     )
 }
 
 /// Y[T][N] (rows `ldy` apart) = X W^T for a float W (F32 / F16 / BF16) and f32 activations (rows `ldx` apart).
-pub fn mm_f(gpu: &Gpu, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+/// `ws` as for mm_q.
+#[allow(clippy::too_many_arguments)]
+pub fn mm_f(gpu: &Gpu, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, ws: Option<&DevBuf>) -> Result<()> {
     ensure!(w.k % 16 == 0, "batched float matmul: K = {} is not a multiple of 16", w.k);
-    gpu.launch(
+    let grid = (w.n.div_ceil(64), t.div_ceil(64));
+    let (s, kslice) = split_k(gpu, grid.0 * grid.1, w.k, 16, t * ldy, ws);
+    let yo = if s > 1 { ws.unwrap().ptr } else { y };
+    gpu.launch3(
         "fq_mm_f",
-        (w.n.div_ceil(64) as u32, t.div_ceil(64) as u32),
+        (grid.0 as u32, grid.1 as u32, s as u32),
         256,
-        &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::Ptr(x), Arg::I32(ldx as i32), Arg::Ptr(y), Arg::I32(ldy as i32), Arg::I32(t as i32)],
-    )
+        0,
+        &[
+            Arg::Ptr(w.ptr),
+            Arg::I32(w.fmt as i32),
+            Arg::I32(w.n as i32),
+            Arg::I32(w.k as i32),
+            Arg::Ptr(x),
+            Arg::I32(ldx as i32),
+            Arg::Ptr(yo),
+            Arg::I32(ldy as i32),
+            Arg::I32(t as i32),
+            Arg::I32(kslice as i32),
+            Arg::I64((t * ldy) as i64),
+        ],
+    )?;
+    sum_parts(gpu, s, yo, y, ldy, w.n, t)
 }

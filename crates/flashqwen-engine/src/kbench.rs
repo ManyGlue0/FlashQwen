@@ -122,3 +122,79 @@ pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
     lines.push(format!("matvec time per token {:.0} us (roofline {:.0} us)", tot.0, tot.1));
     Ok(lines)
 }
+
+/// `flashqwen kbench mm [CASE]`: the batched prefill matmuls (kernels/mm.cu) on synthetic weights in the model's
+/// formats and shapes, a chunk of 512 tokens: time per call and the effective multiply-add rate.
+pub fn mm_run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
+    // (label, format, rows (per expert), K, experts: 0 dense)
+    let cases: [(&str, u32, usize, usize, usize); 7] = [
+        ("delta qkvz", Q5_K, 12288, 2048, 0),
+        ("attn q", Q8_0, 8192, 2048, 0),
+        ("delta out", Q8_0, 2048, 4096, 0),
+        ("hc down+inject", Q8_0, 260, 8192, 0),
+        ("hc up", Q6_K, 8192, 256, 0),
+        ("expert gate+up", IQ4_XS, 1024, 2048, 256),
+        ("expert down", Q4_K, 2048, 512, 256),
+    ];
+    let t = 512usize;
+    let eu = 8usize;
+    let mut lines = vec![format!("{:<16} {:>7} {:>7} {:>6} {:>9} {:>8}", "case", "format", "N", "K", "us/call", "TMAC/s")];
+    for &(label, fmt, n, k, experts) in &cases {
+        if filter.is_some_and(|f| !label.contains(f)) {
+            continue;
+        }
+        let rows = n * experts.max(1);
+        let wb = ops::upload_padded(gpu, &lcg_bytes(codecs::row_bytes(fmt, k) * rows, 0x1234))?;
+        let w = Mat { ptr: wb.ptr, fmt, n: rows, k };
+        let xs = t * eu * k.max(1);
+        let x: Vec<f32> = (0..xs).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
+        let xb = gpu.upload_f32(&x)?;
+        let q = Q8::new(gpu, xs)?;
+        q.quantize(gpu, xb.ptr, xs)?;
+        let y = gpu.alloc(t * eu * n * 4)?;
+        let ws = gpu.alloc(16 * t * n * 4)?;
+        // routing: 8 distinct pseudo-random experts per token
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut ids = Vec::with_capacity(t * eu);
+        for _ in 0..t {
+            let mut mine: Vec<i32> = Vec::new();
+            while mine.len() < eu {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let e = ((s >> 33) % 256) as i32;
+                if !mine.contains(&e) {
+                    mine.push(e);
+                }
+            }
+            ids.extend(mine);
+        }
+        let idb = gpu.upload(as_bytes(&ids))?;
+        let bn = if experts > 0 { 32 } else { 64 };
+        let max_tiles = (t * eu).div_ceil(8) + 256;
+        let (ent, tiles, nt) = (gpu.alloc(t * eu * 4)?, gpu.alloc(max_tiles * 16)?, gpu.alloc(4)?);
+        let grp = ops::Groups { ent: ent.ptr, tiles: tiles.ptr, n_tiles: nt.ptr, max_tiles: (t * eu).div_ceil(bn) + 256, bn };
+        if experts > 0 {
+            gpu.launch(
+                "fq_moe_group",
+                (1, 1),
+                1024,
+                &[(&idb).into(), flashqwen_cuda::Arg::I32((t * eu) as i32), flashqwen_cuda::Arg::I32(256), flashqwen_cuda::Arg::I32(bn as i32), (&ent).into(), (&tiles).into(), (&nt).into()],
+            )?;
+        }
+        let call = || if experts > 0 { ops::mm_q(gpu, &w, n, q.xq.ptr, q.xd.ptr, y.ptr, n, t, Some((&grp, if k == 512 { 1 } else { eu })), None) } else { ops::mm_q(gpu, &w, n, q.xq.ptr, q.xd.ptr, y.ptr, n, t, None, Some(&ws)) };
+        call()?;
+        gpu.sync()?;
+        let mut us = f64::MAX;
+        for _ in 0..5 {
+            let e0 = gpu.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            for _ in 0..10 {
+                call()?;
+            }
+            let e1 = gpu.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            us = us.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / 10.0);
+        }
+        let macs = (n * k * t * if experts > 0 { eu } else { 1 }) as f64;
+        let name = if fmt == codecs::Q8_0R { "Q8_0R".to_string() } else { flashqwen_core::GgmlType::from_id(fmt).name().to_string() };
+        lines.push(format!("{label:<16} {name:>7} {n:>7} {k:>6} {us:>9.1} {:>8.1}", macs / us / 1e6));
+    }
+    Ok(lines)
+}

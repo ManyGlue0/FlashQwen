@@ -12,8 +12,20 @@ use flashqwen_cuda::{Arg, DevBuf, Gpu};
 use super::{AMAX_BLOCKS, Engine, GateUp, Hc, LayerState, Mixer, PleW, f32buf};
 use crate::ops::{self, Groups, Mat, Q8};
 
-/// Entries per expert tile of the MoE matmuls.
-const MOE_BN: usize = 16;
+/// Entries per expert tile of the MoE matmuls for `t` tokens: about the average per expert, so most experts take one
+/// tile (their weights read once) without tiles of mostly padding.
+fn moe_bn(t: usize, c: &Config) -> usize {
+    let avg = t * c.n_expert_used / c.n_expert.max(1);
+    if avg <= 6 {
+        8
+    } else if avg <= 12 {
+        16
+    } else if avg <= 28 {
+        32
+    } else {
+        64
+    }
+}
 /// Chunks per KV head of the split attention (per token).
 const ATTN_NS: usize = 8;
 
@@ -56,7 +68,6 @@ pub(super) struct Batch {
     ent: DevBuf,
     tiles: DevBuf,
     n_tiles: DevBuf,
-    max_tiles: usize,
     eg: DevBuf,
     ed: DevBuf,
     e: DevBuf,
@@ -68,6 +79,8 @@ pub(super) struct Batch {
     gv: DevBuf,
     u: DevBuf,
     pconv: DevBuf,
+    /// split-K partial sums of the skinny matmuls
+    ws: DevBuf,
     /// logits of every token of a chunk (validation), allocated on first use
     logits: Option<DevBuf>,
 }
@@ -78,7 +91,8 @@ impl Batch {
         let b = |n: usize| f32buf(gpu, cap * n);
         let ld_score = max_ctx.div_ceil(c.idx_block);
         let ld_cells = c.idx_top_k + c.idx_block;
-        let max_tiles = (cap * eu).div_ceil(MOE_BN) + c.n_expert.min(cap * eu);
+        // tiles of the narrowest width (the most of them)
+        let max_tiles = (cap * eu).div_ceil(8) + c.n_expert.min(cap * eu);
         Ok(Self {
             cap,
             tok: gpu.alloc(cap * 4)?,
@@ -116,7 +130,6 @@ impl Batch {
             ent: gpu.alloc(cap * eu * 4)?,
             tiles: gpu.alloc(max_tiles * 16)?,
             n_tiles: gpu.alloc(4)?,
-            max_tiles,
             eg: b((eu + 1) * 2 * ff)?,
             ed: b((eu + 1) * d)?,
             e: b(d)?,
@@ -128,6 +141,7 @@ impl Batch {
             gv: b(hcd)?,
             u: b(hcd)?,
             pconv: b(hcd)?,
+            ws: b(hcd)?,
             logits: None,
         })
     }
@@ -147,9 +161,9 @@ fn grid(n: usize) -> (u32, u32) {
 }
 
 impl Engine {
-    /// Tokens per prefill chunk: FLASHQWEN_UBATCH (default 256).
+    /// Tokens per prefill chunk: FLASHQWEN_UBATCH (default 512; less when the scratch does not fit).
     fn ubatch() -> usize {
-        std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(256)
+        std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(512)
     }
 
     /// Whether the batched path covers this model's shapes and formats (otherwise prefill steps token by token).
@@ -197,12 +211,23 @@ impl Engine {
         ensure!(toks.iter().all(|&t| (t as usize) < self.cfg.n_vocab), "token out of range");
         self.staged = None;
         // all logits: chunks of at most 64 tokens bound the logits buffer
-        let cap = if all { Self::ubatch().min(64) } else { Self::ubatch() }.min(toks.len().max(1));
+        let mut cap = if all { Self::ubatch().min(64) } else { Self::ubatch() }.min(toks.len().max(1));
         if self.batch.as_ref().is_none_or(|b| b.cap < cap) {
             self.batch = None;
             let qkvz_n = self.layers.iter().find_map(|l| if let Mixer::Delta { qkvz, .. } = &l.mixer { Some(qkvz.n) } else { None }).unwrap_or(0);
-            self.batch = Some(Batch::new(&self.gpu, &self.cfg, self.max_ctx, qkvz_n, cap)?);
+            // halve the chunk while its scratch does not fit in the free memory
+            loop {
+                match Batch::new(&self.gpu, &self.cfg, self.max_ctx, qkvz_n, cap) {
+                    Ok(b) => break self.batch = Some(b),
+                    Err(e) if cap > 16 => {
+                        eprintln!("prefill: no room for {cap}-token chunks ({e:#}), trying {}", cap / 2);
+                        cap /= 2;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
+        let cap = cap.min(self.batch.as_ref().unwrap().cap);
         let mut logits = Vec::new();
         let n = toks.len();
         for (i, chunk) in toks.chunks(cap).enumerate() {
@@ -303,9 +328,9 @@ impl Engine {
         }
         for &(w, y, ldy) in outs {
             if codecs::is_float(w.fmt) {
-                ops::mm_f(&self.gpu, w, x, k, y, ldy, t)?;
+                ops::mm_f(&self.gpu, w, x, k, y, ldy, t, Some(&b.ws))?;
             } else {
-                ops::mm_q(&self.gpu, w, w.n, b.q8.xq.ptr, b.q8.xd.ptr, y, ldy, t, None)?;
+                ops::mm_q(&self.gpu, w, w.n, b.q8.xq.ptr, b.q8.xd.ptr, y, ldy, t, None, Some(&b.ws))?;
             }
         }
         Ok(())
@@ -351,24 +376,17 @@ impl Engine {
         self.launch("fq_ple_gv_b", grid(n), 256, &[(&b.val).into(), (&b.pgate).into(), (&b.gv).into(), Arg::I32(d as i32), Arg::I32(hcn as i32), Arg::I32(n as i32)])?;
         self.rms_b(b.gv.ptr, w.norm_conv, b.u.ptr, t * hcn, hcn)?;
         let st = self.ple_state.as_ref().unwrap();
-        self.launch(
-            "fq_conv_seq",
-            grid(hcd),
-            256,
-            &[
-                (&b.u).into(),
-                Arg::I32(hcd as i32),
-                st.into(),
-                Arg::Ptr(w.conv),
-                (&b.pconv).into(),
-                Arg::I32(hcd as i32),
-                Arg::I32(hcd as i32),
-                Arg::I32(p.conv_kernel as i32),
-                Arg::I32(p.ngram as i32),
-                Arg::I32(t as i32),
-            ],
-        )?;
+        self.conv_b(b.u.ptr, hcd, st.ptr, w.conv, b.pconv.ptr, hcd, p.conv_kernel, p.ngram, t)?;
         self.launch("fq_add2", grid(n), 256, &[(&b.h).into(), (&b.gv).into(), (&b.pconv).into(), Arg::I32(n as i32)])
+    }
+
+    /// The causal conv (kernel k, dilation dil) of `t` tokens over the first `c` values of the rows of `x` (rows ld_in
+    /// apart) into y [t][c], then the state moved on.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_b(&self, x: u64, ld_in: usize, state: u64, w: u64, y: u64, c: usize, k: usize, dil: usize, t: usize) -> Result<()> {
+        let (ci, ki, di) = (Arg::I32(c as i32), Arg::I32(k as i32), Arg::I32(dil as i32));
+        self.launch("fq_conv_b", (c.div_ceil(256) as u32, t as u32), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), Arg::Ptr(w), Arg::Ptr(y), ci, ci, ki, di])?;
+        self.launch("fq_conv_state", grid(c), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), ci, ki, di, Arg::I32(t as i32)])
     }
 
     fn deltanet_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
@@ -377,23 +395,7 @@ impl Engine {
         let LayerState::Delta { conv: cst, s: sst } = &self.states[l] else { unreachable!() };
         let (cd, nk, nv) = (c.ssm_conv_dim(), c.ssm_k_heads, c.ssm_v_heads);
         self.mm_shared_b(b, b.x.ptr, c.n_embd, t, &[(qkvz, b.qkvz.ptr, qkvz.n), (ba, b.ba.ptr, ba.n)])?;
-        self.launch(
-            "fq_conv_seq",
-            grid(cd),
-            256,
-            &[
-                (&b.qkvz).into(),
-                Arg::I32(qkvz.n as i32),
-                cst.into(),
-                Arg::Ptr(*conv),
-                (&b.conv).into(),
-                Arg::I32(cd as i32),
-                Arg::I32(cd as i32),
-                Arg::I32(c.ssm_conv as i32),
-                Arg::I32(1),
-                Arg::I32(t as i32),
-            ],
-        )?;
+        self.conv_b(b.qkvz.ptr, qkvz.n, cst.ptr, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t)?;
         self.launch("fq_l2norm_qk_b", ((2 * nk) as u32, t as u32), 128, &[(&b.conv).into(), Arg::I32(cd as i32), Arg::I32(nk as i32), Arg::F32(c.rms_eps)])?;
         self.launch(
             "fq_deltanet_seq",
@@ -419,7 +421,7 @@ impl Engine {
             128,
             &[(&b.dno).into(), Arg::Ptr(b.qkvz.at(cd * 4)), Arg::I32(qkvz.n as i32), Arg::Ptr(*norm), (&b.q8.xq).into(), (&b.q8.xd).into(), Arg::F32(c.rms_eps)],
         )?;
-        ops::mm_q(&self.gpu, out, out.n, b.q8.xq.ptr, b.q8.xd.ptr, b.y.ptr, c.n_embd, t, None)
+        ops::mm_q(&self.gpu, out, out.n, b.q8.xq.ptr, b.q8.xd.ptr, b.y.ptr, c.n_embd, t, None, Some(&b.ws))
     }
 
     fn attention_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
@@ -530,39 +532,40 @@ impl Engine {
         let m = &self.layers[l].moe;
         let (d, ff, eu) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
         let r = &m.router;
-        ops::mm_f(&self.gpu, r, b.x.ptr, d, b.router.ptr, r.n, t)?;
+        ops::mm_f(&self.gpu, r, b.x.ptr, d, b.router.ptr, r.n, t, Some(&b.ws))?;
         self.launch("fq_moe_route_b", (t as u32, 1), 32, &[(&b.router).into(), Arg::I32(r.n as i32), (&b.ids).into(), (&b.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32)])?;
+        let bn = moe_bn(t, c);
         self.launch(
             "fq_moe_group",
             (1, 1),
             1024,
-            &[(&b.ids).into(), Arg::I32((t * eu) as i32), Arg::I32(c.n_expert as i32), Arg::I32(MOE_BN as i32), (&b.ent).into(), (&b.tiles).into(), (&b.n_tiles).into()],
+            &[(&b.ids).into(), Arg::I32((t * eu) as i32), Arg::I32(c.n_expert as i32), Arg::I32(bn as i32), (&b.ent).into(), (&b.tiles).into(), (&b.n_tiles).into()],
         )?;
-        let grp = Groups { ent: b.ent.ptr, tiles: b.tiles.ptr, n_tiles: b.n_tiles.ptr, max_tiles: b.max_tiles, bn: MOE_BN };
+        let grp = Groups { ent: b.ent.ptr, tiles: b.tiles.ptr, n_tiles: b.n_tiles.ptr, max_tiles: (t * eu).div_ceil(bn) + c.n_expert.min(t * eu), bn };
         b.q8.quantize(&self.gpu, b.x.ptr, t * d)?;
         let (xq, xd) = (b.q8.xq.ptr, b.q8.xd.ptr);
         // gate | up: routed entry e (token e / eu, slot e % eu) into eg row e, the shared expert of token i into row
         // t eu + i
         let sh = b.eg.at(t * eu * 2 * ff * 4);
         match &m.gate_up {
-            GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)))?,
+            GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)), None)?,
             GateUp::Split(g, u) => {
-                ops::mm_q(&self.gpu, g, ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)))?;
-                ops::mm_q(&self.gpu, u, ff, xq, xd, b.eg.at(ff * 4), 2 * ff, t, Some((&grp, eu)))?;
+                ops::mm_q(&self.gpu, g, ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)), None)?;
+                ops::mm_q(&self.gpu, u, ff, xq, xd, b.eg.at(ff * 4), 2 * ff, t, Some((&grp, eu)), None)?;
             }
         }
         match &m.sh_gate_up {
-            GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, sh, 2 * ff, t, None)?,
+            GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, sh, 2 * ff, t, None, Some(&b.ws))?,
             GateUp::Split(g, u) => {
-                ops::mm_q(&self.gpu, g, ff, xq, xd, sh, 2 * ff, t, None)?;
-                ops::mm_q(&self.gpu, u, ff, xq, xd, sh + (ff * 4) as u64, 2 * ff, t, None)?;
+                ops::mm_q(&self.gpu, g, ff, xq, xd, sh, 2 * ff, t, None, Some(&b.ws))?;
+                ops::mm_q(&self.gpu, u, ff, xq, xd, sh + (ff * 4) as u64, 2 * ff, t, None, Some(&b.ws))?;
             }
         }
         let rows = t * eu + t;
         self.launch("fq_swiglu_q8", grid(rows * ff), 256, &[(&b.eg).into(), (&b.q8.xq).into(), (&b.q8.xd).into(), Arg::I32(rows as i32), Arg::I32(ff as i32)])?;
-        ops::mm_q(&self.gpu, &m.down, d, xq, xd, b.ed.ptr, d, t, Some((&grp, 1)))?;
+        ops::mm_q(&self.gpu, &m.down, d, xq, xd, b.ed.ptr, d, t, Some((&grp, 1)), None)?;
         let sd = b.ed.at(t * eu * d * 4);
-        ops::mm_q(&self.gpu, &m.sh_down, d, xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64, sd, d, t, None)?;
+        ops::mm_q(&self.gpu, &m.sh_down, d, xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64, sd, d, t, None, Some(&b.ws))?;
         let n = t * d;
         self.launch(
             "fq_moe_sum_b",

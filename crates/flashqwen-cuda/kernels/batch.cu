@@ -56,9 +56,35 @@ FQ_EXTERN void fq_hc_pre_b(const float* __restrict__ xn, const float* __restrict
 
 // ---- causal conv over the tokens ------------------------------------------------------------------------------
 
-// fq_conv (forward.cu) over T tokens: in[t][c] (rows ld_in apart), out[t][c] (rows ld_out apart). Thread per
-// channel; the state (the last (K-1) dil inputs, oldest first, [hist][C]) supplies the inputs before token 0 and
-// is left holding the last ones of the batch.
+// fq_conv (forward.cu) over T tokens: in[t][c] (rows ld_in apart), out[t][c] (rows ld_out apart); the state (the
+// last (K-1) dil inputs, oldest first, [hist][C]) supplies the inputs before token 0. Grid (C / 256, T): a thread
+// per (channel, token); fq_conv_state then moves the state on.
+FQ_EXTERN void fq_conv_b(const float* __restrict__ in, int ld_in, const float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out,
+                         int ld_out, int C, int K, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    float acc = w[c * K + K - 1] * in[(size_t)t * ld_in + c];
+    for (int k = 0; k < K - 1; ++k) {
+        const int src = t - (K - 1 - k) * dil;
+        acc += w[c * K + k] * (src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(hist + src) * C + c]);
+    }
+    out[(size_t)t * ld_out + c] = b_silu(acc);
+}
+
+// The conv state after T tokens: the last hist inputs (thread per channel).
+FQ_EXTERN void fq_conv_state(const float* __restrict__ in, int ld_in, float* __restrict__ state, int C, int K, int dil, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    // input T - hist + j: from the batch, or from the old state (index T + j > j, not yet overwritten)
+    for (int j = 0; j < hist; ++j) {
+        const int src = T - hist + j;
+        state[(size_t)j * C + c] = src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(T + j) * C + c];
+    }
+}
+
+// The same in one thread per channel, token after token (reference for fq_conv_b + fq_conv_state).
 FQ_EXTERN void fq_conv_seq(const float* __restrict__ in, int ld_in, float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out,
                            int ld_out, int C, int K, int dil, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;

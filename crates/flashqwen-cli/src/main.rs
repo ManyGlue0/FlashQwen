@@ -73,6 +73,10 @@ fn main() -> Result<()> {
             println!("all kernels ok");
             Ok(())
         }
+        Some("kbench") if args.get(1).is_some_and(|a| a == "mm") => {
+            flashqwen_engine::kbench::mm_run(&Gpu::new(0)?, args.get(2).map(String::as_str))?.iter().for_each(|l| println!("{l}"));
+            Ok(())
+        }
         Some("kbench") => {
             flashqwen_engine::kbench::run(&Gpu::new(0)?, args.get(1).map(String::as_str))?.iter().for_each(|l| println!("{l}"));
             Ok(())

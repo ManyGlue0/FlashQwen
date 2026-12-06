@@ -53,14 +53,14 @@ struct Cols {
 template <int FM, int BN>
 __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                      float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,
-                                     const int* __restrict__ n_tiles) {
+                                     const int* __restrict__ n_tiles, int kslice, size_t pstride) {
     constexpr bool TWO = two_sc(FM), MIN = has_min(FM);
     constexpr int NT = BN / 8;
     __shared__ __align__(16) int sW[GK][BM][8];
     __shared__ __align__(16) int sX[GK][BN][8];
     __shared__ float sS0[GK][BM], sS1[GK][TWO ? BM : 1], sM[GK][MIN ? BM : 1];
     __shared__ __align__(8) float sXd[GK][BN];
-    __shared__ __align__(8) float sXs[GK][MIN ? BN : 2];
+    __shared__ __align__(8) float sXs[GK][MIN ? BN : 2];  // xd times the sum of the group's int8 values
     __shared__ int sArow[BN], sOrow[BN];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -92,38 +92,44 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 #pragma unroll
     for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
 
-    const int KG = K / 32;
-    for (int kg0 = 0; kg0 < KG; kg0 += GK) {
-        // weights: 128 rows x 4 groups, two per thread (4 consecutive threads take one row's 4 groups)
+    // split K (grid z > 1): this block's slice of the groups, its sums to the z-th partial output
+    const int kgb = blockIdx.z * (kslice / 32), kge = min(K, (int)(blockIdx.z + 1) * kslice) / 32;
+    y += blockIdx.z * pstride;
+    // Per stage each thread decodes two weight groups (4 consecutive threads take one row's 4 groups; rows past N
+    // repeat the last row, their sums are never stored) and loads one activation group (BN tokens x 4 groups; the
+    // threads past those load a duplicate). The next stage's loads are issued before the current stage's MMAs.
+    const int gk_l = tid & 3, jx = min(tid >> 2, BN - 1);
+    const uint8_t* wr[2] = {Wb + (size_t)min(row0 + (tid >> 2), N - 1) * rb, Wb + (size_t)min(row0 + (tid >> 2) + 64, N - 1) * rb};
+    const size_t xa = (size_t)sArow[jx] * K + 32 * gk_l;
+    cdc::G32 q[2];
+    int4 xu, xv;
+    float xdv;
+    auto load = [&](int kg) {
+        q[0] = cdc::g32t(FM, wr[0], kg + gk_l, TB);
+        q[1] = cdc::g32t(FM, wr[1], kg + gk_l, TB);
+        xu = *reinterpret_cast<const int4*>(xq + xa + 32 * kg);
+        xv = *reinterpret_cast<const int4*>(xq + xa + 32 * kg + 16);
+        xdv = xd[(xa >> 5) + kg];
+    };
+    load(kgb);
+    for (int kg0 = kgb; kg0 < kge; kg0 += GK) {
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
-            const int gk = tid & 3, r = (tid >> 2) + 64 * p, row = row0 + r;
-            cdc::G32 q;
-            if (row < N) {
-                q = cdc::g32t(FM, Wb + (size_t)row * rb, kg0 + gk, TB);
-            } else {
-#pragma unroll
-                for (int w = 0; w < 8; ++w) q.q[w] = 0;
-                q.s0 = q.s1 = q.m = 0.0f;
-            }
-            st_group(sW[gk][r], q.q);
-            sS0[gk][r] = q.s0;
-            if (TWO) sS1[gk][r] = q.s1;
-            if (MIN) sM[gk][r] = q.m;
+            const int r = (tid >> 2) + 64 * p;
+            st_group(sW[gk_l][r], q[p].q);
+            sS0[gk_l][r] = q[p].s0;
+            if (TWO) sS1[gk_l][r] = q[p].s1;
+            if (MIN) sM[gk_l][r] = q[p].m;
         }
-        // activations: BN tokens x 4 groups, one per thread
         if (tid < BN * GK) {
-            const int gk = tid & 3, j = tid >> 2;
-            const size_t a = (size_t)sArow[j] * K + 32 * (kg0 + gk);
-            const int4 u = *reinterpret_cast<const int4*>(xq + a), v = *reinterpret_cast<const int4*>(xq + a + 16);
-            const int q[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
-            st_group(sX[gk][j], q);
-            sXd[gk][j] = xd[a >> 5];
+            const int x8[8] = {xu.x, xu.y, xu.z, xu.w, xv.x, xv.y, xv.z, xv.w};
+            st_group(sX[gk_l][jx], x8);
+            sXd[gk_l][jx] = xdv;
             if (MIN) {
                 int s = 0;
 #pragma unroll
-                for (int w = 0; w < 8; ++w) s = __dp4a(0x01010101, q[w], s);
-                sXs[gk][j] = (float)s;
+                for (int w = 0; w < 8; ++w) s = __dp4a(0x01010101, x8[w], s);
+                sXs[gk_l][jx] = xdv * (float)s;
             }
         }
         __syncthreads();
@@ -141,22 +147,28 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
                 const float2 xs = *reinterpret_cast<const float2*>(&sXd[gk][8 * j + 2 * t]);
                 const float2 xm = MIN ? *reinterpret_cast<const float2*>(&sXs[gk][8 * j + 2 * t]) : make_float2(0.0f, 0.0f);
 #if __CUDA_ARCH__ >= 800
+                // w = s q - m: acc += xd (s sum(q x)) - m xd sum(x)
                 if (TWO) {
                     int lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
                     mma_k16(lo, alo.x, ahi.x, b.x);
                     mma_k16(hi, alo.y, ahi.y, b.y);
-                    acc[j][0] += cdc::g32_fin(lo[0], hi[0], 0, 0, s0a, s1a, 0.0f, xs.x, xs.x);
-                    acc[j][1] += cdc::g32_fin(lo[1], hi[1], 0, 0, s0a, s1a, 0.0f, xs.y, xs.y);
-                    acc[j][2] += cdc::g32_fin(lo[2], hi[2], 0, 0, s0b, s1b, 0.0f, xs.x, xs.x);
-                    acc[j][3] += cdc::g32_fin(lo[3], hi[3], 0, 0, s0b, s1b, 0.0f, xs.y, xs.y);
+                    acc[j][0] = fmaf(xs.x, fmaf(s1a, (float)hi[0], s0a * (float)lo[0]), acc[j][0]);
+                    acc[j][1] = fmaf(xs.y, fmaf(s1a, (float)hi[1], s0a * (float)lo[1]), acc[j][1]);
+                    acc[j][2] = fmaf(xs.x, fmaf(s1b, (float)hi[2], s0b * (float)lo[2]), acc[j][2]);
+                    acc[j][3] = fmaf(xs.y, fmaf(s1b, (float)hi[3], s0b * (float)lo[3]), acc[j][3]);
                 } else {
                     int c[4] = {0, 0, 0, 0};
                     mma_k32(c, alo.x, ahi.x, alo.y, ahi.y, b.x, b.y);
-                    // one scale for the group: g32_fin with the whole sum in the first half
-                    acc[j][0] += cdc::g32_fin(c[0], 0, (int)xm.x, 0, s0a, s0a, ma, xs.x, xs.x);
-                    acc[j][1] += cdc::g32_fin(c[1], 0, (int)xm.y, 0, s0a, s0a, ma, xs.y, xs.y);
-                    acc[j][2] += cdc::g32_fin(c[2], 0, (int)xm.x, 0, s0b, s0b, mb, xs.x, xs.x);
-                    acc[j][3] += cdc::g32_fin(c[3], 0, (int)xm.y, 0, s0b, s0b, mb, xs.y, xs.y);
+                    acc[j][0] = fmaf((float)c[0], s0a * xs.x, acc[j][0]);
+                    acc[j][1] = fmaf((float)c[1], s0a * xs.y, acc[j][1]);
+                    acc[j][2] = fmaf((float)c[2], s0b * xs.x, acc[j][2]);
+                    acc[j][3] = fmaf((float)c[3], s0b * xs.y, acc[j][3]);
+                }
+                if (MIN) {
+                    acc[j][0] = fmaf(-ma, xm.x, acc[j][0]);
+                    acc[j][1] = fmaf(-ma, xm.y, acc[j][1]);
+                    acc[j][2] = fmaf(-mb, xm.x, acc[j][2]);
+                    acc[j][3] = fmaf(-mb, xm.y, acc[j][3]);
                 }
 #else
                 // no int8 MMA (before sm_80): the same four sums with dp4a straight from shared memory
@@ -173,22 +185,16 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
                         l[2] = __dp4a(wb[2 * w], x0[2 * w], l[2]), h[2] = __dp4a(wb[2 * w + 1], x0[2 * w + 1], h[2]);
                         l[3] = __dp4a(wb[2 * w], x1[2 * w], l[3]), h[3] = __dp4a(wb[2 * w + 1], x1[2 * w + 1], h[3]);
                     }
-                    if (TWO) {
-                        acc[j][0] += cdc::g32_fin(l[0], h[0], 0, 0, s0a, s1a, 0.0f, xs.x, xs.x);
-                        acc[j][1] += cdc::g32_fin(l[1], h[1], 0, 0, s0a, s1a, 0.0f, xs.y, xs.y);
-                        acc[j][2] += cdc::g32_fin(l[2], h[2], 0, 0, s0b, s1b, 0.0f, xs.x, xs.x);
-                        acc[j][3] += cdc::g32_fin(l[3], h[3], 0, 0, s0b, s1b, 0.0f, xs.y, xs.y);
-                    } else {
-                        acc[j][0] += cdc::g32_fin(l[0] + h[0], 0, (int)xm.x, 0, s0a, s0a, ma, xs.x, xs.x);
-                        acc[j][1] += cdc::g32_fin(l[1] + h[1], 0, (int)xm.y, 0, s0a, s0a, ma, xs.y, xs.y);
-                        acc[j][2] += cdc::g32_fin(l[2] + h[2], 0, (int)xm.x, 0, s0b, s0b, mb, xs.x, xs.x);
-                        acc[j][3] += cdc::g32_fin(l[3] + h[3], 0, (int)xm.y, 0, s0b, s0b, mb, xs.y, xs.y);
-                    }
+                    acc[j][0] += xs.x * (s0a * (float)l[0] + s1a * (float)h[0]) - ma * xm.x;
+                    acc[j][1] += xs.y * (s0a * (float)l[1] + s1a * (float)h[1]) - ma * xm.y;
+                    acc[j][2] += xs.x * (s0b * (float)l[2] + s1b * (float)h[2]) - mb * xm.x;
+                    acc[j][3] += xs.y * (s0b * (float)l[3] + s1b * (float)h[3]) - mb * xm.y;
                 }
 #endif
             }
         }
         __syncthreads();
+        if (kg0 + GK < kge) load(kg0 + GK);
     }
     // C fragment: (row g, tokens 2t, 2t + 1), (row g + 8, same tokens)
     const int ra = row0 + 16 * warp + g, rb2 = ra + 8;
@@ -210,7 +216,8 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 
 }  // namespace mmq
 
-// fq_mm_q_F_BN: grid (ceil(N / 128), token tiles), 256 threads; K a multiple of 128. Dense (tiles null): tile y
+// fq_mm_q_F_BN: grid (ceil(N / 128), token tiles, K slices), 256 threads; K and kslice multiples of 128. With
+// more than one K slice, slice z writes its partial sums to y + z pstride (summed by fq_sum_parts). Dense (tiles null): tile y
 // takes tokens y BN .. of T, activation row = output row = token. MoE (tiles set): tile y < *n_tiles is (expert,
 // begin, end) into the grouped list ent; column c reads activation row ent[c] / adiv and writes output row ent[c].
 // Output row r is y + r ldy.
@@ -218,8 +225,9 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
     FQ_EXTERN void __launch_bounds__(256)                                                                              \
         fq_mm_q_##FM##_##BN(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq,                \
                             const float* __restrict__ xd, float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, \
-                            int adiv, const int4* __restrict__ tiles, const int* __restrict__ n_tiles) {               \
-        mmq::mm_q<FM, BN>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles);                                      \
+                            int adiv, const int4* __restrict__ tiles, const int* __restrict__ n_tiles, int kslice,      \
+                            long long pstride) {                                                                       \
+        mmq::mm_q<FM, BN>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles, kslice, (size_t)pstride);             \
     }
 #define FQ_MM_Q_ALL(FM) FQ_MM_Q(FM, 8) FQ_MM_Q(FM, 16) FQ_MM_Q(FM, 32) FQ_MM_Q(FM, 64)
 FQ_MM_Q_ALL(2)
@@ -255,12 +263,14 @@ __device__ __forceinline__ float ld_w(const uint8_t* w, size_t i) {
 
 template <int FT>
 __device__ __forceinline__ void mm_f(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
-                                     int T) {
+                                     int T, int kslice, size_t pstride) {
     __shared__ float sw[16][65], sx[16][65];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     const int row0 = blockIdx.x * 64, col0 = blockIdx.y * 64;
     float acc[4][4] = {};
-    for (int k0 = 0; k0 < K; k0 += 16) {
+    const int kb = blockIdx.z * kslice, ke = min(K, kb + kslice);
+    y += blockIdx.z * pstride;
+    for (int k0 = kb; k0 < ke; k0 += 16) {
         // 64 x 16 of each: 4 values per thread, k fastest (coalesced along K)
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
@@ -290,12 +300,23 @@ __device__ __forceinline__ void mm_f(const uint8_t* __restrict__ W, int N, int K
         }
 }
 
-// fq_mm_f: grid (ceil(N / 64), ceil(T / 64)), 256 threads; fmt the ggml type of W.
+// fq_mm_f: grid (ceil(N / 64), ceil(T / 64), K slices), 256 threads; fmt the ggml type of W; kslice a multiple of
+// 16 (partial sums of slice z at y + z pstride, as fq_mm_q).
 FQ_EXTERN void __launch_bounds__(256) fq_mm_f(const uint8_t* __restrict__ W, int fmt, int N, int K, const float* __restrict__ x, int ldx,
-                                              float* __restrict__ y, int ldy, int T) {
-    if (fmt == 0) mm_f<0>(W, N, K, x, ldx, y, ldy, T);
-    else if (fmt == 1) mm_f<1>(W, N, K, x, ldx, y, ldy, T);
-    else mm_f<30>(W, N, K, x, ldx, y, ldy, T);
+                                              float* __restrict__ y, int ldy, int T, int kslice, long long pstride) {
+    if (fmt == 0) mm_f<0>(W, N, K, x, ldx, y, ldy, T, kslice, (size_t)pstride);
+    else if (fmt == 1) mm_f<1>(W, N, K, x, ldx, y, ldy, T, kslice, (size_t)pstride);
+    else mm_f<30>(W, N, K, x, ldx, y, ldy, T, kslice, (size_t)pstride);
+}
+
+// y[t][n] = sum_z parts[z pstride + t ldy + n] for n < N, t < T (the split-K partials, in slice order)
+FQ_EXTERN void fq_sum_parts(const float* __restrict__ parts, int S, long long pstride, float* __restrict__ y, int ldy, int N, int T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * T) return;
+    const size_t o = (size_t)(i / N) * ldy + i % N;
+    float s = 0.0f;
+    for (int z = 0; z < S; ++z) s += parts[z * pstride + o];
+    y[o] = s;
 }
 
 // The expert lists of a batch: ids [n] (n = tokens x n_used, entry i = token i / n_used's slot i % n_used) grouped
