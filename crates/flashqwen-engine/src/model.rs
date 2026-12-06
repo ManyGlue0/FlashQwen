@@ -80,6 +80,8 @@ struct Scratch {
     qkvz: DevBuf,
     ba: DevBuf,
     conv: DevBuf,
+    /// DeltaNet output before its gated norm, and after it
+    dno: DevBuf,
     dn: DevBuf,
     // attention
     qg: DevBuf,
@@ -257,7 +259,7 @@ impl Engine {
         ensure!(cfg.idx_head_dim <= 1024 && cfg.idx_top_k / cfg.idx_block >= 1, "unsupported indexer shape");
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
         ensure!(cfg.head_dim <= 256, "attention head size {} (the kernels take up to 256)", cfg.head_dim);
-        ensure!(cfg.n_expert <= 1024, "too many experts");
+        ensure!(cfg.n_expert <= 1024 && cfg.n_embd % 256 == 0, "too many experts or an embedding width not a multiple of 256");
         ensure!(cfg.n_ff_shexp == cfg.n_ff_exp && cfg.n_ff_exp % 32 == 0, "shared expert size {} differs from the experts' {}", cfg.n_ff_shexp, cfg.n_ff_exp);
         let gpu = Gpu::new(0)?;
         let mut ld = Loader { gpu: &gpu, model: &model, bufs: Vec::new(), bytes: 0 };
@@ -372,6 +374,7 @@ impl Engine {
             qkvz: f32buf(&gpu, qkvz_n)?,
             ba: f32buf(&gpu, 2 * cfg.ssm_v_heads)?,
             conv: f32buf(&gpu, cfg.ssm_conv_dim())?,
+            dno: f32buf(&gpu, cfg.ssm_value_dim())?,
             dn: f32buf(&gpu, cfg.ssm_value_dim())?,
             qg: f32buf(&gpu, 2 * cfg.n_head * cfg.head_dim)?,
             kin: f32buf(&gpu, cfg.n_head_kv * cfg.head_dim)?,
@@ -513,7 +516,7 @@ impl Engine {
             self.launch(
                 "fq_hc_norm",
                 (c.hc as u32, 1),
-                256,
+                1024,
                 &[(&s.h).into(), Arg::Ptr(y), Arg::Ptr(inj), Arg::Ptr(hc.norm), (&s.q8.xq).into(), (&s.q8.xd).into(), (&s.inv).into(), Arg::I32(c.n_embd as i32), Arg::F32(c.rms_eps)],
             )?;
             let t = ops::tpr(&self.gpu, nr, k, 1).clamp(32, 128);
@@ -543,14 +546,14 @@ impl Engine {
         self.launch("fq_hc_pre", grid(c.n_embd), 256, &[(&s.xn).into(), (&s.gate).into(), (&s.x).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32)])
     }
 
-    /// The fused mix applies: its shape (streams of 256 k <= 4096 values, rank 256, 32 / HC whole) and
+    /// The fused mix applies: its shape (streams of 1024 k <= 4096 values, rank 256, 32 / HC whole) and
     /// formats with a fused kernel (FLASHQWEN_NO_FUSE=1 turns it off).
     fn hc_fused(&self, hc: &Hc) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("FLASHQWEN_NO_FUSE").is_ok_and(|v| v == "1"));
         let c = &self.cfg;
         let fmts = [8u32, 12, 13, 14, 23, codecs::Q8_0R];
-        !off && !ops::f32_act() && c.n_embd % 256 == 0 && c.n_embd <= 4096 && c.hc_rank == 256 && 32 % c.hc == 0 && c.n_embd % (32 / c.hc) == 0 && fmts.contains(&hc.down.fmt) && fmts.contains(&hc.up.fmt)
+        !off && !ops::f32_act() && c.n_embd % 1024 == 0 && c.n_embd <= 4096 && c.hc_rank == 256 && 32 % c.hc == 0 && c.n_embd % (32 / c.hc) == 0 && fmts.contains(&hc.down.fmt) && fmts.contains(&hc.up.fmt)
     }
 
     fn hc_post(&self) -> Result<()> {
@@ -620,23 +623,28 @@ impl Engine {
         let z = s.qkvz.at(cd * 4);
         self.launch(
             "fq_deltanet",
-            (c.ssm_v_heads as u32, 1),
+            (c.ssm_v_heads as u32, 4),
             128,
             &[
                 (&s.conv).into(),
                 (&s.ba).into(),
-                Arg::Ptr(z),
                 Arg::Ptr(*dt_bias),
                 Arg::Ptr(*ssm_a),
-                Arg::Ptr(*norm),
                 sst.into(),
-                (&s.dn).into(),
+                (&s.dno).into(),
                 Arg::I32(c.ssm_k_heads as i32),
                 Arg::I32(c.ssm_v_heads as i32),
                 Arg::F32(c.rms_eps),
             ],
         )?;
-        self.mv(out, s.dn.ptr, s.y.ptr)
+        // gated norm into dn (f32) and its q8_1 form for the output projection
+        self.launch(
+            "fq_dn_out_q8",
+            (c.ssm_v_heads as u32, 1),
+            128,
+            &[(&s.dno).into(), Arg::Ptr(z), Arg::Ptr(*norm), (&s.dn).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::F32(c.rms_eps)],
+        )?;
+        ops::matvec(&self.gpu, out, s.dn.ptr, &s.q8, s.y.ptr, false)
     }
 
     fn attention(&self, l: usize) -> Result<()> {
@@ -715,14 +723,20 @@ impl Engine {
         let s = &self.sc;
         let m = &self.layers[l].moe;
         let (d, ff, eu) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
-        // router and shared-expert gate (F32, one stacked matrix) read x in f32; the routing kernel also
-        // quantizes x to q8_1 for the projections
-        ops::matvec(&self.gpu, &m.router, s.x.ptr, &s.q8, s.router.ptr, false)?;
+        // router and shared-expert gate (F32, one stacked matrix) read x in f32; the router kernel also quantizes
+        // x to q8_1 for the projections
+        let r = &m.router;
+        self.launch(
+            "fq_router",
+            (r.n.div_ceil(8).max(d.div_ceil(256)) as u32, 1),
+            256,
+            &[Arg::Ptr(r.ptr), (&s.x).into(), (&s.router).into(), Arg::I32(r.n as i32), Arg::I32(d as i32), (&s.q8.xq).into(), (&s.q8.xd).into()],
+        )?;
         self.launch(
             "fq_moe_route",
             (1, 1),
             c.n_expert.next_multiple_of(32) as u32,
-            &[(&s.router).into(), (&s.ids).into(), (&s.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32), (&s.x).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32(d as i32)],
+            &[(&s.router).into(), (&s.ids).into(), (&s.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::I32(0)],
         )?;
         // gate | up of the routed slots into eg[0..eu], of the shared expert into eg[eu]
         let sh = s.eg.at(eu * 2 * ff * 4);

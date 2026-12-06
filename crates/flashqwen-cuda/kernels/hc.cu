@@ -7,24 +7,24 @@
 __device__ __forceinline__ float hc_silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float hc_sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-// Part 1a, grid HC (a block per stream), 256 threads, D a multiple of 256 and at most 4096. With y set first the
+// Part 1a, grid HC (a block per stream), 1024 threads, D a multiple of 1024 and at most 4096. With y set first the
 // pending combine of the previous block, h += y * 2 sigmoid(inject[s]) (fq_hc_post), written back. Then
 // xn = h * (1 / rms of the stream) * nw, quantized to q8_1 (xq, xd: a warp per group as in fq_quant_q8_1), and
 // the 1 / rms to inv[s] for part 2.
-FQ_EXTERN void __launch_bounds__(256) fq_hc_norm(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+FQ_EXTERN void __launch_bounds__(1024) fq_hc_norm(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
                                                  const float* __restrict__ nw, int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ inv,
                                                  int D, float eps) {
-    const int s = blockIdx.x, t = threadIdx.x, nk = D / 256;
-    float v[16];
+    const int s = blockIdx.x, t = threadIdx.x, nk = D / 1024;
+    float v[4];
     float ss = 0.0f;
     const float ig = y ? hc_sigm(inject[s]) : 0.0f;
 #pragma unroll
-    for (int k = 0; k < 16; ++k) {
+    for (int k = 0; k < 4; ++k) {
         if (k < nk) {
-            const int i = s * D + 256 * k + t;
+            const int i = s * D + 1024 * k + t;
             v[k] = h[i];
             if (y) {
-                v[k] += y[256 * k + t] * 2.0f * ig;
+                v[k] += y[1024 * k + t] * 2.0f * ig;
                 h[i] = v[k];
             }
             ss += v[k] * v[k];
@@ -33,9 +33,9 @@ FQ_EXTERN void __launch_bounds__(256) fq_hc_norm(float* __restrict__ h, const fl
     const float iv = 1.0f / sqrtf(block_sum(ss) / D + eps);
     if (t == 0) inv[s] = iv;
 #pragma unroll
-    for (int k = 0; k < 16; ++k) {
+    for (int k = 0; k < 4; ++k) {
         if (k < nk) {
-            const int i = s * D + 256 * k + t;
+            const int i = s * D + 1024 * k + t;
             const float x = v[k] * iv * nw[i];
             const float amax = warp_max(fabsf(x));
             const float d = amax / 127.0f;

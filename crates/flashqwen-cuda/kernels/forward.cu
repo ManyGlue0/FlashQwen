@@ -73,43 +73,65 @@ FQ_EXTERN void fq_conv(const float* __restrict__ in, float* __restrict__ state, 
 
 // ---- Gated DeltaNet ------------------------------------------------------------------------------------------
 
-// One V head per block (128 threads, thread j = value channel j). conv = silu'd [q (nk heads) | k (nk) | v (nv)],
-// ba = [beta (nv) | alpha (nv)], z = output gate [nv][128]. S = state [nv][128 (key i)][128 (value j)].
-// out[h] = rms(o) * norm_w * sigmoid(z[h]) with o = S^T q / sqrt(128) after the delta rule update.
-FQ_EXTERN void __launch_bounds__(128) fq_deltanet(const float* __restrict__ conv, const float* __restrict__ ba, const float* __restrict__ z,
-                                                  const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
-                                                  const float* __restrict__ norm_w, float* __restrict__ S, float* __restrict__ out, int nk, int nv,
+// Grid (nv V heads, 4 chunks of 32 value channels), 128 threads: lane = value channel j of the chunk, warp w = key
+// rows 32 w .. 32 w + 31. conv = silu'd [q (nk heads) | k (nk) | v (nv)], ba = [beta (nv) | alpha (nv)],
+// S = state [nv][128 (key i)][128 (value j)]. After the delta rule update, o = S^T q / sqrt(128) -> o[h][j] (the
+// gated norm follows in fq_dn_out_q8).
+FQ_EXTERN void __launch_bounds__(128) fq_deltanet(const float* __restrict__ conv, const float* __restrict__ ba, const float* __restrict__ dt_bias,
+                                                  const float* __restrict__ ssm_a, float* __restrict__ S, float* __restrict__ o, int nk, int nv,
                                                   float eps) {
     constexpr int DH = 128;
-    const int h = blockIdx.x, j = threadIdx.x, kh = h % nk;
-    __shared__ float qs[DH], ks[DH];
-    float q = conv[kh * DH + j], k = conv[(nk + kh) * DH + j];
-    const float v = conv[2 * nk * DH + h * DH + j];
+    const int h = blockIdx.x, kh = h % nk, t = threadIdx.x, lane = t & 31, w = t >> 5, j = 32 * blockIdx.y + lane;
+    __shared__ float qs[DH], ks[DH], red[4][32];
+    float q = conv[kh * DH + t], k = conv[(nk + kh) * DH + t];
     // l2 norms (x / sqrt(sum x^2 + eps)); q also takes the 1/sqrt(d) attention scale
     const float sq = block_sum(q * q), sk = block_sum(k * k);
-    q = q / sqrtf(sq + eps) * rsqrtf((float)DH);
-    k = k / sqrtf(sk + eps);
-    qs[j] = q;
-    ks[j] = k;
+    qs[t] = q / sqrtf(sq + eps) * rsqrtf((float)DH);
+    ks[t] = k / sqrtf(sk + eps);
     __syncthreads();
+    const float v = conv[2 * nk * DH + h * DH + j];
     const float beta = sigm(ba[h]);
     const float a = ba[nv + h] + dt_bias[h];
     const float sp = a > 20.0f ? a : log1pf(expf(a));
     const float decay = expf(sp * ssm_a[h]);
-    float* Sh = S + (size_t)h * DH * DH;
-    float kv = 0.0f;
-#pragma unroll 8
-    for (int i = 0; i < DH; ++i) kv += Sh[i * DH + j] * ks[i];
-    const float delta = (v - decay * kv) * beta;
-    float o = 0.0f;
-#pragma unroll 8
-    for (int i = 0; i < DH; ++i) {
-        const float s = Sh[i * DH + j] * decay + ks[i] * delta;
-        Sh[i * DH + j] = s;
-        o += s * qs[i];
+    float* Sh = S + (size_t)h * DH * DH + (size_t)(32 * w) * DH + j;
+    float s[32], kv = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        s[i] = Sh[i * DH];
+        kv += s[i] * ks[32 * w + i];
     }
-    const float so = block_sum(o * o);
-    out[h * DH + j] = o / sqrtf(so / DH + eps) * norm_w[j] * sigm(z[h * DH + j]);
+    red[w][lane] = kv;
+    __syncthreads();
+    kv = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+    const float delta = (v - decay * kv) * beta;
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float sn = s[i] * decay + ks[32 * w + i] * delta;
+        Sh[i * DH] = sn;
+        acc += sn * qs[32 * w + i];
+    }
+    __syncthreads();
+    red[w][lane] = acc;
+    __syncthreads();
+    if (w == 0) o[h * DH + j] = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+}
+
+// Grid nv, 128 threads: out[h] = rms(o[h]) * norm_w * sigmoid(z[h]) (f32) and quantized to q8_1 (xq, xd) for the
+// output projection.
+FQ_EXTERN void __launch_bounds__(128) fq_dn_out_q8(const float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ norm_w,
+                                                   float* __restrict__ out, int8_t* __restrict__ xq, float* __restrict__ xd, float eps) {
+    constexpr int DH = 128;
+    const int i = blockIdx.x * DH + threadIdx.x;
+    const float v = o[i];
+    const float so = block_sum(v * v);
+    const float r = v / sqrtf(so / DH + eps) * norm_w[threadIdx.x] * sigm(z[i]);
+    out[i] = r;
+    const float amax = warp_max(fabsf(r));
+    const float d = amax / 127.0f;
+    xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);
+    if ((i & 31) == 0) xd[i >> 5] = d;
 }
 
 // ---- attention -----------------------------------------------------------------------------------------------

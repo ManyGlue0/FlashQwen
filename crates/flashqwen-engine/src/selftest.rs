@@ -89,10 +89,10 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let nw = r.vec(dh);
         let s0: Vec<f32> = r.vec(nv * dh * dh).iter().map(|x| x * 0.1).collect();
         let eps = 1e-6f32;
-        let bufs = [up(&conv)?, up(&ba)?, up(&z)?, up(&dt)?, up(&a)?, up(&nw)?, up(&s0)?, gpu.alloc(nv * dh * 4)?];
-        let mut args: Vec<Arg> = bufs.iter().map(Arg::from).collect();
-        args.extend([Arg::I32(nk as i32), Arg::I32(nv as i32), Arg::F32(eps)]);
-        gpu.launch("fq_deltanet", (nv as u32, 1), 128, &args)?;
+        let bufs = [up(&conv)?, up(&ba)?, up(&z)?, up(&dt)?, up(&a)?, up(&nw)?, up(&s0)?, gpu.alloc(nv * dh * 4)?, gpu.alloc(nv * dh * 4)?, gpu.alloc(nv * dh)?, gpu.alloc(nv * dh / 8)?];
+        let b = |i: usize| Arg::from(&bufs[i]);
+        gpu.launch("fq_deltanet", (nv as u32, 4), 128, &[b(0), b(1), b(3), b(4), b(6), b(8), Arg::I32(nk as i32), Arg::I32(nv as i32), Arg::F32(eps)])?;
+        gpu.launch("fq_dn_out_q8", (nv as u32, 1), 128, &[b(8), b(2), b(5), b(7), b(9), b(10), Arg::F32(eps)])?;
         let got = gpu.read_f32(bufs[7].ptr, nv * dh)?;
         let gs = gpu.read_f32(bufs[6].ptr, nv * dh * dh)?;
         let mut want = vec![0f32; nv * dh];
