@@ -9,4 +9,5 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 fancy-regex = "0.20.2"
+half.workspace = true
 memmap2.workspace = true

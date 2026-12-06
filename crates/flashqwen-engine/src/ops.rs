@@ -1,0 +1,83 @@
+//! Thin launch wrappers over the generic kernels (kernels/matvec.cu): weight matrices in their GGUF formats,
+//! activation quantization and the decode matvec.
+
+use anyhow::{Result, ensure};
+use flashqwen_core::codecs;
+use flashqwen_core::{Model, TensorInfo};
+use flashqwen_cuda::{Arg, DevBuf, Gpu};
+
+/// Bytes added after every uploaded weight: the codecs' unaligned 32-bit loads may read up to 4 bytes past a row.
+pub const PAD: usize = 16;
+
+/// A weight matrix on the GPU: `n` rows of `k` values in ggml format `fmt` (a ggml type id), rows contiguous.
+#[derive(Clone, Copy, Debug)]
+pub struct Mat {
+    pub ptr: u64,
+    pub fmt: u32,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl Mat {
+    pub fn row_bytes(&self) -> usize {
+        codecs::row_bytes(self.fmt, self.k)
+    }
+
+    /// Rows `r0..r0 + n` of this matrix (e.g. one expert of a stacked tensor).
+    pub fn rows(&self, r0: usize, n: usize) -> Mat {
+        debug_assert!(r0 + n <= self.n);
+        Mat { ptr: self.ptr + (r0 * self.row_bytes()) as u64, n, ..*self }
+    }
+}
+
+/// Upload raw bytes with the trailing pad.
+pub fn upload_padded(gpu: &Gpu, data: &[u8]) -> Result<DevBuf> {
+    let buf = gpu.alloc(data.len() + PAD)?;
+    gpu.write(buf.ptr, data)?;
+    Ok(buf)
+}
+
+/// Upload a whole tensor; the returned matrix has `dims[0]` columns and the product of the other dims as rows.
+pub fn upload_tensor(gpu: &Gpu, model: &Model, t: &TensorInfo) -> Result<(DevBuf, Mat)> {
+    let fmt = t.ty.id();
+    ensure!(codecs::supported(fmt) || codecs::is_float(fmt), "{}: format {} has no GPU decoder", t.name, t.ty.name());
+    let k = t.dims[0] as usize;
+    let n = (t.n_elements() / t.dims[0]) as usize;
+    let buf = upload_padded(gpu, model.data(t))?;
+    let m = Mat { ptr: buf.ptr, fmt, n, k };
+    Ok((buf, m))
+}
+
+/// q8_1 activation scratch for vectors of up to `k` values.
+pub struct Q8 {
+    pub xq: DevBuf,
+    pub xd: DevBuf,
+}
+
+impl Q8 {
+    pub fn new(gpu: &Gpu, k: usize) -> Result<Self> {
+        Ok(Self { xq: gpu.alloc(k)?, xd: gpu.alloc(k / 32 * 4)? })
+    }
+
+    /// Quantize the f32 vector at `x` (n values, a multiple of 32).
+    pub fn quantize(&self, gpu: &Gpu, x: u64, n: usize) -> Result<()> {
+        debug_assert!(n % 32 == 0 && n <= self.xq.bytes);
+        gpu.launch("fq_quant_q8_1", (n.div_ceil(256) as u32, 1), 256, &[Arg::Ptr(x), (&self.xq).into(), (&self.xd).into(), Arg::I32(n as i32)])
+    }
+}
+
+/// y (+)= W x. Quantized W reads the activations from `q` (already quantized from x); float W reads x itself.
+pub fn matvec(gpu: &Gpu, w: &Mat, x: u64, q: &Q8, y: u64, add: bool) -> Result<()> {
+    let grid = (w.n.div_ceil(8) as u32, 1);
+    let (n, k, add) = (Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::I32(add as i32));
+    if codecs::is_float(w.fmt) {
+        gpu.launch("fq_mv_f", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(x), Arg::Ptr(y), n, k, add])
+    } else {
+        gpu.launch("fq_mv_q", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&q.xq).into(), (&q.xd).into(), Arg::Ptr(y), n, k, add])
+    }
+}
+
+/// out[i][:] = W[rows[i]] dequantized; `rows` is a device array of i32.
+pub fn gather_rows(gpu: &Gpu, w: &Mat, rows: u64, n_rows: usize, out: u64) -> Result<()> {
+    gpu.launch("fq_rows", (n_rows as u32, 1), 128, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(rows), Arg::I32(w.k as i32), Arg::Ptr(out)])
+}

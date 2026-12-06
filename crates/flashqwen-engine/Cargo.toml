@@ -1,0 +1,12 @@
+[package]
+name = "flashqwen-engine"
+description = "FlashQwen engine: weights on the GPU, the Qwen4 forward pass, sampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flashqwen-core = { path = "../flashqwen-core" }
+flashqwen-cuda = { path = "../flashqwen-cuda" }

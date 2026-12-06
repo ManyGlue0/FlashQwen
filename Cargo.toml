@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/flashqwen-core", "crates/flashqwen-cuda", "crates/flashqwen-cli", "tools/hfget"]
+members = ["crates/flashqwen-core", "crates/flashqwen-cuda", "crates/flashqwen-engine", "crates/flashqwen-cli", "tools/hfget"]
 
 [workspace.package]
 version = "0.1.0"

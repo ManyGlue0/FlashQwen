@@ -14,6 +14,18 @@ const ENGINE_FLAGS: &[(&str, &str)] = &[
     ("--parallel", "FLASHQWEN_PARALLEL"),
 ];
 
+fn codectest(path: &str, part: bool) -> Result<()> {
+    let model = if part { Model::open_part(path)? } else { Model::open(path)? };
+    let gpu = Gpu::new(0)?;
+    let r = flashqwen_engine::codectest::run(&gpu, &model)?;
+    for l in &r.lines {
+        println!("{l}");
+    }
+    ensure!(r.ok, "codectest failed");
+    println!("all formats ok");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args: Vec<String> = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -52,6 +64,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("inspect") if args.len() > 1 => inspect(&args[1], args.iter().any(|a| a == "--all"), args.iter().any(|a| a == "--part")),
+        Some("codectest") if args.len() > 1 => codectest(&args[1], args.iter().any(|a| a == "--part")),
         Some("tokenize") if args.len() > 2 => tokenize(&args[1], &args[2], args.iter().any(|a| a == "--special")),
         Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
@@ -72,6 +85,7 @@ fn main() -> Result<()> {
              \x20 attention layers), --offload auto|off|all|N (MoE layers run on the CPU when the GPU is too\n\
              \x20 small), --draft-n N (MTP tokens drafted per step, 0 to 4) and --parallel N (1 to 8 streams)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
+             \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
              \x20 flashqwen vraminfo | smoke | --version\n\
              \x20 inspect --all prints long metadata arrays in full; --part reads one file of a split model alone",
             env!("CARGO_PKG_VERSION")

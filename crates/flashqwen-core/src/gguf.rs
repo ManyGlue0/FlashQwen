@@ -19,6 +19,11 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
+    /// The type of a ggml type id.
+    pub fn from_id(v: u32) -> Self {
+        Self::from_u32(v)
+    }
+
     fn from_u32(v: u32) -> Self {
         match v {
             0 => Self::F32,
@@ -71,6 +76,7 @@ impl GgmlType {
 /// (elements, bytes) per block of the other quantized types the engine decodes natively (ggml-common.h layouts).
 fn quant_block(id: u32) -> Option<(usize, usize)> {
     Some(match id {
+        2 => (32, 18),    // Q4_0: d | qs 16
         6 => (32, 22),    // Q5_0: d | qh u32 | qs 16
         7 => (32, 24),    // Q5_1: d, m | qh u32 | qs 16
         10 => (256, 84),  // Q2_K
@@ -95,6 +101,7 @@ fn quant_block(id: u32) -> Option<(usize, usize)> {
 
 fn quant_name(id: u32) -> Option<&'static str> {
     Some(match id {
+        2 => "Q4_0",
         6 => "Q5_0",
         7 => "Q5_1",
         10 => "Q2_K",

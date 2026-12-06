@@ -14,3 +14,4 @@ path = "src/main.rs"
 anyhow.workspace = true
 flashqwen-core = { path = "../flashqwen-core" }
 flashqwen-cuda = { path = "../flashqwen-cuda" }
+flashqwen-engine = { path = "../flashqwen-engine" }
