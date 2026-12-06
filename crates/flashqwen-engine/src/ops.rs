@@ -150,6 +150,35 @@ pub fn matvec_ex(gpu: &Gpu, w: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize
     )
 }
 
+/// matvec_ex over `slots` routed experts plus a shared expert `ws` (same shape) as slot `slots`, in one launch
+/// (fq_mv_q_ex2); None when no kernel is built for the pair of formats.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_ex2(gpu: &Gpu, w: &Mat, ws: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize, y: u64, y_stride: usize, slots: usize) -> Result<Option<()>> {
+    if !([12, 13, 14, 23].contains(&w.fmt) && [8, 14, codecs::Q8_0R].contains(&ws.fmt)) || ws.n != n || ws.k != w.k || f32_act() {
+        return Ok(None);
+    }
+    let t = tpr(gpu, n, w.k, slots + 1);
+    gpu.launch(
+        &format!("fq_mv_q_ex2_{}_{}", w.fmt, ws.fmt),
+        ((n * t).div_ceil(256) as u32, (slots + 1) as u32),
+        256,
+        &[
+            Arg::Ptr(w.ptr),
+            Arg::Ptr(ws.ptr),
+            Arg::Ptr(ids),
+            (&q.xq).into(),
+            (&q.xd).into(),
+            Arg::I32(x_stride as i32),
+            Arg::Ptr(y),
+            Arg::I32(y_stride as i32),
+            Arg::I32(n as i32),
+            Arg::I32(w.k as i32),
+            Arg::I32(t as i32),
+        ],
+    )?;
+    Ok(Some(()))
+}
+
 /// y (+)= W x for a quantized W with q8_1 activations at explicit pointers (e.g. one slot of the q8 scratch).
 pub fn matvec_q8(gpu: &Gpu, w: &Mat, xq: u64, xd: u64, y: u64, add: bool) -> Result<()> {
     let t = tpr(gpu, w.n, w.k, 1);

@@ -132,6 +132,15 @@ FQ_EXTERN void __launch_bounds__(256) fq_mv_f(const uint8_t* __restrict__ w, int
     if (lane == 0) y[row] = add ? y[row] + acc : acc;
 }
 
+// fq_mv_q_ex2_F_S: fq_mv_q_ex_F over n_used routed slots plus the shared expert as slot n_used (grid y n_used + 1),
+// whose weights ws [N][K] are in format S: one launch for both, the small shared matvec beside the routed ones.
+#define FQ_MVQ_EX2(FM, FS)                                                                                             FQ_EXTERN void __launch_bounds__(256)                                                                                  fq_mv_q_ex2_##FM##_##FS(const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,                                                    const int* __restrict__ ids, const int8_t* __restrict__ xq,                                                        const float* __restrict__ xd, int x_stride, float* __restrict__ y, int y_stride,                                   int N, int K, int tpr) {                                                                   const int s = blockIdx.y;                                                                                          xq += (size_t)s * x_stride;                                                                                        xd += (size_t)s * x_stride / 32;                                                                                   y += (size_t)s * y_stride;                                                                                         if (s == gridDim.y - 1) mvq_tpr<FS>(ws, xq, xd, y, N, K, 0, 0, tpr);                                               else mvq_tpr<FM>(w, xq, xd, y, N, K, 0, (size_t)ids[s] * N, tpr);                                              }
+#define FQ_MVQ_EX2_ALL(FM) FQ_MVQ_EX2(FM, 8) FQ_MVQ_EX2(FM, 14) FQ_MVQ_EX2(FM, 108)
+FQ_MVQ_EX2_ALL(12)
+FQ_MVQ_EX2_ALL(13)
+FQ_MVQ_EX2_ALL(14)
+FQ_MVQ_EX2_ALL(23)
+
 // The MoE router, 256 threads: y = W x for an F32 W [N][K] (two warps per row, each half of K: 4 rows per block)
 // and, by the first K / 256 blocks, x quantized to q8_1 (xq, xd) as fq_quant_q8_1 for the expert projections (K a
 // multiple of 256).

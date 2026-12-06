@@ -108,7 +108,6 @@ struct Scratch {
     /// gate | up of each routed slot, then of the shared expert ([n_used + 1][2 ff])
     eg: DevBuf,
     ed: DevBuf,
-    sd: DevBuf,
     // PLE
     e: DevBuf,
     key: DevBuf,
@@ -424,8 +423,7 @@ impl Engine {
             wts: f32buf(&gpu, eu)?,
             done: gpu.alloc(4)?,
             eg: f32buf(&gpu, (eu + 1) * 2 * cfg.n_ff_exp)?,
-            ed: f32buf(&gpu, eu * d)?,
-            sd: f32buf(&gpu, d)?,
+            ed: f32buf(&gpu, (eu + 1) * d)?,
             e: f32buf(&gpu, d)?,
             key: f32buf(&gpu, hcd)?,
             keyn: f32buf(&gpu, hcd)?,
@@ -500,7 +498,7 @@ impl Engine {
         let (d, eu) = (c.n_embd, c.n_expert_used);
         let ed = self.gpu.read_f32(s.ed.ptr, eu * d)?;
         let wts = self.gpu.read_f32(s.wts.ptr, eu)?;
-        let sd = self.gpu.read_f32(s.sd.ptr, d)?;
+        let sd = self.gpu.read_f32(s.ed.at(c.n_expert_used * d * 4), d)?;
         let sg = self.gpu.read_f32(s.router.at(c.n_expert * 4), 1)?[0];
         let routed: Vec<f32> = (0..d).map(|i| (0..eu).map(|e| wts[e] * ed[e * d + i]).sum()).collect();
         let g = 1.0 / (1.0 + (-sg).exp());
@@ -552,7 +550,7 @@ impl Engine {
                 Pending::Y => (s.y.ptr, s.inject.ptr),
                 Pending::Moe => (0, s.inject.ptr),
             };
-            let (ed, wts, sd, sg) = if pend == Pending::Moe { (s.ed.ptr, s.wts.ptr, s.sd.ptr, s.router.at(c.n_expert * 4)) } else { (0, 0, 0, 0) };
+            let (ed, wts, sd, sg) = if pend == Pending::Moe { (s.ed.ptr, s.wts.ptr, s.ed.at(c.n_expert_used * c.n_embd * 4), s.router.at(c.n_expert * 4)) } else { (0, 0, 0, 0) };
             self.launch(
                 "fq_hc_norm",
                 (c.hc as u32, 1),
@@ -830,7 +828,7 @@ impl Engine {
         self.mv(out, s.att.ptr, s.y.ptr)
     }
 
-    /// The MoE block into sc.y; with `defer_sum` the routed and shared outputs stay unsummed (sc.ed, sc.sd) for
+    /// The MoE block into sc.y; with `defer_sum` the routed and shared outputs stay unsummed (sc.ed slots 0..eu and eu) for
     /// the next fused mix.
     fn moe(&self, l: usize, defer_sum: bool) -> Result<()> {
         let c = &self.cfg;
@@ -861,6 +859,31 @@ impl Engine {
         )?;
         // gate | up of the routed slots into eg[0..eu], of the shared expert into eg[eu]
         let sh = s.eg.at(eu * 2 * ff * 4);
+        let sd = s.ed.at(eu * d * 4);
+        let fused = match (&m.gate_up, &m.sh_gate_up) {
+            (GateUp::Stacked(w), GateUp::Stacked(ws)) => ops::matvec_ex2(&self.gpu, w, ws, 2 * ff, s.ids.ptr, &s.q8, 0, s.eg.ptr, 2 * ff, eu)?.is_some(),
+            _ => false,
+        };
+        if !fused {
+            self.moe_gate_up_unfused(m, sh)?;
+        }
+        // silu(gate) * up of every slot, quantized: slot s's activations at q8 + s ff
+        self.launch("fq_swiglu_q8", grid((eu + 1) * ff), 256, &[(&s.eg).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32((eu + 1) as i32), Arg::I32(ff as i32)])?;
+        if ops::matvec_ex2(&self.gpu, &m.down, &m.sh_down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, d, eu)?.is_none() {
+            ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, d, eu)?;
+            ops::matvec_q8(&self.gpu, &m.sh_down, s.q8.xq.at(eu * ff), s.q8.xd.at(eu * ff / 32 * 4), sd, false)?;
+        }
+        if defer_sum {
+            return Ok(());
+        }
+        let sgate = s.router.at(c.n_expert * 4);
+        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), Arg::Ptr(sd), Arg::Ptr(sgate), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
+    }
+
+    /// The gate | up projections of the routed slots into eg[0..eu] and of the shared expert into eg[eu] (`sh`),
+    /// in separate launches.
+    fn moe_gate_up_unfused(&self, m: &Moe, sh: u64) -> Result<()> {
+        let (s, eu, ff) = (&self.sc, self.cfg.n_expert_used, self.cfg.n_ff_exp);
         match &m.gate_up {
             GateUp::Stacked(w) => ops::matvec_ex(&self.gpu, w, 2 * ff, s.ids.ptr, &s.q8, 0, s.eg.ptr, 2 * ff, eu)?,
             GateUp::Split(g, u) => {
@@ -875,15 +898,7 @@ impl Engine {
                 ops::matvec(&self.gpu, u, s.x.ptr, &s.q8, sh + (ff * 4) as u64, false)?;
             }
         }
-        // silu(gate) * up of every slot, quantized: slot s's activations at q8 + s ff
-        self.launch("fq_swiglu_q8", grid((eu + 1) * ff), 256, &[(&s.eg).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32((eu + 1) as i32), Arg::I32(ff as i32)])?;
-        ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, d, eu)?;
-        ops::matvec_q8(&self.gpu, &m.sh_down, s.q8.xq.at(eu * ff), s.q8.xd.at(eu * ff / 32 * 4), s.sd.ptr, false)?;
-        if defer_sum {
-            return Ok(());
-        }
-        let sgate = s.router.at(c.n_expert * 4);
-        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), Arg::Ptr(sgate), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
+        Ok(())
     }
 
     /// Run one token through the model at the next position; returns the logits.
