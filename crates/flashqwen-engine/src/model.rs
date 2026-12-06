@@ -169,6 +169,9 @@ pub struct Engine {
     pub max_ctx: usize,
     /// tokens processed so far (the sequence)
     pub tokens: Vec<u32>,
+    /// (token, position) already in sc.tok / sc.pos from the last step's argmax: feeding that token back skips the
+    /// two copies
+    staged: Option<(u32, usize)>,
     /// When set, `step` records named intermediate tensors (llama.cpp's names, see tools/refdump) here.
     pub trace: Option<RefCell<Vec<(String, Vec<f32>)>>>,
     /// The token step captured as two CUDA graphs, the layers before the engram's (head) and the rest (tail),
@@ -445,7 +448,7 @@ impl Engine {
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
         let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, tokens: Vec::new(), trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1") })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -461,6 +464,7 @@ impl Engine {
             zero(p)?;
         }
         self.tokens.clear();
+        self.staged = None;
         Ok(())
     }
 
@@ -949,7 +953,10 @@ impl Engine {
     /// Run one token through the model; returns the greedy next token (argmax of the logits, on the GPU).
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
         self.enqueue_step(token)?;
-        Ok(self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32)
+        let next = self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32;
+        // the step left `next` and the following position in sc.tok / sc.pos
+        self.staged = Some((next, self.tokens.len()));
+        Ok(next)
     }
 
     /// Queue the step of `token` at the next position: its inputs (token, position, engram rows) are copied in
@@ -962,8 +969,10 @@ impl Engine {
         ensure!((token as usize) < self.cfg.n_vocab, "token {token} out of range");
         self.tokens.push(token);
         let s = &self.sc;
-        self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
-        self.gpu.write(s.pos.ptr, &(pos as i32).to_le_bytes())?;
+        if self.staged.take() != Some((token, pos)) {
+            self.gpu.write(s.tok.ptr, &(token as i32).to_le_bytes())?;
+            self.gpu.write(s.pos.ptr, &(pos as i32).to_le_bytes())?;
+        }
         if self.eager || self.trace.is_some() || self.gpu.profiling() {
             let pend = self.forward_head()?;
             self.ple_embed(pos)?;
@@ -1034,7 +1043,7 @@ impl Engine {
         self.tap(|| "result_norm".into(), s.x.ptr, d)?;
         self.mv(&self.output, s.x.ptr, s.logits.ptr)?;
         self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
-        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), Arg::Ptr(0)])?;
+        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), (&s.tok).into(), (&s.pos).into()])?;
         self.gpu.set_tag("");
         Ok(())
     }

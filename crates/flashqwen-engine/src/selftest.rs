@@ -268,7 +268,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         x[150_007] = 9.0;
         let (bx, bv, bi, bo) = (up(&x)?, gpu.alloc(128 * 4)?, gpu.alloc(128 * 4)?, gpu.alloc(4)?);
         gpu.launch("fq_argmax_part", (128, 1), 256, &[(&bx).into(), Arg::I32(n as i32), (&bv).into(), (&bi).into()])?;
-        gpu.launch("fq_argmax_final", (1, 1), 128, &[(&bv).into(), (&bi).into(), Arg::I32(128), (&bo).into(), Arg::Ptr(0)])?;
+        gpu.launch("fq_argmax_final", (1, 1), 128, &[(&bv).into(), (&bi).into(), Arg::I32(128), (&bo).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
         let got = gpu.read::<i32>(bo.ptr, 1)?[0];
         check("argmax (ties to the lower index)", if got == 150_007 { 0.0 } else { 1.0 }, 0.0);
     }

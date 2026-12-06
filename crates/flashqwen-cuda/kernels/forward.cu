@@ -395,8 +395,10 @@ FQ_EXTERN void fq_argmax_part(const float* __restrict__ x, int n, float* __restr
     }
 }
 
-// Argmax, pass 2: one block over the m partial results; the index goes to out[0] (and out2[0] when set).
-FQ_EXTERN void fq_argmax_final(const float* __restrict__ pv, const int* __restrict__ pi, int m, int* __restrict__ out, int* __restrict__ out2) {
+// Argmax, pass 2: one block over the m partial results; the index goes to out[0] (and out2[0] when set), and
+// *pos_inc (when set) moves on by one: the next step's token and position, already in place for greedy decoding.
+FQ_EXTERN void fq_argmax_final(const float* __restrict__ pv, const int* __restrict__ pi, int m, int* __restrict__ out, int* __restrict__ out2,
+                               int* __restrict__ pos_inc) {
     float v = -INFINITY;
     int i = 0x7fffffff;
     for (int k = threadIdx.x; k < m; k += blockDim.x) amax_merge(v, i, pv[k], pi[k]);
@@ -404,5 +406,6 @@ FQ_EXTERN void fq_argmax_final(const float* __restrict__ pv, const int* __restri
     if (threadIdx.x == 0) {
         out[0] = i;
         if (out2) out2[0] = i;
+        if (pos_inc) pos_inc[0] += 1;
     }
 }
