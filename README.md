@@ -8,12 +8,14 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 > own batched and single-token runs match each other) and fast on an RTX 3090 with UD-IQ4_XS: **about 5,000 tok/s
 > of prompt processing** (2,048-token prompt; ~3,750 tok/s at 8,192, ~2,100 at 131,072) and **about 170 tok/s of
 > decoding**, nearly flat with the context (152 tok/s at 128K). Up to ~200K tokens of context fit with the default
-> q8 KV cache, ~320K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` comes next. Built in the style of
+> q8 KV cache, ~320K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an OpenAI-compatible
+> server with tool calls, structured output and prompt caching. Next: MTP speculative decoding and vision. Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
 
 ```sh
+flashqwen serve    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--ctx N|auto] [--host H] [--port P] [--api-key KEY]   # OpenAI API at /v1
 flashqwen generate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf "The three largest moons of Jupiter are" 64 [--ctx N]
 flashqwen bench    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--prompt N] [--gen N] [--ctx N] [--profile]   # prefill and decode speed
 flashqwen validate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf <refdump folder> [--batch]   # logits and per-layer tensors vs llama.cpp
@@ -35,7 +37,43 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
 `flashqwen kvcheck <model> <text file> [--prompt N] [--formats f16,q8,q6,q4]` compares the formats on a text (see
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
-Planned: `serve` (OpenAI-compatible, with the vision projector).
+## Server
+
+`flashqwen serve <model>` serves the OpenAI API on http://127.0.0.1:8080/v1: `/v1/chat/completions` and
+`/v1/completions` (streaming or not), `/v1/models` and `/health`.
+
+- **Chat template.** The prompt is rendered natively; it matches the GGUF's Jinja template byte for byte. Text in
+  messages that looks like a control token (`<|im_start|>`, `<think>`, ...) stays plain text, so a message cannot
+  forge a turn.
+- **Reasoning.** The answer's reasoning comes back as `reasoning_content`. `reasoning_effort` (top level or in
+  `chat_template_kwargs`) takes the template's values `xhigh`, `high`, `low` and `off`; any other value means the
+  default, `high`. `chat_template_kwargs.enable_thinking: false` means `off`, and `preserve_thinking: false` drops
+  the reasoning of earlier turns.
+- **Tool calls.** `tools` and `tool_calls` work in both directions. Call arguments are typed from the tool's JSON
+  schema (a `"2"` stays a string where the schema says string and becomes a number where it says integer), and tool
+  results are put in the order of the calls.
+- **Structured output.** `response_format` `json_schema` or `json_object`. The reasoning stays free; the answer is
+  constrained with llguidance.
+- **Reasoning budget and loop guard.** `--reasoning-budget N` (or `thinking_token_budget` per request) closes the
+  reasoning after N tokens and the model answers. The loop guard also closes reasoning that starts repeating itself
+  word for word (`--no-loop-guard` turns it off).
+- **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`,
+  `repeat_penalty`, `seed` and `stop`. The defaults are the model's recommendation (temperature 1, top_p 0.95,
+  top_k 20); `--temp`, `--top-p`, `--top-k`, `--min-p` and the penalty flags change them.
+- **Prompt cache.** A request that continues the previous conversation reuses the tokens already processed
+  (`usage.prompt_tokens_details.cached_tokens`). After each prompt the server snapshots the recurrent state, so a
+  re-rendered earlier answer only costs its own tokens.
+- **Queue.** Requests run one at a time in arrival order (up to 16 admitted).
+- **Log.** Each finished request prints a line with prompt and cached tokens, prefill and decode speed, and the
+  finish reason; `--silent` turns it off.
+- **Security.** On 127.0.0.1 (the default) no key is needed, but only requests addressed to localhost are answered,
+  which blocks DNS rebinding. Any other `--host` needs `--api-key KEY` (or `FLASHQWEN_API_KEY`), or
+  `--insecure-no-auth` to serve without one. CORS is off unless `--cors` is given. Request bodies are limited in
+  size and read time.
+
+`flashqwen render <request.json>` prints the prompt the server would render for a chat request body.
+
+Not yet: images (the vision projector), parallel streams, MTP speculative decoding.
 
 ## How it is fast
 

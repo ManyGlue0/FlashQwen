@@ -15,3 +15,5 @@ anyhow.workspace = true
 flashqwen-core = { path = "../flashqwen-core" }
 flashqwen-cuda = { path = "../flashqwen-cuda" }
 flashqwen-engine = { path = "../flashqwen-engine" }
+flashqwen-server = { path = "../flashqwen-server" }
+serde_json = "1"

@@ -19,6 +19,77 @@ const ENGINE_FLAGS: &[(&str, &str)] = &[
     ("--parallel", "FLASHQWEN_PARALLEL"),
 ];
 
+/// `serve <model> [flags]`: the OpenAI-compatible server (see the help text).
+fn serve(model: &str, flags: &[String]) -> Result<()> {
+    let get = |name: &str| flags.iter().position(|a| a == name).and_then(|i| flags.get(i + 1)).cloned();
+    let has = |name: &str| flags.iter().any(|a| a == name);
+    fn num<T: std::str::FromStr>(v: Option<String>, name: &str) -> Result<Option<T>>
+    where
+        T::Err: std::fmt::Display,
+    {
+        v.map(|v| v.parse::<T>().map_err(|e| anyhow::anyhow!("{name} {v}: {e}"))).transpose()
+    }
+    let valued = [
+        "--ctx", "--host", "--port", "--api-key", "--model-id", "--temp", "--top-p", "--top-k", "--min-p", "--presence-penalty",
+        "--repeat-penalty", "--repeat-last-n", "--reasoning-budget",
+    ];
+    let switches = ["--no-loop-guard", "--cors", "--insecure-no-auth", "--silent"];
+    let mut i = 0;
+    while i < flags.len() {
+        let f = flags[i].as_str();
+        if valued.contains(&f) {
+            ensure!(flags.get(i + 1).is_some_and(|v| !v.starts_with("--")), "{f} needs a value");
+            i += 2;
+        } else {
+            ensure!(switches.contains(&f), "serve: unknown option `{f}`");
+            i += 1;
+        }
+    }
+    let defaults = flashqwen_server::Overrides {
+        temperature: num(get("--temp"), "--temp")?,
+        top_p: num(get("--top-p"), "--top-p")?,
+        top_k: num(get("--top-k"), "--top-k")?,
+        min_p: num(get("--min-p"), "--min-p")?,
+        presence_penalty: num(get("--presence-penalty"), "--presence-penalty")?,
+        repeat_penalty: num(get("--repeat-penalty"), "--repeat-penalty")?,
+        repeat_last_n: num(get("--repeat-last-n"), "--repeat-last-n")?,
+    };
+    let n_ctx = match get("--ctx").as_deref() {
+        None | Some("auto") => 0,
+        Some(v) => v.parse().with_context(|| format!("--ctx {v}: not a number or `auto`"))?,
+    };
+    let model_id = get("--model-id").unwrap_or_else(|| {
+        let stem = std::path::Path::new(model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "qwen4".into());
+        // a split model is named without its part suffix (-00001-of-00002)
+        let b = stem.as_bytes();
+        let n = b.len();
+        let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+        if n > 15 && b[n - 15] == b'-' && digits(n - 14..n - 9) && &stem[n - 9..n - 5] == "-of-" && digits(n - 5..n) {
+            stem[..n - 15].to_string()
+        } else {
+            stem
+        }
+    });
+    let api_key = match get("--api-key") {
+        Some(k) => Some(k),
+        None => std::env::var("FLASHQWEN_API_KEY").ok().filter(|k| !k.is_empty()),
+    };
+    let opts = flashqwen_server::Options {
+        host: get("--host").unwrap_or_else(|| "127.0.0.1".into()),
+        port: num(get("--port"), "--port")?.unwrap_or(8080),
+        n_ctx,
+        api_key,
+        insecure_no_auth: has("--insecure-no-auth"),
+        cors: has("--cors"),
+        model_id,
+        defaults,
+        reasoning_budget: num(get("--reasoning-budget"), "--reasoning-budget")?,
+        loop_guard: !has("--no-loop-guard"),
+        log: !has("--silent"),
+    };
+    flashqwen_server::serve(model, opts)
+}
+
 fn codectest(path: &str, part: bool) -> Result<()> {
     let model = if part { Model::open_part(path)? } else { Model::open(path)? };
     let gpu = Gpu::new(0)?;
@@ -93,8 +164,15 @@ fn main() -> Result<()> {
         Some("bench") if args.len() > 1 => run::bench(&args),
         Some("pcheck") if args.len() > 1 => run::pcheck(&args),
         Some("kvcheck") if args.len() > 2 => run::kvcheck(&args),
-        Some(cmd @ ("generate" | "bench" | "serve" | "validate")) => {
-            bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
+        Some("serve") if args.len() > 1 => serve(&args[1], &args[2..]),
+        Some("render") if args.len() > 1 => {
+            // the prompt the server renders for a chat request body (a JSON file)
+            let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args[1]).with_context(|| format!("reading {}", args[1]))?)?;
+            print!("{}", flashqwen_server::render_request(&body)?.text);
+            Ok(())
+        }
+        Some(cmd @ ("generate" | "bench" | "serve" | "validate" | "pcheck" | "kvcheck")) => {
+            bail!("`{cmd}`: missing arguments (see the usage below or the README)")
         }
         Some("--version" | "-V" | "version") => {
             println!("flashqwen {}", env!("CARGO_PKG_VERSION"));
@@ -103,7 +181,14 @@ fn main() -> Result<()> {
         _ => bail!(
             "FlashQwen {} - Qwen4-35B-A3B inference on NVIDIA GPUs\n\n\
              usage:\n\
-             \x20 flashqwen serve <model.gguf> [--mmproj FILE] [--ctx N] [--host H] [--port P] [--api-key KEY]   (planned)\n\
+             \x20 flashqwen serve <model.gguf> [--ctx N|auto] [--host H] [--port P] [--api-key KEY] [--model-id NAME]\n\
+             \x20               [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P] [--repeat-penalty R]\n\
+             \x20               [--repeat-last-n N] [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--silent]\n\
+             \x20   OpenAI-compatible API at /v1 (chat/completions, completions, models; /health). --ctx defaults to auto\n\
+             \x20   (the longest context that fits); sampling defaults to the model's recommendation. A line per finished\n\
+             \x20   request is printed (--silent turns it off). An address other machines can reach (--host 0.0.0.0) needs\n\
+             \x20   --api-key KEY (or FLASHQWEN_API_KEY), or --insecure-no-auth to serve without one.\n\
+             \x20 flashqwen render <request.json>   (the prompt serve renders for a chat request body)\n\
              \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N]   (greedy; special tokens parsed)\n\
              \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME] [--no-trace] [--batch]   (logits and\n\
              \x20   traced tensors against a tools/refdump dump; --show prints the per-position error of tensors named\n\
