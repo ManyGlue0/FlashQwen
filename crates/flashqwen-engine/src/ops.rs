@@ -37,15 +37,38 @@ pub fn upload_padded(gpu: &Gpu, data: &[u8]) -> Result<DevBuf> {
     Ok(buf)
 }
 
+/// Rows of `k` values in format `fmt` as the GPU keeps them: Q8_0 with k a multiple of 256 becomes Q8_0R (aligned
+/// groups), every other format stays as stored. Returns the GPU format and the bytes.
+pub fn repack(fmt: u32, k: usize, data: &[u8]) -> (u32, std::borrow::Cow<'_, [u8]>) {
+    if fmt != codecs::Q8_0 || k % 256 != 0 {
+        return (fmt, data.into());
+    }
+    let mut out = Vec::with_capacity(data.len());
+    for sb in data.chunks_exact(8 * 34) {
+        for g in sb.chunks_exact(34) {
+            out.extend_from_slice(&g[..2]);
+        }
+        for g in sb.chunks_exact(34) {
+            out.extend_from_slice(&g[2..]);
+        }
+    }
+    (codecs::Q8_0R, out.into())
+}
+
+/// Upload a matrix of rows of `k` values (repacked as `repack` says).
+pub fn upload_matrix(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<(DevBuf, Mat)> {
+    let n = data.len() / codecs::row_bytes(fmt, k);
+    let (f, bytes) = repack(fmt, k, data);
+    let buf = upload_padded(gpu, &bytes)?;
+    let m = Mat { ptr: buf.ptr, fmt: f, n, k };
+    Ok((buf, m))
+}
+
 /// Upload a whole tensor; the returned matrix has `dims[0]` columns and the product of the other dims as rows.
 pub fn upload_tensor(gpu: &Gpu, model: &Model, t: &TensorInfo) -> Result<(DevBuf, Mat)> {
     let fmt = t.ty.id();
     ensure!(codecs::supported(fmt) || codecs::is_float(fmt), "{}: format {} has no GPU decoder", t.name, t.ty.name());
-    let k = t.dims[0] as usize;
-    let n = (t.n_elements() / t.dims[0]) as usize;
-    let buf = upload_padded(gpu, model.data(t))?;
-    let m = Mat { ptr: buf.ptr, fmt, n, k };
-    Ok((buf, m))
+    upload_matrix(gpu, fmt, t.dims[0] as usize, model.data(t))
 }
 
 /// q8_1 activation scratch for vectors of up to `k` values.

@@ -79,6 +79,7 @@ FQ_MVQ_KERNELS(23)
 FQ_MVQ_KERNELS(29)
 FQ_MVQ_KERNELS(39)
 FQ_MVQ_KERNELS(42)
+FQ_MVQ_KERNELS(108)
 
 // element i of a float-typed row (ggml ids: 0 F32, 1 F16, 30 BF16)
 __device__ __forceinline__ float fval(const void* row, int fmt, int i) {

@@ -203,19 +203,20 @@ impl Loader<'_> {
         ensure!(codecs::supported(fmt) || codecs::is_float(fmt), "{}: format {} has no GPU decoder", ts[0].name, ts[0].ty.name());
         let total: usize = ts.iter().map(|t| t.n_bytes).sum();
         let buf = self.gpu.alloc(total + ops::PAD)?;
-        let mut off = 0;
+        let (mut off, mut gfmt) = (0, fmt);
         for e in 0..experts {
             for t in &ts {
                 let per = t.n_bytes / experts;
-                self.gpu.write(buf.ptr + off as u64, &self.model.data(t)[e * per..(e + 1) * per])?;
-                off += per;
+                let (f, bytes) = ops::repack(fmt, k as usize, &self.model.data(t)[e * per..(e + 1) * per]);
+                self.gpu.write(buf.ptr + off as u64, &bytes)?;
+                (off, gfmt) = (off + per, f);
             }
         }
         let rows = ts.iter().map(|t| (t.n_elements() / t.dims[0]) as usize).sum();
         for t in &ts {
             self.model.release(t);
         }
-        let m = Mat { ptr: buf.ptr, fmt, n: rows, k: k as usize };
+        let m = Mat { ptr: buf.ptr, fmt: gfmt, n: rows, k: k as usize };
         self.bytes += buf.bytes;
         self.bufs.push(buf);
         Ok(Some(m))
@@ -548,7 +549,7 @@ impl Engine {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var("FLASHQWEN_NO_FUSE").is_ok_and(|v| v == "1"));
         let c = &self.cfg;
-        let fmts = [8u32, 12, 13, 14, 23];
+        let fmts = [8u32, 12, 13, 14, 23, codecs::Q8_0R];
         !off && !ops::f32_act() && c.n_embd % 256 == 0 && c.n_embd <= 4096 && c.hc_rank == 256 && 32 % c.hc == 0 && c.n_embd % (32 / c.hc) == 0 && fmts.contains(&hc.down.fmt) && fmts.contains(&hc.up.fmt)
     }
 

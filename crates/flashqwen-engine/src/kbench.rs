@@ -25,7 +25,7 @@ const IQ4_XS: u32 = 23;
 const Q4_K: u32 = 12;
 const Q5_K: u32 = 13;
 const Q6_K: u32 = 14;
-const Q8_0: u32 = 8;
+const Q8_0: u32 = codecs::Q8_0R;
 
 fn lcg_bytes(n: usize, mut s: u64) -> Vec<u8> {
     let mut v = Vec::with_capacity(n + 8);
@@ -90,13 +90,17 @@ pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         g.launch()?;
         gpu.sync()?;
         let ev = |f| gpu.stream.record_event(Some(f));
-        let e0 = ev(sys::CUevent_flags::CU_EVENT_DEFAULT)?;
-        let launches = 4;
-        for _ in 0..launches {
-            g.launch()?;
+        // best of several timings (clocks and the display share the GPU)
+        let mut us = f64::MAX;
+        for _ in 0..7 {
+            let e0 = ev(sys::CUevent_flags::CU_EVENT_DEFAULT)?;
+            let launches = 3;
+            for _ in 0..launches {
+                g.launch()?;
+            }
+            let e1 = ev(sys::CUevent_flags::CU_EVENT_DEFAULT)?;
+            us = us.min(e0.elapsed_ms(&e1)? as f64 * 1e3 / (launches * reps) as f64);
         }
-        let e1 = ev(sys::CUevent_flags::CU_EVENT_DEFAULT)?;
-        let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / (launches * reps) as f64;
         let moved = (rb * c.n * c.slots.max(1)) as f64;
         let gbs = moved / (us * 1e-6) / 1e9;
         let t = ops::tpr(gpu, c.n, c.k, c.slots.max(1));
@@ -105,7 +109,7 @@ pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         lines.push(format!(
             "{:<16} {:>7} {:>7} {:>6} {:>5} {:>9.2} {:>8.0} {:>6.0}% {:>10.0}",
             c.label,
-            flashqwen_core::GgmlType::from_id(c.fmt).name(),
+            if c.fmt == codecs::Q8_0R { "Q8_0R".to_string() } else { flashqwen_core::GgmlType::from_id(c.fmt).name().to_string() },
             c.n,
             c.k,
             t,

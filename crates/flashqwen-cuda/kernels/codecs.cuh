@@ -12,7 +12,7 @@
 namespace cdc {
 
 enum : int { Q4_0 = 2, Q8_0 = 8, Q5_0 = 6, Q5_1 = 7, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20,
-             IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, MXFP4 = 39, Q2_0 = 42 };
+             IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, MXFP4 = 39, Q2_0 = 42, Q8_0R = 108 };
 
 struct G32 {
     int q[8];  // 32 int8, little-endian in 8 words
@@ -21,7 +21,7 @@ struct G32 {
 
 __host__ __device__ constexpr int blk_elems(int f) { return f == 2 || f == 8 || f == 20 || f == 39 || f == 6 || f == 7 ? 32 : f == 42 ? 64 : 256; }
 __host__ __device__ constexpr int blk_bytes(int f) {
-    return f == 2 ? 18 : f == 8 ? 34 : f == 6 ? 22 : f == 7 ? 24 : f == 29 ? 56 : f == Q3_K ? 110 : f == Q4_K ? 144 : f == Q5_K ? 176 : f == Q6_K ? 210 : f == 16 ? 66 : f == 17 ? 74 : f == 18 ? 98
+    return f == 108 ? 272 : f == 2 ? 18 : f == 8 ? 34 : f == 6 ? 22 : f == 7 ? 24 : f == 29 ? 56 : f == Q3_K ? 110 : f == Q4_K ? 144 : f == Q5_K ? 176 : f == Q6_K ? 210 : f == 16 ? 66 : f == 17 ? 74 : f == 18 ? 98
          : f == 19 ? 50 : f == 20 ? 18 : f == 21 ? 110 : f == 22 ? 82 : f == 23 ? 136 : f == 39 ? 17 : f == 42 ? 18 : 0;
 }
 __host__ __device__ inline size_t row_bytes(int f, int k) { return (size_t)(k / blk_elems(f)) * blk_bytes(f); }
@@ -56,6 +56,21 @@ __device__ __forceinline__ void grid8(const uint64_t gv, uint32_t s, int& w0, in
 __device__ __forceinline__ int lut4(const int8_t* t, uint32_t v, int sh) {
     return (int)((uint32_t)(uint8_t)t[(v >> sh) & 15] | ((uint32_t)(uint8_t)t[(v >> (sh + 8)) & 15] << 8) |
                  ((uint32_t)(uint8_t)t[(v >> (sh + 16)) & 15] << 16) | ((uint32_t)(uint8_t)t[(v >> (sh + 24)) & 15] << 24));
+}
+
+// 8 nibbles of q4 through the IQ4_NL value table held in registers (4 x __byte_perm per 4 values instead of 8
+// table loads): x = the values of the low nibbles of its 4 bytes, y = of the high nibbles (as lut4 with sh 0 / 4).
+__device__ __forceinline__ int2 lut16_iq4nl(uint32_t q4) {
+    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;  // kvalues_iq4nl
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    uint32_t tmp[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t sh = 16 * i;
+        const uint32_t lo = __byte_perm(t0, t1, q4 >> sh), hi = __byte_perm(t2, t3, q4 >> sh);
+        tmp[i] = __byte_perm(lo, hi, sel >> sh);
+    }
+    return make_int2((int)__byte_perm(tmp[0], tmp[1], 0x6420), (int)__byte_perm(tmp[0], tmp[1], 0x7531));
 }
 
 // Codebooks of the table formats. Read through pointers so a kernel could pass copies in shared memory; staging
@@ -305,9 +320,9 @@ __device__ __forceinline__ G32 g32_iq4_xs(const uint8_t* row, int g, const Tabs&
     G32 r;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        const uint32_t v = ld32(b + 8 + 16 * j + 4 * w);
-        r.q[w] = lut4(T.kv, v, 0);
-        r.q[w + 4] = lut4(T.kv, v, 4);
+        const int2 q = lut16_iq4nl(ld32(b + 8 + 16 * j + 4 * w));
+        r.q[w] = q.x;
+        r.q[w + 4] = q.y;
     }
     const uint32_t sh = ld16(b + 2);
     const int ls = (int)(((ld8(b + 4 + (j >> 1)) >> (4 * (j & 1))) & 15) | (((sh >> (2 * j)) & 3) << 4));
@@ -422,6 +437,19 @@ __device__ __forceinline__ G32 g32_q8_0(const uint8_t* row, int g) {
     return r;
 }
 
+// Q8_0R, Q8_0 repacked at load (codecs::Q8_0R): per 256 values 8 f16 scales (16 B), then 256 int8 values; every
+// group is 16-byte aligned
+__device__ __forceinline__ G32 g32_q8_0r(const uint8_t* row, int g) {
+    const uint8_t* b = row + (size_t)(g >> 3) * 272;
+    const int4 a = *reinterpret_cast<const int4*>(b + 16 + 32 * (g & 7)), c = *reinterpret_cast<const int4*>(b + 32 + 32 * (g & 7));
+    G32 r;
+    r.q[0] = a.x; r.q[1] = a.y; r.q[2] = a.z; r.q[3] = a.w;
+    r.q[4] = c.x; r.q[5] = c.y; r.q[6] = c.z; r.q[7] = c.w;
+    r.s0 = r.s1 = h2f(ld16(b + 2 * (g & 7)));
+    r.m = 0.0f;
+    return r;
+}
+
 // one group, codebooks through T (global_tabs(f))
 __device__ __forceinline__ G32 g32t(int f, const uint8_t* row, int g, const Tabs& T) {
     switch (f) {
@@ -444,6 +472,7 @@ __device__ __forceinline__ G32 g32t(int f, const uint8_t* row, int g, const Tabs
         case MXFP4: return g32_nl(row, g, true, T);
         case IQ4_XS: return g32_iq4_xs(row, g, T);
         case Q2_0: return g32_q2_0(row, g);
+        case Q8_0R: return g32_q8_0r(row, g);
         default: {
             G32 r = {};
             return r;
@@ -735,7 +764,7 @@ __device__ __forceinline__ G32 g32x(int f, RowP p, int g) { return g32x(f, p, g,
         case 13: CALL(13); break; case 14: CALL(14); break; case 16: CALL(16); break; case 17: CALL(17); break;     \
         case 18: CALL(18); break; case 19: CALL(19); break; case 20: CALL(20); break; case 21: CALL(21); break;     \
         case 22: CALL(22); break; case 23: CALL(23); break; case 29: CALL(29); break; case 39: CALL(39); break;     \
-        case 42: CALL(42); break; default: break;                                                                   \
+        case 42: CALL(42); break; case 108: CALL(108); break; default: break;                                                                   \
     }
 // CDC_DISPATCH plus the split codes (expert kernels)
 #define CDC_DISPATCH_X(f, CALL)                                                                                     \

@@ -29,6 +29,9 @@ pub const IQ4_XS: u32 = 23;
 pub const IQ1_M: u32 = 29;
 pub const MXFP4: u32 = 39;
 pub const Q2_0: u32 = 42;
+/// Q8_0 repacked on the GPU (not a ggml type): per 256 values the 8 f16 scales, then the 256 int8 values, so every
+/// group of 32 starts 16-byte aligned. Same size as Q8_0.
+pub const Q8_0R: u32 = 108;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct G32 {
@@ -50,6 +53,9 @@ pub fn is_float(fmt: u32) -> bool {
 
 /// Bytes of one row of `k` values.
 pub fn row_bytes(fmt: u32, k: usize) -> usize {
+    if fmt == Q8_0R {
+        return k / 32 * 34;
+    }
     let (e, b) = GgmlType::from_id(fmt).block().expect("known tensor format");
     k / e * b
 }

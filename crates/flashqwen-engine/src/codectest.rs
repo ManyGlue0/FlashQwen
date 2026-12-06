@@ -9,7 +9,7 @@ use anyhow::Result;
 use flashqwen_core::{Model, TensorInfo, codecs};
 use flashqwen_cuda::{Gpu, as_bytes};
 
-use crate::ops::{self, Mat, Q8};
+use crate::ops::{self, Q8};
 
 /// Rows tested per format.
 const ROWS: usize = 256;
@@ -61,8 +61,8 @@ pub fn run(gpu: &Gpu, model: &Model) -> Result<Outcome> {
         let (k, n, data) = (t.dims[0] as usize, rows_of(t).min(ROWS), slice(t));
         let rb = codecs::row_bytes(fmt, k);
 
-        let buf = ops::upload_padded(gpu, data)?;
-        let w = Mat { ptr: buf.ptr, fmt, n, k };
+        // as the engine keeps it (Q8_0 repacked)
+        let (_buf, w) = ops::upload_matrix(gpu, fmt, k, data)?;
         let x = lcg_vec(k, 0x5eed ^ fmt as u64);
         let xb = gpu.upload_f32(&x)?;
         let q = Q8::new(gpu, k)?;
