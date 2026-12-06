@@ -17,4 +17,6 @@ Third-party material
 3. llama.cpp / ggml (https://github.com/ggml-org/llama.cpp), MIT License
    Copyright (c) 2023-2026 The ggml authors
    Used as the correctness reference for the forward pass (logits are compared against it). The
-   GGUF file format and quantization layouts FlashQwen reads are defined by ggml.
+   GGUF file format and quantization layouts FlashQwen reads are defined by ggml. The codebook tables of the IQ
+   quantization formats (crates/flashqwen-cuda/kernels/codec_tables.cuh,
+   crates/flashqwen-core/src/codec_tables.rs) are generated from ggml's ggml-common.h.

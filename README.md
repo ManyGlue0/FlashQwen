@@ -4,16 +4,22 @@
 built for this one model: the Gated DeltaNet layers, Qwen Sparse Attention, the 256-expert MoE, the n-gram
 embedding (engram) and the MTP head each get their own fused, specialized kernels.
 
-> **Status: early work in progress.** Nothing runs the model yet. Built in the style of
+> **Status: early work in progress.** The first forward pass is written (a plain f32 reference path, one token at
+> a time) and is being validated against llama.cpp; it is not fast yet. Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
-## Planned commands
+## Commands
 
 ```sh
-flashqwen generate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf "The three largest moons of Jupiter are" 64
-flashqwen bench    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --fill 0,8k,32k
-flashqwen serve    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mmproj mmproj-BF16.gguf
+flashqwen generate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf "The three largest moons of Jupiter are" 64 [--ctx N]
+flashqwen validate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf <refdump folder>   # logits and per-layer tensors vs llama.cpp
+flashqwen inspect  Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf                    # metadata, tensors, bytes per token
+flashqwen tokenize Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf prompt.txt
+flashqwen codectest Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf                   # GPU weight decoders vs CPU
+flashqwen selftest                                                                # forward-pass kernels vs CPU
 ```
+
+Planned: `bench` and `serve` (OpenAI-compatible, with the vision projector).
 
 ## Getting the model
 
