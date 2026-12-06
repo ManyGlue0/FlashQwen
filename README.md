@@ -28,6 +28,11 @@ cargo run --release -p hfget -- unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF1
 It fetches byte ranges over several connections straight from the CDN, resumes an interrupted run, and checks each
 file's SHA-256.
 
+## Documentation
+
+- [docs/MODEL.md](docs/MODEL.md): the forward pass the kernels implement (hyper-connections, Gated DeltaNet, Qwen
+  Sparse Attention, the n-gram engram, MoE, MTP) and the bytes each decoded token reads.
+
 ## License
 
 MIT; see [LICENSE](LICENSE) and [NOTICE](NOTICE). FlashQwen is an independent project, not affiliated with or

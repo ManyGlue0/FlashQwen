@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
-use flashqwen_core::{Model, Value};
+use flashqwen_core::{Config, Model, Value};
 use flashqwen_cuda::Gpu;
 use flashqwen_cuda::cudarc::driver::{LaunchConfig, PushKernelArg};
 
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
             println!("{}: {} MiB total, CUDA reports {} MiB free, usable (with NVML) {} MiB", gpu.info.name, total >> 20, free >> 20, gpu.free_vram()? >> 20);
             Ok(())
         }
-        Some("inspect") if args.len() > 1 => inspect(&args[1], args.iter().any(|a| a == "--all")),
+        Some("inspect") if args.len() > 1 => inspect(&args[1], args.iter().any(|a| a == "--all"), args.iter().any(|a| a == "--part")),
         Some(cmd @ ("generate" | "bench" | "serve" | "tokenize" | "validate")) => {
             bail!("`{cmd}` is not implemented yet: FlashQwen is at its first milestone (see README)")
         }
@@ -70,16 +70,16 @@ fn main() -> Result<()> {
              \x20 commands that load the model also take --kv q4|q5|q6|q8|f16 (KV cache type of the sparse\n\
              \x20 attention layers), --offload auto|off|all|N (MoE layers run on the CPU when the GPU is too\n\
              \x20 small), --draft-n N (MTP tokens drafted per step, 0 to 4) and --parallel N (1 to 8 streams)\n\
-             \x20 flashqwen inspect <model.gguf> [--all] | vraminfo | smoke | --version",
+             \x20 flashqwen inspect <model.gguf> [--all] [--part] | vraminfo | smoke | --version",
             env!("CARGO_PKG_VERSION")
         ),
     }
 }
 
 /// Model files, metadata and tensor layout: what the engine has to implement.
-fn inspect(path: &str, all: bool) -> Result<()> {
+fn inspect(path: &str, all: bool, part: bool) -> Result<()> {
     let t = Instant::now();
-    let m = Model::open(path)?;
+    let m = if part { Model::open_part(path)? } else { Model::open(path)? };
     let g = m.meta();
     println!(
         "opened {} part(s) in {:.0} ms: {} tensors, {} metadata keys",
@@ -148,6 +148,30 @@ fn inspect(path: &str, all: bool) -> Result<()> {
             println!("  {:<36} {:>8} {:?} {}", n, ti.ty.name(), ti.dims, gib(ti.n_bytes));
         }
     }
+
+    // what the engine makes of it, and the decode roofline: bytes read per token by the trunk
+    let cfg = Config::from_gguf(g)?.with_vocab(m.tensor("token_embd.weight").map_or(0, |t| t.dims[1] as usize));
+    println!("\n{cfg:#?}");
+    let mut by_part: BTreeMap<&str, f64> = BTreeMap::new();
+    for ti in m.tensors() {
+        let layer = ti.name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok());
+        let (part, read) = match layer {
+            Some(l) if l >= cfg.n_layer => continue, // MTP: only when drafting
+            Some(_) if ti.name.contains("_exps.") => ("routed experts", ti.n_bytes as f64 * cfg.n_expert_used as f64 / cfg.n_expert as f64),
+            Some(l) if cfg.is_recurrent[l] => ("DeltaNet layers (dense)", ti.n_bytes as f64),
+            Some(_) => ("QSA layers (dense)", ti.n_bytes as f64),
+            None if ti.name == "output.weight" => ("output", ti.n_bytes as f64),
+            None if ti.name.starts_with("output_hc") => ("output mix", ti.n_bytes as f64),
+            None => continue, // embedding and engram: a few rows per token
+        };
+        *by_part.entry(part).or_default() += read;
+    }
+    let total: f64 = by_part.values().sum();
+    println!("\nweights read per decoded token:");
+    for (part, b) in &by_part {
+        println!("  {part:<24} {:>8.1} MB", b / 1e6);
+    }
+    println!("  {:<24} {:>8.1} MB -> roofline at 885 GB/s: {:.0} tok/s", "total", total / 1e6, 885e9 / total);
     Ok(())
 }
 

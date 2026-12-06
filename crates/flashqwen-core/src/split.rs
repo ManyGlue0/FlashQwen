@@ -60,6 +60,15 @@ impl Model {
         Ok(Self { shards, paths, index })
     }
 
+    /// Open one file on its own, without looking for or checking the other parts of a split model (inspecting a
+    /// single shard, or a header whose tensor data is still downloading).
+    pub fn open_part(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let g = Gguf::open(&path)?;
+        let index = g.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), (0, i))).collect();
+        Ok(Self { shards: vec![g], paths: vec![path], index })
+    }
+
     /// Metadata (from the first shard).
     pub fn meta(&self) -> &Gguf {
         &self.shards[0]
