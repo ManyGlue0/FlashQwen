@@ -37,9 +37,9 @@ pub(super) struct Batch {
     pos: DevBuf,
     x: DevBuf,
     h: DevBuf,
-    xn: DevBuf,
     li: DevBuf,
-    lo: DevBuf,
+    /// per token and stream 1 / rms of the mix's norm
+    inv: DevBuf,
     inject: DevBuf,
     gate: DevBuf,
     y: DevBuf,
@@ -99,9 +99,8 @@ impl Batch {
             pos: gpu.alloc(4)?,
             x: b(d)?,
             h: b(hcd)?,
-            xn: b(hcd)?,
             li: b(c.hc_rank + c.hc)?,
-            lo: b(c.hc_rank)?,
+            inv: b(c.hc)?,
             inject: b(c.hc)?,
             gate: b(hcd)?,
             y: b(d)?,
@@ -147,6 +146,15 @@ impl Batch {
     }
 }
 
+/// The combine still to apply to the streams h before their next use: none, with y the block output in b.y, or
+/// with y the unsummed MoE output (b.ed, b.wts, the shared gate in b.router).
+#[derive(Clone, Copy, PartialEq)]
+enum Pend {
+    None,
+    Y,
+    Moe,
+}
+
 /// What a chunk leaves at the end: nothing (more chunks follow), the greedy next token after its last token (the
 /// logits in sc.logits, the token in sc.next), or the logits of all its tokens.
 #[derive(Clone, Copy, PartialEq)]
@@ -183,7 +191,11 @@ impl Engine {
             };
             mix && gu(&l.moe.gate_up) && gu(&l.moe.sh_gate_up) && q_ok(&l.moe.down) && q_ok(&l.moe.sh_down)
         });
-        layers && c.n_expert <= 1024 && !ops::f32_act()
+        let hc_q = |h: &Hc| q_ok(&h.down) && q_ok(&h.up);
+        let hcs = hc_q(&self.hc_out) && self.layers.iter().all(|l| hc_q(&l.hc_attn) && hc_q(&l.hc_ffn));
+        // the fused mix: at most 8 streams of up to 2048 values (a multiple of 256), rank a multiple of 32 up to 1024
+        let mix = c.hc <= 8 && c.n_embd % 256 == 0 && c.n_embd <= 2048 && c.hc_rank % 32 == 0 && c.hc_rank <= 1024 && c.hc_rank >= c.hc;
+        layers && hcs && mix && c.n_expert <= 1024 && !ops::f32_act()
     }
 
     /// Run the prompt `toks` at the next positions; returns the greedy next token (as `step_greedy` after the last).
@@ -257,8 +269,9 @@ impl Engine {
         ops::gather_rows(&self.gpu, &self.embd, b.tok.ptr, t, b.x.ptr)?;
         self.launch("fq_hc_init_b", grid(t * hcd), 256, &[(&b.x).into(), (&b.h).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32), Arg::I32((t * hcd) as i32)])?;
         let split = self.split_layer();
+        let mut pend = Pend::None;
         for l in 0..split {
-            self.layer_b(b, l, t)?;
+            pend = self.layer_b(b, l, t, pend)?;
         }
         // the engram rows, gathered on the CPU while the GPU runs the layers before
         if c.ple.is_some() && split < c.n_layer {
@@ -269,35 +282,39 @@ impl Engine {
             self.gpu.write(b.e.ptr, flashqwen_cuda::as_bytes(&e))?;
         }
         for l in split..c.n_layer {
-            self.layer_b(b, l, t)?;
+            pend = self.layer_b(b, l, t, pend)?;
         }
         let s = &self.sc;
         match out {
             Out::None => {}
             Out::Last => {
-                self.hc_mix_b(b, &self.hc_out, b.h.at((t - 1) * hcd * 4), b.x.ptr, 1)?;
+                // the last token's streams only (the others are not needed past the chunk)
+                self.hc_mix_b(b, &self.hc_out, t, t - 1, 1, pend)?;
                 self.mv(&self.output, b.x.ptr, s.logits.ptr)?;
                 self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
                 self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
             }
             Out::All => {
-                self.hc_mix_b(b, &self.hc_out, b.h.ptr, b.x.ptr, t)?;
+                self.hc_mix_b(b, &self.hc_out, t, 0, t, pend)?;
                 let lg = b.logits.as_ref().unwrap();
-                self.mm_b(b, &self.output, b.x.ptr, lg.ptr, c.n_vocab, t)?;
+                ops::mm_q(&self.gpu, &self.output, c.n_vocab, b.q8.xq.ptr, b.q8.xd.ptr, lg.ptr, c.n_vocab, t, None, Some(&b.ws))?;
                 logits.extend(self.gpu.read_f32(lg.ptr, t * c.n_vocab)?);
             }
         }
         Ok(())
     }
 
-    fn layer_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
+    /// Layer l of the chunk after the pending combine `pend`; returns the one pending after it (the MoE's, unsummed).
+    fn layer_b(&self, b: &Batch, l: usize, t: usize, mut pend: Pend) -> Result<Pend> {
         let layer = &self.layers[l];
         if let Some(w) = &layer.ple {
             self.gpu.set_tag("ple/");
+            self.combine_b(b, t, pend)?;
+            pend = Pend::None;
             self.ple_b(b, w, t)?;
         }
         self.gpu.set_tag("hc/");
-        self.hc_mix_b(b, &layer.hc_attn, b.h.ptr, b.x.ptr, t)?;
+        self.hc_mix_b(b, &layer.hc_attn, t, 0, t, pend)?;
         if self.cfg.is_recurrent[l] {
             self.gpu.set_tag("delta/");
             self.deltanet_b(b, l, t)?;
@@ -306,24 +323,52 @@ impl Engine {
             self.attention_b(b, l, t)?;
         }
         self.gpu.set_tag("hc/");
-        self.hc_post_b(b, t)?;
-        self.hc_mix_b(b, &layer.hc_ffn, b.h.ptr, b.x.ptr, t)?;
+        self.hc_mix_b(b, &layer.hc_ffn, t, 0, t, Pend::Y)?;
         self.gpu.set_tag("moe/");
         self.moe_b(b, l, t)?;
-        self.gpu.set_tag("hc/");
-        self.hc_post_b(b, t)?;
         self.gpu.set_tag("");
-        Ok(())
+        Ok(Pend::Moe)
     }
 
-    /// Y[t] = W x[t] for the chunk (x rows of w.k f32 values): quantized W through the q8 scratch.
-    fn mm_b(&self, b: &Batch, w: &Mat, x: u64, y: u64, ldy: usize, t: usize) -> Result<()> {
-        self.mm_shared_b(b, x, w.k, t, &[(w, y, ldy)])
+    /// Apply the pending combine to every token's streams (h += y * 2 sigmoid(inject), y summed first for the MoE).
+    fn combine_b(&self, b: &Batch, t: usize, pend: Pend) -> Result<()> {
+        let c = &self.cfg;
+        if pend == Pend::Moe {
+            let (d, eu) = (c.n_embd, c.n_expert_used);
+            let n = t * d;
+            self.launch(
+                "fq_moe_sum_b",
+                grid(n),
+                256,
+                &[
+                    (&b.ed).into(),
+                    (&b.wts).into(),
+                    Arg::Ptr(b.ed.at(t * eu * d * 4)),
+                    (&b.router).into(),
+                    Arg::I32((c.n_expert + 1) as i32),
+                    Arg::I32(c.n_expert as i32),
+                    (&b.y).into(),
+                    Arg::I32(d as i32),
+                    Arg::I32(eu as i32),
+                    Arg::I32(n as i32),
+                ],
+            )?;
+        }
+        if pend == Pend::None {
+            return Ok(());
+        }
+        let n = t * c.hc_dim();
+        self.launch("fq_hc_post_b", grid(n), 256, &[(&b.h).into(), (&b.y).into(), (&b.inject).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32), Arg::I32(n as i32)])
     }
 
-    /// Several matrices reading the same x: quantized once.
+    /// Several matrices reading the same x: quantized once (`x` f32 rows of k values; with `quantized` its q8_1
+    /// form is already in the scratch).
     fn mm_shared_b(&self, b: &Batch, x: u64, k: usize, t: usize, outs: &[(&Mat, u64, usize)]) -> Result<()> {
-        if outs.iter().any(|(w, ..)| !codecs::is_float(w.fmt)) {
+        self.mm_shared_q(b, x, k, t, outs, false)
+    }
+
+    fn mm_shared_q(&self, b: &Batch, x: u64, k: usize, t: usize, outs: &[(&Mat, u64, usize)], quantized: bool) -> Result<()> {
+        if !quantized && outs.iter().any(|(w, ..)| !codecs::is_float(w.fmt)) {
             b.q8.quantize(&self.gpu, x, t * k)?;
         }
         for &(w, y, ldy) in outs {
@@ -341,27 +386,53 @@ impl Engine {
         self.launch("fq_rms_b", (groups as u32, 1), 256, &[Arg::Ptr(x), Arg::Ptr(w), Arg::Ptr(y), Arg::I32(c.n_embd as i32), Arg::I32(wg as i32), Arg::F32(c.rms_eps)])
     }
 
-    /// The hyper-connection mix of `t` tokens' streams at `h` into their block inputs at `x` (and b.inject).
-    fn hc_mix_b(&self, b: &Batch, hc: &Hc, h: u64, x: u64, t: usize) -> Result<()> {
+    /// The hyper-connection mix of the `n` tokens from row `r0` of a chunk of `t` (their streams in b.h) after the
+    /// pending combine: block inputs into b.x rows 0.. (f32, and q8_1 in the scratch), inject weights into b.inject.
+    fn hc_mix_b(&self, b: &Batch, hc: &Hc, t: usize, r0: usize, n: usize, pend: Pend) -> Result<()> {
         let c = &self.cfg;
-        let (d, hcn, r, nr) = (c.n_embd, c.hc, c.hc_rank, hc.down.n);
-        self.rms_b(h, hc.norm, b.xn.ptr, t * hcn, hcn)?;
-        self.mm_b(b, &hc.down, b.xn.ptr, b.li.ptr, nr, t)?;
-        let inj = if hc.has_inject { b.inject.ptr } else { 0 };
+        let (d, hcn, r, nr, eu) = (c.n_embd, c.hc, c.hc_rank, hc.down.n, c.n_expert_used);
+        let f = |buf: &DevBuf, per: usize| buf.at(r0 * per * 4);
+        let (y, ed) = match pend {
+            Pend::None => (0, 0),
+            Pend::Y => (f(&b.y, d), 0),
+            Pend::Moe => (0, f(&b.ed, eu * d)),
+        };
+        let lr = c.n_expert + 1;
         self.launch(
-            "fq_hc_lo_b",
-            grid(t * nr),
+            "fq_hc_norm_b",
+            (n as u32, 1),
             256,
-            &[(&b.li).into(), (&b.lo).into(), Arg::Ptr(inj), Arg::I32(r as i32), Arg::I32(hcn as i32), Arg::I32(nr as i32), Arg::I32((t * nr) as i32)],
+            &[
+                Arg::Ptr(f(&b.h, hcn * d)),
+                Arg::Ptr(y),
+                Arg::Ptr(f(&b.inject, hcn)),
+                Arg::Ptr(ed),
+                Arg::Ptr(f(&b.wts, eu)),
+                Arg::Ptr(b.ed.at((t * eu + r0) * d * 4)),
+                Arg::Ptr(f(&b.router, lr)),
+                Arg::I32(lr as i32),
+                Arg::I32(c.n_expert as i32),
+                Arg::I32(eu as i32),
+                Arg::Ptr(hc.norm),
+                (&b.q8.xq).into(),
+                (&b.q8.xd).into(),
+                (&b.inv).into(),
+                Arg::I32(d as i32),
+                Arg::I32(hcn as i32),
+                Arg::F32(c.rms_eps),
+            ],
         )?;
-        self.mm_b(b, &hc.up, b.lo.ptr, b.gate.ptr, hc.up.n, t)?;
-        self.launch("fq_hc_pre_b", grid(t * d), 256, &[(&b.xn).into(), (&b.gate).into(), Arg::Ptr(x), Arg::I32(d as i32), Arg::I32(hcn as i32), Arg::I32((t * d) as i32)])
-    }
-
-    fn hc_post_b(&self, b: &Batch, t: usize) -> Result<()> {
-        let c = &self.cfg;
-        let n = t * c.hc_dim();
-        self.launch("fq_hc_post_b", grid(n), 256, &[(&b.h).into(), (&b.y).into(), (&b.inject).into(), Arg::I32(c.n_embd as i32), Arg::I32(c.hc as i32), Arg::I32(n as i32)])
+        let (xq, xd) = (b.q8.xq.ptr, b.q8.xd.ptr);
+        ops::mm_q(&self.gpu, &hc.down, nr, xq, xd, b.li.ptr, nr, n, None, Some(&b.ws))?;
+        let inj = if hc.has_inject { b.inject.ptr } else { 0 };
+        self.launch("fq_hc_lo_q_b", (n as u32, 1), r as u32, &[(&b.li).into(), Arg::I32(nr as i32), Arg::I32(r as i32), Arg::I32(hcn as i32), Arg::Ptr(xq), Arg::Ptr(xd), Arg::Ptr(inj)])?;
+        ops::mm_q(&self.gpu, &hc.up, hc.up.n, xq, xd, b.gate.ptr, hc.up.n, n, None, Some(&b.ws))?;
+        self.launch(
+            "fq_hc_pre_q_b",
+            ((d / 256) as u32, n as u32),
+            256,
+            &[Arg::Ptr(f(&b.h, hcn * d)), (&b.inv).into(), Arg::Ptr(hc.norm), (&b.gate).into(), (&b.x).into(), Arg::Ptr(xq), Arg::Ptr(xd), Arg::I32(d as i32), Arg::I32(hcn as i32)],
+        )
     }
 
     fn ple_b(&self, b: &Batch, w: &PleW, t: usize) -> Result<()> {
@@ -394,7 +465,7 @@ impl Engine {
         let Mixer::Delta { qkvz, ba, conv, dt_bias, ssm_a, norm, out } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Delta { conv: cst, s: sst } = &self.states[l] else { unreachable!() };
         let (cd, nk, nv) = (c.ssm_conv_dim(), c.ssm_k_heads, c.ssm_v_heads);
-        self.mm_shared_b(b, b.x.ptr, c.n_embd, t, &[(qkvz, b.qkvz.ptr, qkvz.n), (ba, b.ba.ptr, ba.n)])?;
+        self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(qkvz, b.qkvz.ptr, qkvz.n), (ba, b.ba.ptr, ba.n)], true)?;
         self.conv_b(b.qkvz.ptr, qkvz.n, cst.ptr, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t)?;
         self.launch("fq_l2norm_qk_b", ((2 * nk) as u32, t as u32), 128, &[(&b.conv).into(), Arg::I32(cd as i32), Arg::I32(nk as i32), Arg::F32(c.rms_eps)])?;
         self.launch(
@@ -429,7 +500,7 @@ impl Engine {
         let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_q, idx_k_norm, idx_q_norm } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Attn { k: kc, v: vc, kraw, kpool } = &self.states[l] else { unreachable!() };
         let (hdi, bs, hd) = (c.idx_head_dim, c.idx_block, c.head_dim);
-        self.mm_shared_b(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n), (idx_q, b.qi.ptr, idx_q.n)])?;
+        self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n), (idx_q, b.qi.ptr, idx_q.n)], true)?;
         let pos = Arg::Ptr(b.pos.ptr);
         let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
         self.launch("fq_idx_store_b", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), pos, Arg::I32(hdi as i32)])?;
@@ -524,7 +595,7 @@ impl Engine {
                 Arg::I32(b.ld_cells as i32),
             ],
         )?;
-        self.mm_b(b, out, b.att.ptr, b.y.ptr, c.n_embd, t)
+        self.mm_shared_b(b, b.att.ptr, out.k, t, &[(out, b.y.ptr, c.n_embd)])
     }
 
     fn moe_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
@@ -542,7 +613,7 @@ impl Engine {
             &[(&b.ids).into(), Arg::I32((t * eu) as i32), Arg::I32(c.n_expert as i32), Arg::I32(bn as i32), (&b.ent).into(), (&b.tiles).into(), (&b.n_tiles).into()],
         )?;
         let grp = Groups { ent: b.ent.ptr, tiles: b.tiles.ptr, n_tiles: b.n_tiles.ptr, max_tiles: (t * eu).div_ceil(bn) + c.n_expert.min(t * eu), bn };
-        b.q8.quantize(&self.gpu, b.x.ptr, t * d)?;
+        // x in q8_1 from the mix
         let (xq, xd) = (b.q8.xq.ptr, b.q8.xd.ptr);
         // gate | up: routed entry e (token e / eu, slot e % eu) into eg row e, the shared expert of token i into row
         // t eu + i
@@ -565,13 +636,7 @@ impl Engine {
         self.launch("fq_swiglu_q8", grid(rows * ff), 256, &[(&b.eg).into(), (&b.q8.xq).into(), (&b.q8.xd).into(), Arg::I32(rows as i32), Arg::I32(ff as i32)])?;
         ops::mm_q(&self.gpu, &m.down, d, xq, xd, b.ed.ptr, d, t, Some((&grp, 1)), None)?;
         let sd = b.ed.at(t * eu * d * 4);
-        ops::mm_q(&self.gpu, &m.sh_down, d, xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64, sd, d, t, None, Some(&b.ws))?;
-        let n = t * d;
-        self.launch(
-            "fq_moe_sum_b",
-            grid(n),
-            256,
-            &[(&b.ed).into(), (&b.wts).into(), Arg::Ptr(sd), (&b.router).into(), Arg::I32(r.n as i32), Arg::I32(c.n_expert as i32), (&b.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32), Arg::I32(n as i32)],
-        )
+        // the sum over the slots and the shared expert is left to the next mix (Pend::Moe)
+        ops::mm_q(&self.gpu, &m.sh_down, d, xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64, sd, d, t, None, Some(&b.ws))
     }
 }

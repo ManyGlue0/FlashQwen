@@ -54,6 +54,115 @@ FQ_EXTERN void fq_hc_pre_b(const float* __restrict__ xn, const float* __restrict
     x[i] = acc / (float)HC;
 }
 
+// Fused mix front (grid T, 256 threads, one block per token; HC <= 8 streams of D <= 2048 values, D % 256 == 0):
+// first the pending combine h[s] += y * 2 sigmoid(inject[s]) with y the block output (y set), or the unsummed MoE
+// output (ed set: y = sum_e wts[e] ed[e] + sigmoid(logits[n_expert]) sd, as fq_moe_sum_b), h written back; then
+// per stream 1 / rms (to inv[t][s]) and xn = h inv nw quantized to q8_1 (xq / xd [T][HC D]).
+FQ_EXTERN void __launch_bounds__(256) fq_hc_norm_b(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+                                                   const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
+                                                   const float* __restrict__ logits, int ld, int n_expert, int n_used, const float* __restrict__ nw,
+                                                   int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ inv, int D, int HC, float eps) {
+    const int t = blockIdx.x, tid = threadIdx.x, E = D / 256;
+    float* ht = h + (size_t)t * HC * D;
+    float v[8][8];  // [stream][element k: j = tid + 256 k]
+    float g[8];
+    const bool pend = y || ed;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) g[s] = pend && s < HC ? 2.0f * b_sigm(inject[t * HC + s]) : 0.0f;
+    const float sg = ed ? b_sigm(logits[(size_t)t * ld + n_expert]) : 0.0f;
+    float ss[8];
+    // constant trip counts with guards: v, g and ss stay in registers
+#pragma unroll
+    for (int s = 0; s < 8; ++s) ss[s] = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k >= E) break;
+        const int j = tid + 256 * k;
+        float yj = 0.0f;
+        if (ed) {
+            for (int e = 0; e < n_used; ++e) yj += wts[t * n_used + e] * ed[((size_t)t * n_used + e) * D + j];
+            yj += sg * sd[(size_t)t * D + j];
+        } else if (y) {
+            yj = y[(size_t)t * D + j];
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s >= HC) break;
+            float x = ht[s * D + j];
+            if (pend) {
+                x += yj * g[s];
+                ht[s * D + j] = x;
+            }
+            v[s][k] = x;
+            ss[s] += x * x;
+        }
+    }
+    __shared__ float red[8][8], is[8];
+    const int w = tid >> 5, lane = tid & 31;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s >= HC) break;
+        const float r = warp_sum(ss[s]);
+        if (lane == 0) red[s][w] = r;
+    }
+    __syncthreads();
+    if (tid < HC) {
+        float r = 0.0f;
+        for (int u = 0; u < 8; ++u) r += red[tid][u];
+        is[tid] = 1.0f / sqrtf(r / D + eps);
+        inv[t * HC + tid] = is[tid];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s >= HC) break;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k >= E) break;
+            const int j = tid + 256 * k;
+            const float x = v[s][k] * is[s] * nw[s * D + j];
+            const float amax = warp_max(fabsf(x));
+            const float d = amax / 127.0f;
+            const size_t i = ((size_t)t * HC + s) * D + j;
+            xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(x / d);
+            if (lane == 0) xd[i >> 5] = d;
+        }
+    }
+}
+
+// lo = silu(li[:R] / HC) quantized to q8_1 (xq / xd [T][R]), inject = li[R:] / HC: grid T, R threads (R % 32 == 0,
+// R >= HC); li rows NR apart.
+FQ_EXTERN void fq_hc_lo_q_b(const float* __restrict__ li, int NR, int R, int HC, int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ inject) {
+    const int t = blockIdx.x, k = threadIdx.x;
+    const float inv = 1.0f / (float)HC;
+    const float v = b_silu(li[(size_t)t * NR + k] * inv);
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.0f;
+    const size_t i = (size_t)t * R + k;
+    xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+    if ((k & 31) == 0) xd[i >> 5] = d;
+    if (inject && k < HC) inject[t * HC + k] = li[(size_t)t * NR + R + k] * inv;
+}
+
+// x[t][j] = mean_s xn[t][s][j] sigmoid(gate[t][s][j]) with xn = h inv nw rebuilt from the norm, in f32 and quantized
+// to q8_1 (xq / xd [T][D]): grid (D / 256, T), 256 threads.
+FQ_EXTERN void fq_hc_pre_q_b(const float* __restrict__ h, const float* __restrict__ inv, const float* __restrict__ nw, const float* __restrict__ gate,
+                             float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int D, int HC) {
+    const int t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
+    float acc = 0.0f;
+    for (int s = 0; s < HC; ++s) {
+        const size_t o = ((size_t)t * HC + s) * D + j;
+        acc += h[o] * inv[t * HC + s] * nw[s * D + j] * b_sigm(gate[o]);
+    }
+    const float v = acc / (float)HC;
+    const size_t i = (size_t)t * D + j;
+    x[i] = v;
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.0f;
+    xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+    if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
+}
+
 // ---- causal conv over the tokens ------------------------------------------------------------------------------
 
 // fq_conv (forward.cu) over T tokens: in[t][c] (rows ld_in apart), out[t][c] (rows ld_out apart); the state (the
