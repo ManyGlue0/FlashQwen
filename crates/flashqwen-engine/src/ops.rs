@@ -73,6 +73,17 @@ pub fn f32_act() -> bool {
     *F.get_or_init(|| std::env::var("FLASHQWEN_F32_ACT").is_ok_and(|v| v == "1"))
 }
 
+/// Threads per row of the quantized matvec (fq_mv_q, fq_mv_q_ex) for `slots` matrices of n rows of k values: one
+/// per 32-value group up to a warp, then more while the grid would not fill the GPU twice over.
+pub fn tpr(gpu: &Gpu, n: usize, k: usize, slots: usize) -> usize {
+    let g = k / 32;
+    let mut t = if g >= 32 { 32 } else if g >= 16 { 16 } else { 8 };
+    while t < 128 && g >= 2 * t && (n * slots * t).div_ceil(256) < 2 * gpu.info.sm_count as usize {
+        t *= 2;
+    }
+    t
+}
+
 pub fn matvec(gpu: &Gpu, w: &Mat, x: u64, q: &Q8, y: u64, add: bool) -> Result<()> {
     let grid = (w.n.div_ceil(8) as u32, 1);
     let (n, k, add) = (Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::I32(add as i32));
@@ -81,7 +92,9 @@ pub fn matvec(gpu: &Gpu, w: &Mat, x: u64, q: &Q8, y: u64, add: bool) -> Result<(
     } else if f32_act() {
         gpu.launch("fq_mv_qx", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(x), Arg::Ptr(y), n, k, add])
     } else {
-        gpu.launch("fq_mv_q", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&q.xq).into(), (&q.xd).into(), Arg::Ptr(y), n, k, add])
+        let t = tpr(gpu, w.n, w.k, 1);
+        let grid = ((w.n * t).div_ceil(256) as u32, 1);
+        gpu.launch("fq_mv_q", grid, 256, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&q.xq).into(), (&q.xd).into(), Arg::Ptr(y), n, k, add, Arg::I32(t as i32)])
     }
 }
 

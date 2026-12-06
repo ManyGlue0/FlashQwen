@@ -294,30 +294,57 @@ FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ s
 
 // ---- MoE -----------------------------------------------------------------------------------------------------
 
-// One block of n_expert threads (<= 1024): softmax over the router logits, the n_used largest (ties: lower id),
-// weights renormalized over them.
+// (value, index) pair reduction: the larger value wins, ties go to the lower index
+__device__ __forceinline__ void amax_merge(float& v, int& i, float v2, int i2) {
+    if (v2 > v || (v2 == v && i2 < i)) {
+        v = v2;
+        i = i2;
+    }
+}
+
+__device__ __forceinline__ void block_argmax(float& v, int& i) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax_merge(v, i, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, i, o));
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5, lane = threadIdx.x & 31;
+    __syncthreads();  // a previous call's readers are done with sv / si
+    if (lane == 0) {
+        sv[w] = v;
+        si[w] = i;
+    }
+    __syncthreads();
+    v = lane < nw ? sv[lane] : -INFINITY;
+    i = lane < nw ? si[lane] : 0x7fffffff;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax_merge(v, i, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, i, o));
+}
+
+
+// One block of n_expert threads (<= 1024, a multiple of 32): softmax over the router logits, the n_used largest
+// (ties: lower id) by n_used block-wide argmax rounds, weights renormalized over them.
 FQ_EXTERN void fq_moe_route(const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
-    __shared__ float p[1024];
+    __shared__ float sel[64];
     const int i = threadIdx.x;
     const float l = i < n_expert ? logits[i] : -INFINITY;
     const float m = block_max(l);
     const float e = i < n_expert ? expf(l - m) : 0.0f;
     const float s = block_sum(e);
-    if (i < n_expert) p[i] = e / s;
-    __syncthreads();
-    if (i == 0) {
-        float tot = 0.0f;
-        for (int k = 0; k < n_used; ++k) {
-            int best = 0;
-            for (int x = 1; x < n_expert; ++x)
-                if (p[x] > p[best]) best = x;
-            ids[k] = best;
-            wts[k] = p[best];
-            tot += p[best];
-            p[best] = -1.0f;
+    float p = i < n_expert ? e / s : -1.0f;
+    float tot = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        float v = p;
+        int b = i;
+        block_argmax(v, b);  // every thread gets the winner
+        if (i == b) p = -1.0f;
+        if (i == 0) {
+            ids[k] = b;
+            sel[k] = v;
         }
-        for (int k = 0; k < n_used; ++k) wts[k] /= tot;
+        tot += v;
     }
+    __syncthreads();
+    if (i < n_used) wts[i] = sel[i] / tot;
 }
 
 // out = silu(g) * u
@@ -364,31 +391,6 @@ FQ_EXTERN void fq_add2(float* __restrict__ h, const float* __restrict__ a, const
 }
 
 // ---- greedy sampling -----------------------------------------------------------------------------------------
-
-// (value, index) pair reduction: the larger value wins, ties go to the lower index
-__device__ __forceinline__ void amax_merge(float& v, int& i, float v2, int i2) {
-    if (v2 > v || (v2 == v && i2 < i)) {
-        v = v2;
-        i = i2;
-    }
-}
-
-__device__ __forceinline__ void block_argmax(float& v, int& i) {
-    __shared__ float sv[32];
-    __shared__ int si[32];
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax_merge(v, i, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, i, o));
-    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0) {
-        sv[w] = v;
-        si[w] = i;
-    }
-    __syncthreads();
-    v = lane < nw ? sv[lane] : -INFINITY;
-    i = lane < nw ? si[lane] : 0x7fffffff;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax_merge(v, i, __shfl_xor_sync(0xffffffffu, v, o), __shfl_xor_sync(0xffffffffu, i, o));
-}
 
 // Argmax, pass 1: block b writes the best (value, index) of its grid-strided slice of x[0..n) to pv[b], pi[b].
 FQ_EXTERN void fq_argmax_part(const float* __restrict__ x, int n, float* __restrict__ pv, int* __restrict__ pi) {

@@ -653,21 +653,45 @@ impl Engine {
         ops::matvec(&self.gpu, &m.sh_gate, s.x.ptr, &s.q8, s.sg.ptr, false)?;
         ops::matvec(&self.gpu, &m.sh_up, s.x.ptr, &s.q8, s.su.ptr, false)?;
         for (w, y) in [(&m.gate, &s.eg), (&m.up, &s.eu)] {
+            let t = ops::tpr(&self.gpu, ff, d, eu);
             self.gpu.launch(
                 "fq_mv_q_ex",
-                (ff.div_ceil(8) as u32, eu as u32),
+                ((ff * t).div_ceil(256) as u32, eu as u32),
                 256,
-                &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), (&s.ids).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32(0), y.into(), Arg::I32(ff as i32), Arg::I32(d as i32)],
+                &[
+                    Arg::Ptr(w.ptr),
+                    Arg::I32(w.fmt as i32),
+                    (&s.ids).into(),
+                    (&s.q8.xq).into(),
+                    (&s.q8.xd).into(),
+                    Arg::I32(0),
+                    y.into(),
+                    Arg::I32(ff as i32),
+                    Arg::I32(d as i32),
+                    Arg::I32(t as i32),
+                ],
             )?;
         }
         self.launch("fq_swiglu", grid(eu * ff), 256, &[(&s.eg).into(), (&s.eu).into(), (&s.ea).into(), Arg::I32((eu * ff) as i32)])?;
         self.launch("fq_swiglu", grid(c.n_ff_shexp), 256, &[(&s.sg).into(), (&s.su).into(), (&s.sa).into(), Arg::I32(c.n_ff_shexp as i32)])?;
         s.q8.quantize(&self.gpu, s.ea.ptr, eu * ff)?;
+        let t = ops::tpr(&self.gpu, d, ff, eu);
         self.gpu.launch(
             "fq_mv_q_ex",
-            (d.div_ceil(8) as u32, eu as u32),
+            ((d * t).div_ceil(256) as u32, eu as u32),
             256,
-            &[Arg::Ptr(m.down.ptr), Arg::I32(m.down.fmt as i32), (&s.ids).into(), (&s.q8.xq).into(), (&s.q8.xd).into(), Arg::I32(ff as i32), (&s.ed).into(), Arg::I32(d as i32), Arg::I32(ff as i32)],
+            &[
+                Arg::Ptr(m.down.ptr),
+                Arg::I32(m.down.fmt as i32),
+                (&s.ids).into(),
+                (&s.q8.xq).into(),
+                (&s.q8.xd).into(),
+                Arg::I32(ff as i32),
+                (&s.ed).into(),
+                Arg::I32(d as i32),
+                Arg::I32(ff as i32),
+                Arg::I32(t as i32),
+            ],
         )?;
         self.mv(&m.sh_down, s.sa.ptr, s.sd.ptr)?;
         self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), (&s.sd).into(), (&s.sgate).into(), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
