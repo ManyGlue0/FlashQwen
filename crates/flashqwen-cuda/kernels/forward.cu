@@ -270,11 +270,12 @@ __device__ __forceinline__ int block_scan_excl(int v, int* sh, int& total) {
 // bs * nblk .. r). One block of 1024 threads; writes cells[] and *n_cells. The topb-th largest score is found by a
 // radix select on the float bits (non-negative floats order as their bits), 8 bits per pass; ties at it are taken in
 // block order until topb blocks are picked.
-__device__ __forceinline__ void qsa_select(const float* __restrict__ score, int r, int topb, int bs, int* __restrict__ cells, int* __restrict__ n_cells) {
+__device__ __forceinline__ void qsa_select(const float* __restrict__ score, int r, int topb, int bs, int* __restrict__ cells, int* __restrict__ n_cells,
+                                           int off = 0) {
     __shared__ int hist[256], sh[32], sel_d, sel_k;
     const int nblk = (r + 1) / bs;
     if (nblk <= topb) {
-        for (int t = threadIdx.x; t <= r; t += blockDim.x) cells[t] = t;
+        for (int t = threadIdx.x; t <= r; t += blockDim.x) cells[t] = off + t;
         if (threadIdx.x == 0) *n_cells = r + 1;
         return;
     }
@@ -337,12 +338,12 @@ __device__ __forceinline__ void qsa_select(const float* __restrict__ score, int 
     for (int b = b0; b < b1; ++b) {
         const unsigned u = sb[b];
         if (u > th || (u == th && e-- > 0)) {
-            for (int j = 0; j < bs; ++j) cells[p + j] = b * bs + j;
+            for (int j = 0; j < bs; ++j) cells[p + j] = off + b * bs + j;
             p += bs;
         }
     }
     const int base = tot * bs, tail0 = nblk * bs;
-    for (int t = tail0 + threadIdx.x; t <= r; t += blockDim.x) cells[base + t - tail0] = t;
+    for (int t = tail0 + threadIdx.x; t <= r; t += blockDim.x) cells[base + t - tail0] = off + t;
     if (threadIdx.x == 0) *n_cells = base + r + 1 - tail0;
 }
 

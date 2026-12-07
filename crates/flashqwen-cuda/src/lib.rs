@@ -43,14 +43,20 @@ impl From<&DevBuf> for Arg {
     }
 }
 
-/// A device allocation addressed by raw pointer.
+/// A device allocation addressed by raw pointer, or a view into one (`view`).
 pub struct DevBuf {
-    _slice: CudaSlice<u8>,
+    _slice: Option<CudaSlice<u8>>,
     pub ptr: u64,
     pub bytes: usize,
 }
 
 impl DevBuf {
+    /// `bytes` bytes from `off` on, without owning them: the buffer must outlive the view.
+    pub fn view(&self, off: usize, bytes: usize) -> DevBuf {
+        assert!(off + bytes <= self.bytes, "view past the buffer");
+        DevBuf { _slice: None, ptr: self.ptr + off as u64, bytes }
+    }
+
     /// Pointer `off` bytes into the buffer.
     pub fn at(&self, off: usize) -> u64 {
         debug_assert!(off <= self.bytes);
@@ -127,14 +133,14 @@ impl Gpu {
     pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
         let slice = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
         let ptr = raw_ptr(&slice, &self.stream);
-        Ok(DevBuf { ptr, bytes, _slice: slice })
+        Ok(DevBuf { ptr, bytes, _slice: Some(slice) })
     }
 
     /// Upload host bytes into a new device buffer.
     pub fn upload(&self, data: &[u8]) -> Result<DevBuf> {
         let slice = self.stream.clone_htod(data)?;
         let ptr = raw_ptr(&slice, &self.stream);
-        Ok(DevBuf { ptr, bytes: data.len(), _slice: slice })
+        Ok(DevBuf { ptr, bytes: data.len(), _slice: Some(slice) })
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<DevBuf> {

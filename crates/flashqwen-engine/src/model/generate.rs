@@ -173,9 +173,9 @@ fn cpu_sampling() -> bool {
 
 /// Copies of the recurrent device state after `tokens`.
 pub(crate) struct Snapshot {
-    tokens: Vec<u32>,
+    pub(super) tokens: Vec<u32>,
     /// the images among the tokens
-    imgs: Vec<super::ImgSpan>,
+    pub(super) imgs: Vec<super::ImgSpan>,
     /// (source, copy) per buffer
     bufs: Vec<(u64, DevBuf)>,
 }
@@ -248,24 +248,31 @@ impl Engine {
     /// the rules of `sample`; `ctr` seeds the draw with the request's seed. With `stage` the token is also left as
     /// the next step's input (right after a step, whose argmax moved the position on).
     fn sample_gpu(&self, s: &Sampling, ctr: u64, stage: bool) -> Result<u32> {
+        self.sample_gpu_on(self.sc.logits.ptr, &self.tokens, s, ctr, self.sc.next.ptr, if stage { self.sc.tok.ptr } else { 0 })?;
+        Ok(self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32)
+    }
+
+    /// Queue the GPU draw of `sample_gpu` from the logits at `logits` (changed) after the tokens `history`: the
+    /// token goes to `next` (and to `stage` when not 0).
+    pub(super) fn sample_gpu_on(&self, logits: u64, history: &[u32], s: &Sampling, ctr: u64, next: u64, stage: u64) -> Result<()> {
         let mut npen = 0;
         if s.penalized() {
-            let window = &self.tokens[self.tokens.len().saturating_sub((s.last_n as usize).min(MAX_PENALIZED))..];
+            let window = &history[history.len().saturating_sub((s.last_n as usize).min(MAX_PENALIZED))..];
             let mut counts: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
             for &t in window {
                 *counts.entry(t).or_default() += 1;
             }
             let pairs: Vec<i32> = counts.iter().flat_map(|(&t, &c)| [t as i32, c]).collect();
             npen = counts.len();
+            // (stream-ordered: a draw queued before reads its pairs before these overwrite them)
             self.gpu.write(self.sc.pen.ptr, flashqwen_cuda::as_bytes(&pairs))?;
         }
-        let sc = &self.sc;
         self.gpu.launch(
             "fq_sample",
             (1, 1),
             1024,
             &[
-                (&sc.logits).into(),
+                Arg::Ptr(logits),
                 Arg::I32(self.cfg.n_vocab as i32),
                 Arg::F32(s.temperature),
                 Arg::F32(s.top_p),
@@ -273,21 +280,20 @@ impl Engine {
                 Arg::I32(s.top_k),
                 Arg::I64(s.seed as i64),
                 Arg::I64(ctr as i64),
-                (&sc.pen).into(),
+                (&self.sc.pen).into(),
                 Arg::I32(npen as i32),
                 Arg::F32(s.repeat_penalty),
                 Arg::F32(s.presence_penalty),
                 Arg::F32(s.frequency_penalty),
                 Arg::I32(s.ban),
-                (&sc.next).into(),
-                Arg::Ptr(if stage { sc.tok.ptr } else { 0 }),
+                Arg::Ptr(next),
+                Arg::Ptr(stage),
             ],
-        )?;
-        Ok(self.gpu.read::<i32>(sc.next.ptr, 1)?[0] as u32)
+        )
     }
 
     /// Run `token` through the model and sample the next one on the GPU (it stays staged as the next input).
-    fn step_sampled(&mut self, token: u32, s: &Sampling) -> Result<u32> {
+    pub(super) fn step_sampled(&mut self, token: u32, s: &Sampling) -> Result<u32> {
         self.enqueue_step(token)?;
         let next = self.sample_gpu(s, self.tokens.len() as u64, true)?;
         self.staged = Some((next, self.tokens.len()));

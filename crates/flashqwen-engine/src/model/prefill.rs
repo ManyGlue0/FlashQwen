@@ -88,18 +88,20 @@ pub(super) struct Batch {
     /// the MTP head's input rows ([cap][HC][2 D]; one float without the head)
     xin: DevBuf,
     /// a speculative verify pass: logits of its tokens (allocated on first use) and the greedy token after each
-    vlogits: Option<DevBuf>,
+    pub(super) vlogits: Option<DevBuf>,
     /// speculative sampling (verify_sampled), i32: drafts, penalty pair counts, tokens, accepted (VERIFY_MAX each),
     /// then each row's penalty pairs (2 MAX_PENALIZED)
     vsamp: Option<DevBuf>,
-    vnext: DevBuf,
+    pub(super) vnext: DevBuf,
     /// a short pass (speculative decoding): attention always through the cell selection, whose launches do not
     /// depend on the position, so the pass can be a CUDA graph
     pub(crate) short: std::cell::Cell<bool>,
     /// a verify pass: the recurrent state after each token also goes to the rollback slots
     slotting: std::cell::Cell<bool>,
+    /// a pass of parallel streams: row i is the next token of stream / position par.rt[i] (par.rs)
+    pub(crate) par: std::cell::Cell<bool>,
     /// the CUDA graphs of the short passes by (kind, tokens): the part before the engram and the rest
-    graphs: std::cell::RefCell<std::collections::HashMap<(Kind, usize), (CudaGraph, Option<CudaGraph>)>>,
+    pub(super) graphs: std::cell::RefCell<std::collections::HashMap<(Kind, usize), (CudaGraph, Option<CudaGraph>)>>,
 }
 
 /// The recurrent state after each of the first `ns` tokens of a verify pass, so a speculative rollback is a copy:
@@ -119,6 +121,8 @@ pub(super) enum Kind {
     MtpStep,
     /// a rollback's copies (by the tokens kept)
     Keep,
+    /// a decode step of parallel streams (par.rs), by rows
+    Par,
 }
 
 /// Most tokens of a speculative verify pass (the next token and up to 7 drafts).
@@ -188,6 +192,7 @@ impl Batch {
             vnext: gpu.alloc(VERIFY_MAX * 4)?,
             short: std::cell::Cell::new(false),
             slotting: std::cell::Cell::new(false),
+            par: std::cell::Cell::new(false),
             graphs: Default::default(),
         })
     }
@@ -366,8 +371,15 @@ impl Engine {
             if eng.cfg.ple.is_some() && split < eng.cfg.n_layer {
                 let te = std::time::Instant::now();
                 let mut e = Vec::with_capacity(t * eng.cfg.n_embd);
-                for p in pos0..pos0 + t {
-                    e.extend(eng.engram_rows(p)?);
+                if b.par.get() {
+                    // each row after its own stream's tokens
+                    for &(s, p) in eng.par.rows.borrow().iter() {
+                        e.extend(super::engram_rows(&eng.cfg, &eng.model, eng.engram.as_ref(), eng.stream_tokens(s), p)?);
+                    }
+                } else {
+                    for p in pos0..pos0 + t {
+                        e.extend(eng.engram_rows(p)?);
+                    }
                 }
                 if kind.is_some() {
                     eng.engram_ms.set(eng.engram_ms.get() + te.elapsed().as_secs_f64() * 1e3);
@@ -751,7 +763,9 @@ impl Engine {
                     Arg::I32(d as i32),
                 ],
             )?;
-            let tp = ops::tpr(&self.gpu, nr, hc.down.k, n).clamp(32, 64);
+            // threads per row whatever the token count: a row's sums then do not depend on the other rows (parallel
+            // streams decode alike alone and together)
+            let tp = ops::tpr(&self.gpu, nr, hc.down.k, 1).clamp(32, 64);
             let inj = if hc.has_inject { b.inject.ptr } else { 0 };
             self.launch(
                 &format!("fq_hc_down_t_{}", hc.down.fmt),
@@ -875,6 +889,10 @@ impl Engine {
         let n = t * hcd;
         self.launch("fq_ple_gv_b", grid(n), 256, &[(&b.val).into(), (&b.pgate).into(), (&b.gv).into(), Arg::I32(d as i32), Arg::I32(hcn as i32), Arg::I32(n as i32)])?;
         self.rms_b(b.gv.ptr, w.norm_conv, b.u.ptr, t * hcn, hcn)?;
+        if b.par.get() {
+            self.conv_par(b.u.ptr, hcd, self.mem_ple().unwrap(), w.conv, b.pconv.ptr, hcd, p.conv_kernel, p.ngram, t)?;
+            return self.launch("fq_add2", grid(n), 256, &[(&b.h).into(), (&b.gv).into(), (&b.pconv).into(), Arg::I32(n as i32)]);
+        }
         let st = self.ple_state.as_ref().unwrap();
         let (ps, ns) = match self.slots.as_ref().filter(|_| b.slotting.get() && t > 1) {
             Some(sl) => (sl.ple.as_ref().map_or(0, |d| d.ptr), (t - 1).min(sl.ns)),
@@ -897,6 +915,18 @@ impl Engine {
             self.launch("fq_conv_slots", grid(c), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), Arg::Ptr(slots), ci, ki, di, Arg::I32(ns as i32)])?;
         }
         self.launch("fq_conv_state", grid(c), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), ci, ki, di, Arg::I32(t as i32)])
+    }
+
+    /// conv_b for parallel streams: row i with its stream's state (a slice of `state`, one per stream).
+    #[allow(clippy::too_many_arguments)]
+    fn conv_par(&self, x: u64, ld_in: usize, state: &DevBuf, w: u64, y: u64, c: usize, k: usize, dil: usize, t: usize) -> Result<()> {
+        let stride = state.bytes / 4 / self.n_streams;
+        self.launch(
+            "fq_conv_par",
+            (c.div_ceil(256) as u32, t as u32),
+            256,
+            &[Arg::Ptr(x), Arg::I32(ld_in as i32), state.into(), Arg::I32(stride as i32), Arg::Ptr(w), Arg::Ptr(y), Arg::I32(c as i32), Arg::I32(c as i32), Arg::I32(k as i32), Arg::I32(dil as i32), Arg::Ptr(self.par.rt.ptr)],
+        )
     }
 
     /// Layer l's rollback slots in a verify pass of t tokens: (state or ring slots, conv slots, how many), or no
@@ -969,8 +999,37 @@ impl Engine {
         let (cd, nk, nv) = (c.ssm_conv_dim(), c.ssm_k_heads, c.ssm_v_heads);
         self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(qkvz, b.qkvz.ptr, qkvz.n), (ba, b.ba.ptr, ba.n)], true)?;
         let (ss, cs, ns) = self.layer_slots(b, l, t);
-        self.conv_b(b.qkvz.ptr, qkvz.n, cst.ptr, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t, cs, ns)?;
+        let par = b.par.get();
+        if par {
+            let LayerState::Delta { conv: cm, .. } = self.mem_state(l) else { unreachable!() };
+            self.conv_par(b.qkvz.ptr, qkvz.n, cm, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t)?;
+        } else {
+            self.conv_b(b.qkvz.ptr, qkvz.n, cst.ptr, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t, cs, ns)?;
+        }
         self.launch("fq_l2norm_qk_b", ((2 * nk) as u32, t as u32), 128, &[(&b.conv).into(), Arg::I32(cd as i32), Arg::I32(nk as i32), Arg::F32(c.rms_eps)])?;
+        if par {
+            let LayerState::Delta { s: sm, .. } = self.mem_state(l) else { unreachable!() };
+            self.gpu.launch3(
+                "fq_deltanet_par",
+                (nv as u32, 4, t as u32),
+                128,
+                0,
+                &[
+                    (&b.conv).into(),
+                    Arg::I32(cd as i32),
+                    (&b.ba).into(),
+                    Arg::I32(ba.n as i32),
+                    Arg::Ptr(*dt_bias),
+                    Arg::Ptr(*ssm_a),
+                    sm.into(),
+                    Arg::I64((sm.bytes / 4 / self.n_streams) as i64),
+                    (&b.dno).into(),
+                    Arg::I32(nk as i32),
+                    Arg::I32(nv as i32),
+                    Arg::Ptr(self.par.rt.ptr),
+                ],
+            )?;
+        } else {
         self.launch(
             "fq_deltanet_seq",
             (nv as u32, 4),
@@ -991,6 +1050,7 @@ impl Engine {
                 Arg::I32(ns as i32),
             ],
         )?;
+        }
         self.launch(
             "fq_dn_out_q8_b",
             (nv as u32, t as u32),
@@ -1001,6 +1061,9 @@ impl Engine {
     }
 
     fn attention_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
+        if b.par.get() {
+            return self.attention_par(b, l, t);
+        }
         let c = &self.cfg;
         let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_k_norm, .. } = &self.layers[l].mixer else { unreachable!() };
         let LayerState::Attn { k: kc, v: vc, kraw, kpool } = &self.states[l] else { unreachable!() };
@@ -1134,6 +1197,149 @@ impl Engine {
             ],
         )?;
         self.mm_shared_b(b, b.att.ptr, out.k, t, &[(out, b.y.ptr, c.n_embd)])
+    }
+
+    /// attention_b for parallel streams (b.par): each row's indexer keys, KV writes and cell selection in its own
+    /// stream's slices, the cells numbered in the shared cache (stream max_ctx + cell), so the split attention and
+    /// its combine run as for one stream over the whole cache.
+    fn attention_par(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
+        let c = &self.cfg;
+        let Mixer::Attn { q, k, v, q_norm, k_norm, out, idx_k, idx_k_norm, idx_q, idx_q_norm } = &self.layers[l].mixer else { unreachable!() };
+        let LayerState::Attn { k: kc, v: vc, kraw, kpool } = self.mem_state(l) else { unreachable!() };
+        let (hdi, bs, hd) = (c.idx_head_dim, c.idx_block, c.head_dim);
+        let g = c.n_head / c.n_head_kv;
+        let rt = Arg::Ptr(self.par.rt.ptr);
+        let ctx = Arg::I32(self.max_ctx as i32);
+        let rope = self.mem_rope();
+        let fstride = Arg::I32((rope.bytes / 4 / self.n_streams) as i32);
+        let (nrot, eps) = (Arg::I32(c.n_rot as i32), Arg::F32(c.rms_eps));
+        self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(q, b.qg.ptr, q.n), (k, b.kin.ptr, k.n), (v, b.vin.ptr, v.n), (idx_k, b.kr.ptr, idx_k.n), (idx_q, b.qi.ptr, idx_q.n)], true)?;
+        // the indexer: pool a block the row completes, keep its key in the ring, then select its cells
+        self.gpu.launch3(
+            "fq_idx_pool_par",
+            (t as u32, 1, 1),
+            hdi as u32,
+            (hdi * 4) as u32,
+            &[(&b.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), rt, ctx, Arg::I32(bs as i32), Arg::I32(hdi as i32), nrot, rope.into(), fstride, eps],
+        )?;
+        self.launch("fq_idx_store_par", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), rt, Arg::I32(bs as i32), Arg::I32(hdi as i32)])?;
+        self.gpu.launch3(
+            "fq_norm_rope_par",
+            (c.idx_n_head as u32, t as u32, 1),
+            hdi as u32,
+            (hdi * 4) as u32,
+            &[(&b.qi).into(), Arg::Ptr(*idx_q_norm), (&b.qi).into(), Arg::I32(hdi as i32), rt, nrot, rope.into(), fstride, eps],
+        )?;
+        self.launch(
+            "fq_idx_score_par",
+            ((self.max_ctx / bs).div_ceil(8).max(1) as u32, t as u32),
+            256,
+            &[
+                (&b.qi).into(),
+                kpool.into(),
+                (&b.iscore).into(),
+                rt,
+                ctx,
+                Arg::I32(bs as i32),
+                Arg::I32(c.idx_n_head as i32),
+                Arg::I32(hdi as i32),
+                Arg::F32(1.0 / (hdi as f32).sqrt()),
+                Arg::I32(b.ld_score as i32),
+            ],
+        )?;
+        self.launch(
+            "fq_qsa_select_par",
+            (t as u32, 1),
+            1024,
+            &[(&b.iscore).into(), Arg::I32(b.ld_score as i32), rt, ctx, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&b.cells).into(), Arg::I32(b.ld_cells as i32), (&b.n_cells).into()],
+        )?;
+        let (kf, vf) = (Arg::I32(self.kv.0.id()), Arg::I32(self.kv.1.id()));
+        self.gpu.launch3(
+            "fq_attn_prep_par",
+            ((c.n_head + c.n_head_kv) as u32, t as u32, 1),
+            hd as u32,
+            (hd * 4) as u32,
+            &[
+                (&b.qg).into(),
+                (&b.kin).into(),
+                (&b.vin).into(),
+                Arg::Ptr(*q_norm),
+                Arg::Ptr(*k_norm),
+                (&b.qrot).into(),
+                kc.into(),
+                vc.into(),
+                kf,
+                vf,
+                rt,
+                ctx,
+                Arg::I32(c.n_head as i32),
+                Arg::I32(c.n_head_kv as i32),
+                Arg::I32(hd as i32),
+                nrot,
+                rope.into(),
+                fstride,
+                eps,
+            ],
+        )?;
+        let scale = 1.0 / (hd as f32).sqrt();
+        self.gpu.launch3(
+            &format!("fq_attn_split_{g}"),
+            (c.n_head_kv as u32, ATTN_NS as u32, t as u32),
+            256,
+            0,
+            &[(&b.qrot).into(), kc.into(), vc.into(), kf, vf, (&b.cells).into(), (&b.n_cells).into(), (&b.part).into(), (&b.ml).into(), Arg::I32(0), Arg::I32(c.n_head_kv as i32), Arg::F32(scale), Arg::I32(b.ld_cells as i32)],
+        )?;
+        self.launch(
+            "fq_attn_combine",
+            (c.n_head as u32, t as u32),
+            hd as u32,
+            &[
+                (&b.part).into(),
+                (&b.ml).into(),
+                (&b.qg).into(),
+                (&b.att).into(),
+                Arg::I32(c.n_head as i32),
+                Arg::I32(c.n_head_kv as i32),
+                Arg::I32(ATTN_NS as i32),
+                Arg::I32(hd as i32),
+                (&b.cells).into(),
+                (&b.n_cells).into(),
+                Arg::I32(0),
+                Arg::I32(b.ld_cells as i32),
+            ],
+        )?;
+        self.mm_shared_b(b, b.att.ptr, out.k, t, &[(out, b.y.ptr, c.n_embd)])
+    }
+
+    /// A decode step of parallel streams over the rows `toks` (row table in par.rt, rows in par.rows): logits and
+    /// greedy tokens of every row in b.vlogits / b.vnext.
+    pub(super) fn par_pass(&mut self, toks: &[u32]) -> Result<()> {
+        let t = toks.len();
+        self.ensure_batch(t)?;
+        if self.batch.as_ref().unwrap().vlogits.is_none() {
+            let buf = f32buf(&self.gpu, VERIFY_MAX * self.cfg.n_vocab)?;
+            self.batch.as_mut().unwrap().vlogits = Some(buf);
+        }
+        let b = self.batch.as_ref().unwrap();
+        let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
+        self.gpu.write(b.tok.ptr, flashqwen_cuda::as_bytes(&ids))?;
+        // (checks) one row of the selected stream through the single-stream short pass instead
+        let rows = self.par.rows.borrow().clone();
+        if self.par_reference && t == 1 && rows[0].0 == self.stream {
+            let pos0 = rows[0].1;
+            self.gpu.write(b.pos.ptr, &(pos0 as i32).to_le_bytes())?;
+            b.pos0.set(pos0);
+            b.short.set(true);
+            let r = self.forward_batch_run(pos0, t, Out::Verify, false, Some(Kind::Verify));
+            b.short.set(false);
+            return r;
+        }
+        b.short.set(true);
+        b.par.set(true);
+        let r = self.forward_batch_run(0, t, Out::Verify, false, Some(Kind::Par));
+        b.short.set(false);
+        b.par.set(false);
+        r
     }
 
     /// The QSA cell selection of the chunk's tokens (indexer queries, block scores, top-k) into b.cells / b.n_cells.

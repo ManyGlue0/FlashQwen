@@ -136,10 +136,12 @@ fn main() -> Result<()> {
             args.push(a);
         }
     }
-    // serve and generate draft two tokens a pass with the MTP head unless --draft-n says otherwise (0: off)
+    // serve and generate draft two tokens a pass with the MTP head unless --draft-n says otherwise (0: off); parallel
+    // streams decode without drafts
+    let parallel = std::env::var("FLASHQWEN_PARALLEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) > 1;
     if matches!(args.first().map(String::as_str), Some("serve" | "generate")) && std::env::var_os("FLASHQWEN_DRAFT_N").is_none() {
         // SAFETY: single-threaded at this point, before any engine or server thread starts
-        unsafe { std::env::set_var("FLASHQWEN_DRAFT_N", "2") };
+        unsafe { std::env::set_var("FLASHQWEN_DRAFT_N", if parallel { "0" } else { "2" }) };
     }
     match args.first().map(String::as_str) {
         Some("smoke") => smoke(),
@@ -174,6 +176,7 @@ fn main() -> Result<()> {
         Some("kvcheck") if args.len() > 2 => run::kvcheck(&args),
         Some("mtpcheck") if args.len() > 1 => run::mtpcheck(&args),
         Some("visioncheck") if args.len() > 2 => run::visioncheck(&args),
+        Some("parcheck") if args.len() > 1 => run::parcheck(&args),
         Some("serve") if args.len() > 1 => serve(&args[1], &args[2..]),
         Some("render") if args.len() > 1 => {
             // the prompt the server renders for a chat request body (a JSON file)
@@ -181,7 +184,7 @@ fn main() -> Result<()> {
             print!("{}", flashqwen_server::render_request(&body)?.text);
             Ok(())
         }
-        Some(cmd @ ("generate" | "bench" | "serve" | "validate" | "pcheck" | "kvcheck" | "mtpcheck")) => {
+        Some(cmd @ ("generate" | "bench" | "serve" | "validate" | "pcheck" | "kvcheck" | "mtpcheck" | "parcheck")) => {
             bail!("`{cmd}`: missing arguments (see the usage below or the README)")
         }
         Some("--version" | "-V" | "version") => {
@@ -218,8 +221,10 @@ fn main() -> Result<()> {
              \x20 q6 or q4; default q8), --k K and --v V (keys / values alone), and --draft-n N: tokens the MTP head\n\
              \x20 drafts per pass for speculative decoding, 0 to 4 (serve and generate default to 2; 0 turns it off and\n\
              \x20 leaves the head's 0.6 GB to the context)\n\
-             \x20 planned, accepted but not used yet: --offload auto|off|all|N (MoE layers on the CPU) and --parallel N\n\
-             \x20 (1 to 8 streams)\n\
+             \x20 --parallel N (1 to 8): N streams with the context divided between them (--ctx 131072 --parallel 2 gives\n\
+             \x20 each 65536 tokens); serve then decodes up to N requests at once in one batched pass (no MTP drafts)\n\
+             \x20 flashqwen parcheck <model.gguf> --parallel N [--gen G]   (parallel decode against single streams; speed)\n\
+             \x20 planned, accepted but not used yet: --offload auto|off|all|N (MoE layers on the CPU)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
              \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
              \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | kbench mm [CASE] | --version   (kbench:\n\

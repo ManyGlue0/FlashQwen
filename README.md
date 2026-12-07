@@ -11,7 +11,8 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 > English and code (greedy or sampled). Up to ~210K tokens of context fit with the default q8 KV cache (~150K with
 > the MTP head loaded), ~340K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an
 > OpenAI-compatible server with tool calls, structured output, prompt caching and image input (the mmproj vision
-> encoder: 70 ms for a 640x480 image). Next: parallel streams. Built in the style of
+> encoder: 70 ms for a 640x480 image) and decodes up to 8 requests at once (`--parallel N`: ~230 tok/s in total
+> with 2 streams, ~350 with 4, ~480 with 8). Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
@@ -23,6 +24,7 @@ flashqwen generate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf "<prompt with <|i
 flashqwen bench    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--prompt N] [--gen N] [--ctx N] [--profile]   # prefill and decode speed
 flashqwen validate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf <refdump folder> [--batch]   # logits and per-layer tensors vs llama.cpp
 flashqwen pcheck   Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--prompt N] [--gen N]   # batched prefill vs token-by-token steps
+flashqwen parcheck Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --parallel N [--gen N]   # parallel streams vs single, speed
 flashqwen inspect  Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf                    # metadata, tensors, bytes per token
 flashqwen tokenize Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf prompt.txt
 flashqwen codectest Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf                   # GPU weight decoders vs CPU
@@ -67,7 +69,17 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
 - **Prompt cache.** A request that continues the previous conversation reuses the tokens already processed
   (`usage.prompt_tokens_details.cached_tokens`). After each prompt the server snapshots the recurrent state, so a
   re-rendered earlier answer only costs its own tokens.
-- **Queue.** Requests run one at a time in arrival order (up to 16 admitted).
+- **Queue.** Requests run one at a time in arrival order (up to 16 admitted), or up to N at once with
+  `--parallel N` (below).
+- **Parallel requests.** `--parallel N` (1 to 8) splits the context into N streams of equal size, as InklingEngine
+  does: `--ctx 131072 --parallel 2` gives each request up to 65,536 tokens. Each stream has its own recurrent state
+  and prompt cache; a request goes to the free stream whose cache covers most of its prompt (else the one used
+  least recently), so a conversation keeps finding its cache. The requests decoding share one batched pass per
+  token, which reads the weights and experts once for all of them: ~230 tok/s in total with 2 requests, ~350 with
+  4, ~480 with 8 (a request decoding alone runs the regular single-stream step, ~170 tok/s). A new request's prompt
+  is prefilled between two decode steps, so the others pause for it. MTP drafts are off with `--parallel`
+  (`--draft-n` must be 0). `--ctx auto` leaves room for every stream's state: 102K tokens a stream with 2, 46K
+  with 4, 18K with 8 (q8 KV cache).
 - **Images.** With `--mmproj mmproj-BF16.gguf`, user messages take image parts (`image_url`, or `input_image`) as
   base64 `data:` URLs in PNG, JPEG, WebP, GIF or BMP; remote URLs are refused, so the server never fetches anything.
   An image is resized to between 8 and 2,116 tokens of 32x32 pixels (`--image-min-tokens`, `--image-max-tokens`),
@@ -85,8 +97,6 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
   size and read time.
 
 `flashqwen render <request.json>` prints the prompt the server would render for a chat request body.
-
-Not yet: parallel streams.
 
 ## How it is fast
 

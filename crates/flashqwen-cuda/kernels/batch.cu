@@ -294,9 +294,9 @@ FQ_EXTERN void __launch_bounds__(128) fq_l2norm_qk_b(float* __restrict__ conv, i
 // threads, the block's 128 x 32 slice of the state in registers throughout. conv [T][ldc], ba [T][ldba] =
 // [beta (nv) | alpha (nv)], o [T][nv 128]. Two barriers per token: q / k of the next token are staged in the other
 // half of the double buffers before the first.
-FQ_EXTERN void __launch_bounds__(128) fq_deltanet_seq(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
-                                                      const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
-                                                      float* __restrict__ o, int nk, int nv, int T, float* __restrict__ slots, int ns) {
+__device__ __forceinline__ void deltanet_run(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
+                                             const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
+                                             float* __restrict__ o, int nk, int nv, int T, float* __restrict__ slots, int ns) {
     constexpr int DH = 128;
     const int h = blockIdx.x, kh = h % nk, t = threadIdx.x, lane = t & 31, w = t >> 5, j = 32 * blockIdx.y + lane;
     __shared__ float qs[2][DH], ks[2][DH], red[2][4][32], red2[2][4][32];
@@ -347,6 +347,12 @@ FQ_EXTERN void __launch_bounds__(128) fq_deltanet_seq(const float* __restrict__ 
     for (int i = 0; i < 32; ++i) Sh[i * DH] = s[i];
 }
 
+FQ_EXTERN void __launch_bounds__(128) fq_deltanet_seq(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
+                                                      const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
+                                                      float* __restrict__ o, int nk, int nv, int T, float* __restrict__ slots, int ns) {
+    deltanet_run(conv, ldc, ba, ldba, dt_bias, ssm_a, S, o, nk, nv, T, slots, ns);
+}
+
 // fq_dn_out_q8 over T tokens: grid (nv, T), 128 threads. o [T][nv 128], z rows ldz apart; q8_1 out [T][nv 128].
 FQ_EXTERN void __launch_bounds__(128) fq_dn_out_q8_b(const float* __restrict__ o, const float* __restrict__ z, int ldz, const float* __restrict__ norm_w,
                                                      int8_t* __restrict__ xq, float* __restrict__ xd, float eps) {
@@ -377,11 +383,13 @@ __device__ __forceinline__ float b_rope_at(const float* t, int i, int cell, int 
 
 // fq_attn_prep over T tokens: grid (n_head + n_kv, T), hd threads; token y at position *posp + y. qg [T][n_head 2
 // hd], kin / vin [T][n_kv hd], qo [T][n_head hd].
-FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
-                              const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
-                              const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+// (token y: rotated at position pos, stored at cell `cell`)
+__device__ __forceinline__ void attn_prep_row(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin,
+                                              const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc,
+                                              void* __restrict__ vc, int kf, int vf, int y, int pos, int cell, int n_head, int n_kv, int hd, int n_rot,
+                                              const float* __restrict__ freq, float eps) {
     extern __shared__ float tb[];
-    const int b = blockIdx.x, y = blockIdx.y, i = threadIdx.x, pos = *posp + y;
+    const int b = blockIdx.x, i = threadIdx.x;
     const bool isq = b < n_head;
     const int kvh = b - n_head;
     const float x = isq ? qg[((size_t)y * n_head + b) * 2 * hd + i] : kin[((size_t)y * n_kv + kvh) * hd + i];
@@ -392,10 +400,17 @@ FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restr
     if (isq) {
         qo[((size_t)y * n_head + b) * hd + i] = r;
     } else {
-        const size_t row = (size_t)pos * n_kv + kvh;
+        const size_t row = (size_t)cell * n_kv + kvh;
         kv_store(kc, kf, row, i, r);
         kv_store(vc, vf, row, i, vin[((size_t)y * n_kv + kvh) * hd + i]);
     }
+}
+
+FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
+                              const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
+                              const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+    const int pos = *posp + blockIdx.y;
+    attn_prep_row(qg, kin, vin, qn, kn, qo, kc, vc, kf, vf, blockIdx.y, pos, pos, n_head, n_kv, hd, n_rot, freq, eps);
 }
 
 // fq_norm_rope over T tokens: grid (heads, T), hd threads; x / y [T][heads][hd]

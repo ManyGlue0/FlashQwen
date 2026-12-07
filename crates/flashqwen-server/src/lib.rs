@@ -264,7 +264,7 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
     // web page then cannot reach the server through a DNS name that resolves to 127.0.0.1 (DNS rebinding).
     let local_only = !has_key && loopback && !opts.insecure_no_auth;
     let (jobs_tx, jobs_rx) = std::sync::mpsc::sync_channel::<Job>(MAX_PENDING);
-    type Ready = (usize, Arc<Tokenizer>, Defaults, Option<VisionParams>, u32);
+    type Ready = (usize, Arc<Tokenizer>, Defaults, Option<VisionParams>, u32, usize);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Ready>>();
     let mmproj = opts.mmproj.clone().map(|p| (p, opts.image_min_tokens, opts.image_max_tokens));
     let model_path = model.to_string();
@@ -280,7 +280,7 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
         });
         match ready {
             Ok((mut eng, tok, sp, defaults)) => {
-                let _ = ready_tx.send(Ok((eng.max_ctx, tok.clone(), defaults, eng.vision.as_ref().map(|v| v.p.clone()), eng.image_token())));
+                let _ = ready_tx.send(Ok((eng.max_ctx, tok.clone(), defaults, eng.vision.as_ref().map(|v| v.p.clone()), eng.image_token(), eng.n_streams)));
                 worker(&mut eng, &tok, sp, jobs_rx, log);
             }
             Err(e) => {
@@ -288,7 +288,7 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
             }
         }
     })?;
-    let (n_ctx, tok, defaults, vision, image_token) = ready_rx.recv().context("GPU worker died")??;
+    let (n_ctx, tok, defaults, vision, image_token, n_streams) = ready_rx.recv().context("GPU worker died")??;
     let state = Arc::new(AppState {
         tok,
         jobs: jobs_tx,
@@ -320,8 +320,9 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
         let addr = format!("{}:{}", opts.host, opts.port);
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
         println!(
-            "FlashQwen serving {} on http://{addr} (context {n_ctx}{}) - OpenAI API at /v1 | sampling defaults: temperature {}, top_p {}, top_k {}, min_p {}",
+            "FlashQwen serving {} on http://{addr} (context {n_ctx}{}{}) - OpenAI API at /v1 | sampling defaults: temperature {}, top_p {}, top_k {}, min_p {}",
             opts.model_id,
+            if n_streams > 1 { format!(" per request, {n_streams} at once") } else { String::new() },
             if opts.mmproj.is_some() { ", images" } else { "" },
             defaults.temperature,
             defaults.top_p,
@@ -337,8 +338,11 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
     })
 }
 
-/// GPU worker: one job at a time.
+/// GPU worker: one job at a time (with --parallel, `worker_par`).
 fn worker(eng: &mut Engine, tok: &Tokenizer, sp: Specials, jobs: std::sync::mpsc::Receiver<Job>, log: bool) {
+    if eng.n_streams > 1 {
+        return worker_par(eng, tok, sp, jobs, log);
+    }
     let mut guidance: Option<Result<structured::Guidance, String>> = None;
     while let Ok(job) = jobs.recv() {
         if job.tx.is_closed() {
@@ -871,6 +875,159 @@ fn run_job(eng: &mut Engine, tok: &Tokenizer, sp: Specials, mut job: Job, constr
     }
     run.done(eng.spec.take());
     Ok(())
+}
+
+/// A request decoding on a parallel stream.
+struct Active {
+    run: Run,
+    images: Vec<(usize, Prepared)>,
+    /// the current segment's tokens and allowance
+    out: Vec<u32>,
+    remaining: usize,
+}
+
+/// GPU worker with parallel streams: requests are taken into free streams between decode steps (the stream whose
+/// prompt cache covers most of the prompt, else the least recently used one), each prefilled when it arrives; then
+/// one batched step decodes the next token of every active request.
+fn worker_par(eng: &mut Engine, tok: &Tokenizer, sp: Specials, jobs: std::sync::mpsc::Receiver<Job>, log: bool) {
+    let n = eng.n_streams;
+    let mut guidance: Option<Result<structured::Guidance, String>> = None;
+    let mut slots: Vec<Option<Active>> = (0..n).map(|_| None).collect();
+    let mut last_used = vec![0u64; n];
+    let mut clock = 0u64;
+    let mut open = true;
+    loop {
+        // admit queued requests while a stream is free (wait for one when nothing decodes)
+        while open && slots.iter().any(Option::is_none) {
+            let busy = slots.iter().any(Option::is_some);
+            let job = if busy {
+                match jobs.try_recv() {
+                    Ok(j) => j,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        open = false;
+                        break;
+                    }
+                }
+            } else {
+                match jobs.recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                }
+            };
+            if job.tx.is_closed() {
+                continue; // the client went away while queued
+            }
+            let free = (0..n).filter(|&s| slots[s].is_none());
+            let s = free.max_by_key(|&s| (eng.par_reusable(s, &job.prompt), std::cmp::Reverse(last_used[s]))).unwrap();
+            clock += 1;
+            last_used[s] = clock;
+            let tx = job.tx.clone();
+            let Some(constraint) = job_constraint(&mut guidance, tok, &job) else { continue };
+            let mut job = job;
+            let images = std::mem::take(&mut job.images);
+            let started = Run::new(tok, sp, job, constraint, log).and_then(|run| {
+                let mut a = Active { run, images, out: Vec::new(), remaining: 0 };
+                let ok = start_segment(eng, s, &mut a)?;
+                Ok((a, ok))
+            });
+            match started {
+                Ok((a, true)) => slots[s] = Some(a),
+                Ok((a, false)) => a.run.done(Default::default()),
+                Err(e) => fail(&tx, &e, log),
+            }
+        }
+        let rows: Vec<usize> = (0..n).filter(|&s| slots[s].is_some()).collect();
+        if rows.is_empty() {
+            if !open {
+                return;
+            }
+            continue;
+        }
+        let masks: Vec<Option<Vec<u32>>> = rows.iter().map(|&s| slots[s].as_mut().unwrap().run.mask()).collect();
+        match eng.par_step(&rows, &masks) {
+            Ok(toks) => {
+                for (&s, t) in rows.iter().zip(toks) {
+                    let a = slots[s].as_mut().unwrap();
+                    a.out.push(t);
+                    let keep = a.run.on_token(tok, t);
+                    if let Some(e) = a.run.constraint_error.take() {
+                        fail(&a.run.tx, &e, log);
+                        eng.par_end(s);
+                        slots[s] = None;
+                        continue;
+                    }
+                    if keep && a.out.len() < a.remaining && eng.par_room(s) > 0 {
+                        continue;
+                    }
+                    let a = slots[s].take().unwrap();
+                    match end_segment_par(eng, tok, s, a) {
+                        Ok(Some(a)) => slots[s] = Some(a),
+                        Ok(None) => eng.par_end(s),
+                        Err((tx, e)) => {
+                            fail(&tx, &e, log);
+                            eng.par_end(s);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // the step failed: every request decoding fails with it
+                for s in rows {
+                    if let Some(a) = slots[s].take() {
+                        fail(&a.run.tx, &e, log);
+                    }
+                    eng.par_end(s);
+                }
+            }
+        }
+    }
+}
+
+/// Start the next segment of `a` on stream `s` (prefill its prompt from the stream's cache). Returns false when the
+/// request has no room left (the caller finishes it).
+fn start_segment(eng: &mut Engine, s: usize, a: &mut Active) -> Result<bool> {
+    let run = &mut a.run;
+    let remaining = run.remaining(eng.max_ctx);
+    if run.n >= run.max_new || remaining == 0 {
+        run.length_limited = true;
+        return Ok(false);
+    }
+    run.action = ReasoningAction::Continue;
+    eng.set_images(a.images.clone());
+    // the prompt cache's snapshot: after the request's own prompt, where the next turn diverges
+    let cached = eng.par_begin_with(s, &run.prompt, &run.sampling, !run.started)?;
+    run.report_start(cached);
+    a.out.clear();
+    a.remaining = remaining;
+    Ok(true)
+}
+
+/// A segment of `a` ended (as in `run_job`): the request goes on with a new segment (Some) or is finished.
+fn end_segment_par(eng: &mut Engine, tok: &Tokenizer, s: usize, mut a: Active) -> Result<Option<Active>, (mpsc::UnboundedSender<Out>, anyhow::Error)> {
+    let tx = a.run.tx.clone();
+    let out = std::mem::take(&mut a.out);
+    let run = &mut a.run;
+    // the forced `</think>` needs a position
+    let more = if run.action == ReasoningAction::ForceClose && run.prompt.len() + out.len() >= eng.max_ctx {
+        run.n += out.len();
+        run.length_limited = true;
+        false
+    } else {
+        run.end_segment(tok, out, a.remaining).map_err(|e| (tx.clone(), e))?
+    };
+    if more && run.n < run.max_new {
+        return match start_segment(eng, s, &mut a) {
+            Ok(true) => Ok(Some(a)),
+            Ok(false) => {
+                a.run.done(Default::default());
+                Ok(None)
+            }
+            Err(e) => Err((tx, e)),
+        };
+    }
+    a.run.done(Default::default());
+    Ok(None)
 }
 
 /// The structured-output constraint of a job. None when the job failed (the error was sent).

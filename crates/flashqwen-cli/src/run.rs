@@ -726,3 +726,138 @@ fn visioncheck_text(args: &[String], model: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// `parcheck <model> --parallel N [--gen G] [--ctx C]`: checks and speed of parallel streams. (1) One stream decodes
+/// G greedy tokens through the parallel pass, then again through the single-stream short pass (the row-table kernels
+/// must give the same logits bit for bit). (2) Those logits against single steps fed the same tokens, beside the
+/// batched prefill's (the engine's own batched-vs-step difference). (3) N different prompts decoded together and each
+/// alone: the same tokens. (4) Decode speed of the single step, one parallel row and N rows.
+pub fn parcheck(args: &[String]) -> Result<()> {
+    let gen_n: usize = args.iter().position(|a| a == "--gen").and_then(|i| args.get(i + 1)).map_or(Ok(128), |v| v.parse()).context("--gen")?;
+    let mut eng = Engine::load(&args[1], ctx_arg(args, 0)?)?;
+    let n = eng.n_streams;
+    ensure!(n > 1, "parcheck needs --parallel 2 or more");
+    // one row through the row-table kernels (not the single step par_step otherwise takes for one stream)
+    eng.par_single_step = false;
+    let tok = Tokenizer::from_gguf(eng.model.meta())?;
+    let topics = [
+        "the history of the printing press", "how a refrigerator works", "the rules of chess", "why the sky is blue",
+        "the life cycle of a star", "how vaccines train the immune system", "the causes of the French Revolution", "how compilers optimize loops",
+    ];
+    let prompts: Vec<Vec<u32>> = (0..n)
+        .map(|i| tok.encode(&format!("<|im_start|>user\nExplain {} in detail.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", topics[i % topics.len()]), true))
+        .collect::<Result<_>>()?;
+    let g = Sampling::greedy();
+    let kl = |p: &[f32], q: &[f32]| -> (f64, bool) {
+        let lse = |x: &[f32]| {
+            let m = x.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln()
+        };
+        let (lp, lq) = (lse(p), lse(q));
+        let k = p.iter().zip(q).map(|(&a, &b)| (a as f64 - lp).exp() * ((a as f64 - lp) - (b as f64 - lq))).sum::<f64>();
+        let am = |x: &[f32]| x.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        (k, am(p) == am(q))
+    };
+    let stats = |pairs: &mut dyn Iterator<Item = (f64, bool)>| {
+        let (mut s, mut w, mut a, mut c) = (0.0, 0.0f64, 0, 0);
+        for (d, eq) in pairs {
+            s += d;
+            w = w.max(d);
+            a += usize::from(eq);
+            c += 1;
+        }
+        format!("KL mean {:.2e} max {w:.2e}, argmax agreement {a}/{c}", s / c as f64)
+    };
+    // (1) the parallel pass against the single-stream short pass, one row on stream 0
+    let p = &prompts[0];
+    let mut ys = Vec::new();
+    let mut runs = Vec::new();
+    for reference in [false, true] {
+        eng.par_reference = reference;
+        eng.select_stream(0)?;
+        eng.reset()?;
+        eng.par_begin(0, p, &g)?;
+        let mut lg = Vec::new();
+        for k in 0..gen_n {
+            let t = eng.par_step(&[0], &[None])?[0];
+            if !reference {
+                ys.push(t);
+            } else if t != ys[k] {
+                println!("  (the short pass picks another token at {k})");
+            }
+            lg.push(eng.par_logits(0)?);
+        }
+        runs.push(lg);
+    }
+    eng.par_reference = false;
+    let exact = runs[0] == runs[1];
+    println!("parallel pass vs the single-stream short pass ({gen_n} tokens): {}", if exact { "identical logits".to_string() } else { stats(&mut runs[0].iter().zip(&runs[1]).map(|(a, b)| kl(a, b))) });
+    // (2) against single steps fed the same tokens, and the batched prefill's logits for comparison
+    eng.reset()?;
+    eng.begin(p, false)?;
+    let mut slg = vec![eng.logits()?];
+    for &t in &ys[..gen_n - 1] {
+        slg.push(eng.step(t)?);
+    }
+    println!("  vs single steps on the same tokens: {}", stats(&mut slg.iter().zip(&runs[0]).map(|(a, b)| kl(a, b))));
+    let mut all = p.clone();
+    all.extend(&ys[..gen_n - 1]);
+    eng.reset()?;
+    eng.begin(&all[..p.len() - 1], false)?;
+    let pl = eng.prefill_logits(&all[p.len() - 1..])?;
+    let nv = slg[0].len();
+    println!("  (the batched prefill vs single steps: {})", stats(&mut slg.iter().enumerate().map(|(k, a)| kl(a, &pl[k * nv..(k + 1) * nv]))));
+    // (3) each prompt alone (one row; and timing the single step), then all together
+    let mut alone = Vec::new();
+    let (mut t_single, mut t_alone) = (0.0, 0.0);
+    for (i, p) in prompts.iter().enumerate() {
+        eng.select_stream(i)?;
+        eng.reset()?;
+        eng.begin(p, false)?;
+        let t0 = Instant::now();
+        eng.generate(p, gen_n, &g, false, &mut |_| true, None)?;
+        t_single += t0.elapsed().as_secs_f64();
+        eng.par_begin(i, p, &g)?;
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        for _ in 0..gen_n {
+            out.push(eng.par_step(&[i], &[None])?[0]);
+        }
+        t_alone += t0.elapsed().as_secs_f64();
+        alone.push(out);
+    }
+    for (i, p) in prompts.iter().enumerate() {
+        eng.par_begin(i, p, &g)?;
+    }
+    let rows: Vec<usize> = (0..n).collect();
+    let none: Vec<Option<Vec<u32>>> = vec![None; n];
+    let mut batched = vec![Vec::new(); n];
+    let t0 = Instant::now();
+    for _ in 0..gen_n {
+        for (i, t) in eng.par_step(&rows, &none)?.into_iter().enumerate() {
+            batched[i].push(t);
+        }
+    }
+    let t_batch = t0.elapsed().as_secs_f64();
+    // and one stream through par_step as serve runs it (the single step)
+    eng.par_single_step = true;
+    eng.par_begin(0, &prompts[0], &g)?;
+    let mut via_step = Vec::new();
+    for _ in 0..gen_n {
+        via_step.push(eng.par_step(&[0], &[None])?[0]);
+    }
+    let same = (0..n).filter(|&i| batched[i] == alone[i]).count();
+    let first = via_step.iter().zip(&alone[0]).position(|(a, b)| a != b).map_or("the same".to_string(), |k| format!("the same up to {k}"));
+    println!("one stream through par_step's single step vs the parallel pass: {first} of {gen_n} tokens");
+    let diverge: Vec<String> = (0..n).filter(|&i| batched[i] != alone[i]).map(|i| format!("{i} from {}", batched[i].iter().zip(&alone[i]).position(|(a, b)| a != b).unwrap())).collect();
+    println!("{n} prompts decoded together vs each alone: {same}/{n} streams give the same {gen_n} tokens{}", if diverge.is_empty() { String::new() } else { format!(" (stream {})", diverge.join(", ")) });
+    let tot = (n * gen_n) as f64;
+    println!(
+        "decode: single step {:.1} tok/s | parallel pass, one row {:.1} tok/s | {n} rows {:.1} tok/s in total ({:.1} per stream)",
+        tot / t_single,
+        tot / t_alone,
+        tot / t_batch,
+        gen_n as f64 / t_batch
+    );
+    Ok(())
+}

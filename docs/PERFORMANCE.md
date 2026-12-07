@@ -59,6 +59,34 @@ A verify pass of 3 tokens takes about 9.5 ms against 5.85 ms for a single step. 
 The head's weights take 0.6 GB: with `--ctx auto` the context goes from ~213K to ~152K tokens. `--draft-n 0`
 leaves it unloaded.
 
+## Parallel streams
+
+`--parallel N` decodes the next token of up to N sequences in one batched pass: the weights and the experts the
+rows route to are read once for all of them, while each row's DeltaNet state, conv history, KV cache cells and
+attention are its own stream's (a row table of stream and position per row). `flashqwen parcheck <model>
+--parallel N --gen 128`:
+
+| streams decoding | total | per stream |
+|--:|--:|--:|
+| 1 (single-stream step) | 170–180 tok/s | 170–180 tok/s |
+| 1 (parallel pass, one row) | 139 tok/s | 139 tok/s |
+| 2 | 228 tok/s | 114 tok/s |
+| 4 | 358 tok/s | 89 tok/s |
+| 5 | 408 tok/s | 82 tok/s |
+| 8 | 483 tok/s | 60 tok/s |
+
+Through `serve` with `--parallel 4`, 400-token greedy answers to 1, 2 and 4 concurrent requests: 173, 230 and 348
+tok/s in total. A lone request takes the single-stream step (it is faster than a pass of one row).
+
+`--ctx auto` with streams (q8 KV, no mmproj): 213K tokens with 1, 102K x 2, 46K x 4, 18K x 8. Each stream adds its
+recurrent state and the prompt cache's snapshot of it, taken from the KV cache's room.
+
+Numerics: a stream's tokens are the same decoded alone or beside 7 others (a row's sums never depend on the other
+rows; the hyper-connection mix picks its threads per row from the shape alone for this). The parallel pass gives
+the same logits bit for bit as the single-stream short pass; against the single-token step it differs as the
+batched prefill does (KL mean 2.6e-2 over 128 tokens, against 2.5e-2 for the prefill), so greedy text from a
+request may change after a few dozen tokens depending on whether it decoded alone or with others.
+
 ## Images (vision encoder)
 
 The mmproj is Qwen3-VL's vision transformer: 27 blocks of width 1,152 over 16x16 patches, with a 2x2 merger to the

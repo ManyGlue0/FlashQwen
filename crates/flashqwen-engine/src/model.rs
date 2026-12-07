@@ -15,6 +15,7 @@ use crate::ops::{self, Mat, Q8};
 
 pub mod generate;
 mod mtp;
+mod par;
 mod prefill;
 
 pub use generate::Sampling;
@@ -86,6 +87,11 @@ pub fn draft_n() -> usize {
     std::env::var("FLASHQWEN_DRAFT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(4)
 }
 
+/// Parallel streams (FLASHQWEN_PARALLEL, 1 to par::MAX_STREAMS; default 1): the context is divided between them.
+pub fn n_streams_env() -> usize {
+    std::env::var("FLASHQWEN_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, par::MAX_STREAMS)
+}
+
 struct Layer {
     hc_attn: Hc,
     hc_ffn: Hc,
@@ -99,6 +105,43 @@ enum LayerState {
     Delta { conv: DevBuf, s: DevBuf },
     /// K and V per cell, the indexer's raw key per cell and pooled key per complete block
     Attn { k: DevBuf, v: DevBuf, kraw: DevBuf, kpool: DevBuf },
+}
+
+impl LayerState {
+    /// Every buffer, for the per-stream views.
+    fn map(&self, f: impl Fn(&DevBuf) -> DevBuf) -> LayerState {
+        match self {
+            LayerState::Delta { conv, s } => LayerState::Delta { conv: f(conv), s: f(s) },
+            LayerState::Attn { k, v, kraw, kpool } => LayerState::Attn { k: f(k), v: f(v), kraw: f(kraw), kpool: f(kpool) },
+        }
+    }
+}
+
+/// The per-stream device memory of every stream (N equal slices per buffer, stream s the s-th): the layer states and
+/// KV caches, the engram conv state, and the rope table (frequencies, M-RoPE header and image positions).
+struct StreamMem {
+    states: Vec<LayerState>,
+    ple: Option<DevBuf>,
+    rope: DevBuf,
+}
+
+impl StreamMem {
+    /// Stream s's slices (of n).
+    fn view(&self, n: usize, s: usize) -> (Vec<LayerState>, Option<DevBuf>, DevBuf) {
+        let v = |b: &DevBuf| {
+            let per = b.bytes / n;
+            b.view(s * per, per)
+        };
+        (self.states.iter().map(|st| st.map(v)).collect(), self.ple.as_ref().map(v), v(&self.rope))
+    }
+}
+
+/// What a stream that is not selected keeps on the host (the selected one's are the engine's own fields).
+#[derive(Default)]
+struct Parked {
+    tokens: Vec<u32>,
+    imgs: Vec<ImgSpan>,
+    snap: Option<generate::Snapshot>,
 }
 
 /// Device scratch for one decode step.
@@ -262,6 +305,20 @@ pub struct Engine {
     inject: RefCell<Vec<(usize, usize, DevBuf)>>,
     /// (checks) rows to inject instead of encoding the next prompt's images (the first image's)
     pub image_rows_override: Option<Vec<f32>>,
+    /// parallel streams (--parallel; 1 without), each with max_ctx positions
+    pub n_streams: usize,
+    /// the stream the single-sequence calls (begin, prefill, generate) work on: `states`, `ple_state`, `rope_freq`
+    /// are views of its slices of `mem`, and `tokens`, `imgs`, `snap` its own
+    stream: usize,
+    mem: StreamMem,
+    parked: Vec<Parked>,
+    /// the decode passes of parallel streams (par.rs)
+    par: par::Par,
+    /// (checks) a parallel step of one row on the selected stream runs the single-stream short pass instead of the
+    /// row-table kernels (they must agree exactly)
+    pub par_reference: bool,
+    /// a parallel step of one row runs the single-sequence step on that stream (off for checks of the row kernels)
+    pub par_single_step: bool,
 }
 
 /// An image in the cache: cells start.. (nx x ny merged tokens in raster order) and the hash of its pixels (equal
@@ -439,11 +496,27 @@ const AUTO_CTX_RESERVE: usize = 5 << 28;
 /// More with the image encoder: its output rows stay through the prefill, beside the chunk scratch.
 const AUTO_CTX_RESERVE_VISION: usize = 128 << 20;
 
+/// Device bytes of one stream's state besides its share of the context: the DeltaNet states and convs, the indexer
+/// key rings and the engram conv. A parallel stream takes this twice (its state and its prompt cache snapshot).
+fn stream_state_bytes(cfg: &Config) -> usize {
+    let layers = (0..cfg.n_layer)
+        .map(|l| {
+            if cfg.is_recurrent[l] {
+                (cfg.ssm_conv - 1) * cfg.ssm_conv_dim() + cfg.ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim
+            } else {
+                cfg.idx_block * cfg.idx_head_dim
+            }
+        })
+        .sum::<usize>();
+    let ple = cfg.ple.as_ref().map_or(0, |p| (p.conv_kernel - 1) * p.ngram * cfg.hc_dim());
+    4 * (layers + ple)
+}
+
 /// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
-fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), vision: bool) -> Result<usize> {
-    let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 };
+fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), vision: bool, extra: usize, streams: usize) -> Result<usize> {
+    let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + extra;
     let room = gpu.free_vram()?.saturating_sub(reserve);
-    let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length) / 4096 * 4096;
+    let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length * streams) / 4096 * 4096;
     ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + reserve) >> 20);
     Ok(n)
 }
@@ -537,7 +610,7 @@ impl Engine {
         let model = Model::open(path)?;
         let n_vocab = model.require("token_embd.weight")?.dims[1] as usize;
         let cfg = Config::from_gguf(model.meta())?.with_vocab(n_vocab);
-        ensure!(max_ctx <= cfg.context_length, "--ctx {max_ctx} is above the model's context length {}", cfg.context_length);
+        ensure!(max_ctx <= cfg.context_length * n_streams_env(), "--ctx {max_ctx} is above the model's context length {} (per stream)", cfg.context_length);
         ensure!(cfg.idx_head_dim <= 1024 && cfg.idx_top_k / cfg.idx_block >= 1, "unsupported indexer shape");
         ensure!(cfg.ssm_head_dim == 128, "DeltaNet head size {} (the kernels take 128)", cfg.ssm_head_dim);
         ensure!(cfg.head_dim == 256, "attention head size {} (the kernels take 256)", cfg.head_dim);
@@ -604,27 +677,33 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             }
             None => None,
         };
-        let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vision.is_some())? } else { max_ctx };
+        // parallel streams: the context (given or auto) divided between them, each with its own states
+        let n = n_streams_env();
+        ensure!(n == 1 || mtp.is_none(), "speculative decoding (--draft-n) does not combine with --parallel yet: pass --draft-n 0");
+        let total = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vision.is_some(), (n - 1) * 2 * stream_state_bytes(&cfg), n)? } else { max_ctx };
+        // (a multiple of the indexer block per stream: the streams' pooled keys follow each other)
+        let max_ctx = if n == 1 { total } else { total / n / 256 * 256 };
+        ensure!(max_ctx >= 256, "--ctx {total} leaves less than 256 positions per stream for --parallel {n}");
         let mut states = Vec::with_capacity(layers.len());
         for l in 0..layers.len() {
             states.push(if cfg.is_recurrent[l] {
                 LayerState::Delta {
-                    conv: f32buf(&gpu, (cfg.ssm_conv - 1) * cfg.ssm_conv_dim())?,
-                    s: f32buf(&gpu, cfg.ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim)?,
+                    conv: f32buf(&gpu, n * (cfg.ssm_conv - 1) * cfg.ssm_conv_dim())?,
+                    s: f32buf(&gpu, n * cfg.ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim)?,
                 }
             } else {
-                let rows = max_ctx * cfg.n_head_kv;
+                let rows = n * max_ctx * cfg.n_head_kv;
                 LayerState::Attn {
-                    k: gpu.alloc(rows * kv.0.row_bytes()).with_context(|| kv_oom(&cfg, max_ctx, kv))?,
-                    v: gpu.alloc(rows * kv.1.row_bytes()).with_context(|| kv_oom(&cfg, max_ctx, kv))?,
+                    k: gpu.alloc(rows * kv.0.row_bytes()).with_context(|| kv_oom(&cfg, n * max_ctx, kv))?,
+                    v: gpu.alloc(rows * kv.1.row_bytes()).with_context(|| kv_oom(&cfg, n * max_ctx, kv))?,
                     // the raw indexer keys of the block being filled (a ring of idx_block keys)
-                    kraw: f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?,
-                    kpool: f32buf(&gpu, max_ctx.div_ceil(cfg.idx_block) * cfg.idx_head_dim)?,
+                    kraw: f32buf(&gpu, n * cfg.idx_block * cfg.idx_head_dim)?,
+                    kpool: f32buf(&gpu, n * max_ctx.div_ceil(cfg.idx_block) * cfg.idx_head_dim)?,
                 }
             });
         }
-        let ple_state = match &cfg.ple {
-            Some(p) => Some(f32buf(&gpu, (p.conv_kernel - 1) * p.ngram * hcd)?),
+        let ple_mem = match &cfg.ple {
+            Some(p) => Some(f32buf(&gpu, n * (p.conv_kernel - 1) * p.ngram * hcd)?),
             None => None,
         };
         let eu = cfg.n_expert_used;
@@ -687,10 +766,14 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             dlogits: f32buf(&gpu, if mtp.is_some() { n_vocab } else { 1 })?,
             dnext: gpu.alloc(4)?,
         };
-        eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
+        let streams = if n > 1 { format!(" x {n} streams") } else { String::new() };
+        eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens{streams}, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let mut rope = rope_freqs(cfg.rope_base, cfg.n_rot, cfg.rope_sections)?;
         rope.resize(mrope_table_off(cfg.n_rot) + 3 * max_ctx, 0.0);
-        let rope_freq = gpu.upload_f32(&rope)?;
+        let rope_mem = gpu.upload_f32(&rope.repeat(n))?;
+        let mem = StreamMem { states, ple: ple_mem, rope: rope_mem };
+        let (states, ple_state, rope_freq) = mem.view(n, 0);
+        let par = par::Par::new(&gpu, n)?;
         let mtp_h = match &mtp {
             Some(_) => {
                 let b = f32buf(&gpu, (Self::ubatch().max(prefill::VERIFY_MAX) + 1) * hcd)?;
@@ -703,7 +786,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true })
     }
 
     /// Forget the sequence: zero every recurrent state.
