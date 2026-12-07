@@ -89,6 +89,9 @@ pub(super) struct Batch {
     xin: DevBuf,
     /// a speculative verify pass: logits of its tokens (allocated on first use) and the greedy token after each
     vlogits: Option<DevBuf>,
+    /// speculative sampling (verify_sampled), i32: drafts, penalty pair counts, tokens, accepted (VERIFY_MAX each),
+    /// then each row's penalty pairs (2 MAX_PENALIZED)
+    vsamp: Option<DevBuf>,
     vnext: DevBuf,
     /// a short pass (speculative decoding): attention always through the cell selection, whose launches do not
     /// depend on the position, so the pass can be a CUDA graph
@@ -181,6 +184,7 @@ impl Batch {
             logits: None,
             xin: if mtp { b(2 * hcd)? } else { f32buf(gpu, 1)? },
             vlogits: None,
+            vsamp: None,
             vnext: gpu.alloc(VERIFY_MAX * 4)?,
             short: std::cell::Cell::new(false),
             slotting: std::cell::Cell::new(false),
@@ -535,6 +539,82 @@ impl Engine {
         self.enqueue_ms.set(self.enqueue_ms.get() + te.elapsed().as_secs_f64() * 1e3);
         let b = self.batch.as_ref().unwrap();
         Ok(self.gpu.read::<i32>(b.vnext.ptr, toks.len())?.into_iter().map(|v| v as u32).collect())
+    }
+
+    /// The verify pass of `toks` (the next token, then its drafts) under the sampling rules `s`: each draft is
+    /// taken with its probability under them, the first one not taken is replaced by a draw without it, and after
+    /// all of them the next token is drawn. Returns the drafts taken and the token after them.
+    pub(super) fn verify_sampled(&mut self, toks: &[u32], s: &super::generate::Sampling) -> Result<(usize, u32)> {
+        use super::generate::MAX_PENALIZED;
+        let t = toks.len();
+        ensure!(t <= VERIFY_MAX && self.tokens.len() + t <= self.max_ctx, "verify pass too long");
+        self.ensure_batch(t)?;
+        self.ensure_slots(t.saturating_sub(1).max(1))?;
+        self.staged = None;
+        let pos0 = self.tokens.len();
+        self.tokens.extend_from_slice(toks);
+        let te = std::time::Instant::now();
+        self.batch.as_ref().unwrap().slotting.set(true);
+        let r = self.forward_batch_k(pos0, toks, Out::Verify, &mut Vec::new(), true, Some(Kind::Verify));
+        self.batch.as_ref().unwrap().slotting.set(false);
+        r?;
+        self.enqueue_ms.set(self.enqueue_ms.get() + te.elapsed().as_secs_f64() * 1e3);
+        let pld = 2 * MAX_PENALIZED;
+        if self.batch.as_ref().unwrap().vsamp.is_none() {
+            let buf = self.gpu.alloc((4 * VERIFY_MAX + VERIFY_MAX * pld) * 4)?;
+            self.batch.as_mut().unwrap().vsamp = Some(buf);
+        }
+        let b = self.batch.as_ref().unwrap();
+        let vs = b.vsamp.as_ref().unwrap();
+        // row i follows the tokens up to toks[i]; its draft is toks[i + 1]
+        let mut head: Vec<i32> = (0..VERIFY_MAX).map(|i| if i + 1 < t { toks[i + 1] as i32 } else { -1 }).collect();
+        let mut npen = vec![0i32; VERIFY_MAX];
+        if s.penalized() {
+            let w = (s.last_n as usize).min(MAX_PENALIZED);
+            for i in 0..t {
+                let end = pos0 + i + 1;
+                let mut counts: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
+                for &x in &self.tokens[end.saturating_sub(w)..end] {
+                    *counts.entry(x).or_default() += 1;
+                }
+                let pairs: Vec<i32> = counts.iter().flat_map(|(&x, &c)| [x as i32, c]).collect();
+                npen[i] = counts.len() as i32;
+                self.gpu.write(vs.at((4 * VERIFY_MAX + i * pld) * 4), flashqwen_cuda::as_bytes(&pairs))?;
+            }
+        }
+        head.extend(&npen);
+        self.gpu.write(vs.ptr, flashqwen_cuda::as_bytes(&head))?;
+        let lg = b.vlogits.as_ref().unwrap();
+        self.gpu.launch(
+            "fq_sample_rows",
+            (t as u32, 1),
+            1024,
+            &[
+                lg.into(),
+                Arg::I32(self.cfg.n_vocab as i32),
+                Arg::I64(self.cfg.n_vocab as i64),
+                Arg::F32(s.temperature),
+                Arg::F32(s.top_p),
+                Arg::F32(s.min_p),
+                Arg::I32(s.top_k),
+                Arg::I64(s.seed as i64),
+                Arg::I64((pos0 + 1) as i64),
+                Arg::Ptr(vs.at(4 * VERIFY_MAX * 4)),
+                Arg::I32(pld as i32),
+                Arg::Ptr(vs.at(VERIFY_MAX * 4)),
+                Arg::F32(s.repeat_penalty),
+                Arg::F32(s.presence_penalty),
+                Arg::F32(s.frequency_penalty),
+                Arg::I32(s.ban),
+                Arg::Ptr(vs.ptr),
+                Arg::Ptr(vs.at(2 * VERIFY_MAX * 4)),
+                Arg::Ptr(vs.at(3 * VERIFY_MAX * 4)),
+            ],
+        )?;
+        let r = self.gpu.read::<i32>(vs.at(2 * VERIFY_MAX * 4), 2 * VERIFY_MAX)?;
+        let (tok, acc) = r.split_at(VERIFY_MAX);
+        let k = (0..t - 1).take_while(|&i| acc[i] == 1).count();
+        Ok((k, tok[k] as u32))
     }
 
     /// Run `toks` at the next positions for their state only (after a rollback).

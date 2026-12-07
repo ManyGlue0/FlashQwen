@@ -133,6 +133,11 @@ fn main() -> Result<()> {
             args.push(a);
         }
     }
+    // serve and generate draft two tokens a pass with the MTP head unless --draft-n says otherwise (0: off)
+    if matches!(args.first().map(String::as_str), Some("serve" | "generate")) && std::env::var_os("FLASHQWEN_DRAFT_N").is_none() {
+        // SAFETY: single-threaded at this point, before any engine or server thread starts
+        unsafe { std::env::set_var("FLASHQWEN_DRAFT_N", "2") };
+    }
     match args.first().map(String::as_str) {
         Some("smoke") => smoke(),
         Some("vraminfo") => {
@@ -200,9 +205,11 @@ fn main() -> Result<()> {
              \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
              \x20 be in the same folder\n\
              \x20 commands that load the model take --kv K or K:V (KV cache of the sparse attention layers: f16, q8,\n\
-             \x20 q6 or q4; default q8), --k K and --v V (keys / values alone)\n\
-             \x20 planned, accepted but not used yet: --offload auto|off|all|N (MoE layers on the CPU), --draft-n N\n\
-             \x20 (MTP drafts, 0 to 4) and --parallel N (1 to 8 streams)\n\
+             \x20 q6 or q4; default q8), --k K and --v V (keys / values alone), and --draft-n N: tokens the MTP head\n\
+             \x20 drafts per pass for speculative decoding, 0 to 4 (serve and generate default to 2; 0 turns it off and\n\
+             \x20 leaves the head's 0.6 GB to the context)\n\
+             \x20 planned, accepted but not used yet: --offload auto|off|all|N (MoE layers on the CPU) and --parallel N\n\
+             \x20 (1 to 8 streams)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
              \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
              \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | kbench mm [CASE] | --version   (kbench:\n\

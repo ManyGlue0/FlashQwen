@@ -7,9 +7,10 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 > **Status: work in progress.** Single-stream generation is correct (it matches llama.cpp as closely as llama.cpp's
 > own batched and single-token runs match each other) and fast on an RTX 3090 with UD-IQ4_XS: **about 5,000 tok/s
 > of prompt processing** (2,048-token prompt; ~3,750 tok/s at 8,192, ~2,100 at 131,072) and **about 170 tok/s of
-> decoding**, nearly flat with the context (152 tok/s at 128K). Up to ~200K tokens of context fit with the default
-> q8 KV cache, ~320K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an OpenAI-compatible
-> server with tool calls, structured output and prompt caching. Next: MTP speculative decoding and vision. Built in the style of
+> decoding**, nearly flat with the context (152 tok/s at 128K); **~185–205 tok/s with MTP speculative decoding** on
+> English and code (greedy or sampled). Up to ~200K tokens of context fit with the default q8 KV cache (~160K with
+> the MTP head loaded), ~320K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an
+> OpenAI-compatible server with tool calls, structured output and prompt caching. Next: vision. Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
@@ -64,8 +65,11 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
   (`usage.prompt_tokens_details.cached_tokens`). After each prompt the server snapshots the recurrent state, so a
   re-rendered earlier answer only costs its own tokens.
 - **Queue.** Requests run one at a time in arrival order (up to 16 admitted).
-- **Log.** Each finished request prints a line with prompt and cached tokens, prefill and decode speed, and the
-  finish reason; `--silent` turns it off.
+- **Speculative decoding.** The model's MTP head drafts 2 tokens per pass (`--draft-n N`, 0 to 4; 0 turns it off
+  and gives its 0.6 GB back to the context). Sampled requests keep their exact distribution (speculative sampling);
+  structured output decodes without drafts.
+- **Log.** Each finished request prints a line with prompt and cached tokens, prefill and decode speed, the share
+  of drafts accepted, and the finish reason; `--silent` turns it off.
 - **Security.** On 127.0.0.1 (the default) no key is needed, but only requests addressed to localhost are answered,
   which blocks DNS rebinding. Any other `--host` needs `--api-key KEY` (or `FLASHQWEN_API_KEY`), or
   `--insecure-no-auth` to serve without one. CORS is off unless `--cors` is given. Request bodies are limited in
@@ -73,7 +77,7 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
 
 `flashqwen render <request.json>` prints the prompt the server would render for a chat request body.
 
-Not yet: images (the vision projector), parallel streams, MTP speculative decoding.
+Not yet: images (the vision projector), parallel streams.
 
 ## How it is fast
 
@@ -91,6 +95,11 @@ about 5.85 ms (170 tok/s):
   selected blocks, picked by a parallel radix select, so its cost barely grows with the context.
 - The 10.7 GB engram table is read into RAM in the background after load (`FLASHQWEN_NO_WARM=1` leaves it to
   the OS cache), so its 16 random rows per token come from memory, not disk.
+
+With MTP drafts, one batched pass verifies the next token and its drafts (~9.5 ms for 3 tokens): matvec kernels
+over up to 8 token rows, CUDA graphs per pass kind, rollback by copying the recurrent state saved after each token
+instead of re-running, and drafts from the first 64K vocabulary rows while the text keeps to them
+([docs/PERFORMANCE.md](docs/PERFORMANCE.md#speculative-decoding-mtp)).
 
 The prompt runs in chunks of up to 1024 tokens, every projection as a matmul over the chunk:
 

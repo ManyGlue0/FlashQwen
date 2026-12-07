@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use flashqwen_core::{Tokenizer, npy};
-use flashqwen_engine::Engine;
+use flashqwen_engine::{Engine, Sampling};
 
 fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
@@ -41,24 +41,22 @@ pub fn generate(args: &[String]) -> Result<()> {
     let eos = eng.model.meta().u64("tokenizer.ggml.eos_token_id").ok().map(|v| v as u32);
 
     let t0 = Instant::now();
-    let mut next = eng.prefill(&ids)?;
+    eng.begin(&ids, false)?;
     let t_prefill = t0.elapsed().as_secs_f64();
     print!("{prompt}");
     std::io::stdout().flush()?;
     let t1 = Instant::now();
     let mut n = 0;
-    while n < max_new {
-        if Some(next) == eos {
-            break;
+    // greedy, through the speculative loop when drafting (--draft-n)
+    eng.generate(&ids, max_new, &Sampling::greedy(), false, &mut |t| {
+        if Some(t) == eos {
+            return false;
         }
-        print!("{}", String::from_utf8_lossy(&tok.token_bytes(next, true)));
-        std::io::stdout().flush()?;
+        print!("{}", String::from_utf8_lossy(&tok.token_bytes(t, true)));
+        let _ = std::io::stdout().flush();
         n += 1;
-        if n == max_new {
-            break;
-        }
-        next = eng.step_greedy(next)?;
-    }
+        true
+    }, None)?;
     let t_gen = t1.elapsed().as_secs_f64();
     println!();
     eprintln!(
@@ -465,6 +463,32 @@ pub fn mtpcheck(args: &[String]) -> Result<()> {
     };
     ensure!(ids.len() + gen_n + n + 1 <= eng.max_ctx, "--prompt / --gen too large for the context");
     ensure!(eng.has_mtp(), "the model has no MTP head");
+    if let Some(temp) = args.iter().position(|a| a == "--temp").and_then(|i| args.get(i + 1)) {
+        // sampled: the server's default sampling at --temp, speculative against plain, same prompt and seed
+        let s = Sampling { temperature: temp.parse()?, top_p: 0.95, top_k: 20, seed: 1, ..Sampling::greedy() };
+        let run = |eng: &mut Engine, drafts: usize| -> Result<(Vec<u32>, f64)> {
+            eng.reset()?;
+            eng.draft_n = drafts;
+            eng.begin(&ids, false)?;
+            let t = Instant::now();
+            let (out, _) = eng.generate(&ids, gen_n, &s, false, &mut |_| true, None)?;
+            Ok((out, t.elapsed().as_secs_f64()))
+        };
+        eng.spec.take();
+        let (a, t_spec) = run(&mut eng, n)?;
+        let st = eng.spec.take();
+        let (b, t_plain) = run(&mut eng, 0)?;
+        println!(
+            "sampled, T {temp}: speculative ({n} drafts) {:.1} tok/s, {:.2} tokens per pass, {:.1}% of drafts accepted | plain {:.1} tok/s | speed-up {:.2}x",
+            a.len() as f64 / t_spec,
+            a.len() as f64 / st.passes.max(1) as f64,
+            100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
+            b.len() as f64 / t_plain,
+            (a.len() as f64 / t_spec) / (b.len() as f64 / t_plain)
+        );
+        println!("  speculative: {}", tok.decode(&a[..a.len().min(40)], false).replace('\n', " "));
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--spec") {
         // speculative greedy decoding against plain greedy steps, same prompt (batched prefill both times)
         let first = eng.prefill(&ids)?;

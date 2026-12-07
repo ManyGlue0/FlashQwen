@@ -19,10 +19,45 @@ token attends to only 8,192 selected cells; what grows is the indexer's scoring 
 block and layer) and the selection of the top 2,048 (a radix select in one 1024-thread block). Prefill slows
 because every chunk scores and selects for each of its tokens.
 
-Through `serve`, sampled decoding (temperature, top-k/top-p/min-p, penalties) runs at 154 to 165 tok/s on a short
-prompt: the sampler is one GPU kernel after the step (penalties, a candidate cut, a bitonic sort of up to 1,024
+Through `serve` without drafts (`--draft-n 0`), sampled decoding (temperature, top-k/top-p/min-p, penalties) runs at
+154 to 165 tok/s on a short prompt: the sampler is one GPU kernel after the step (penalties, a candidate cut, a bitonic sort of up to 1,024
 candidates, the draw), and only the token comes back. Sampling on the CPU from the logits read back
 (`FLASHQWEN_CPU_SAMPLING=1`, and always with structured output) gives 125 to 131 tok/s.
+
+## Speculative decoding (MTP)
+
+The MTP head drafts tokens (`--draft-n N`, default 2 for `serve` and `generate`); one batched pass of the trunk
+runs the next token with its drafts and keeps the drafts it agrees with. `flashqwen mtpcheck <model> --spec
+--text T` measures greedy decoding; `--temp T` measures sampled decoding at the server's defaults (top_p 0.95,
+top_k 20) against plain sampling. Chat prompts (thinking on), 800 to 1,200 tokens:
+
+| decoding | prompt | 1 draft | 2 drafts | 3 drafts | plain |
+|---|---|--:|--:|--:|--:|
+| greedy | English | 178 tok/s (1.84 tokens/pass) | 200 tok/s (2.33) | — | 170–178 tok/s |
+| greedy | Rust code | — | 205 tok/s (2.39) | — | 178 tok/s |
+| greedy | Chinese | 179 tok/s (1.77) | 177 tok/s (2.15) | 158 tok/s (2.19) | 178 tok/s |
+| sampled, T 1 | English | 172 tok/s (1.78) | 183 tok/s (2.35) | 172 tok/s (2.37) | 166 tok/s |
+| sampled, T 0.6 | English | — | 176 tok/s (2.27) | — | 166 tok/s |
+
+Through `serve` (defaults, 2 drafts) a 1,200-token answer decodes at 170 to 176 tok/s, where plain sampling gave
+154 to 165. Sampled drafts are taken with their probability under the request's sampling rules and the first one
+refused is replaced by a draw without it, so the output follows the same distribution as plain sampling (checked
+by `selftest`).
+
+A verify pass of 3 tokens takes about 9.5 ms against 5.85 ms for a single step. What makes it cheap:
+
+- The pass and the head's draft passes run as CUDA graphs per kind and token count; the matvec kernels take up to
+  8 token rows (each weight row read once for all of them); the hyper-connection mixes run the step's three fused
+  kernels with a token grid dimension.
+- Rollback without a re-run: the verify pass writes the recurrent state (DeltaNet state and convs, the PLE conv,
+  the indexer key ring) after each of its first tokens to slots, and a rejected draft copies the slot back (one
+  graph of copies, ~0.1 ms).
+- The engram rows of the next pass's tokens are gathered on the CPU while the GPU drafts.
+- The drafts choose from the first 65,536 vocabulary rows while under 3% of the recent tokens fall outside them
+  (English, code: 0.8 ms less per pass), from all 248K otherwise (Chinese).
+
+The head's weights take 0.6 GB: with `--ctx auto` the context goes from ~213K to ~160K tokens. `--draft-n 0`
+leaves it unloaded.
 
 ## KV cache formats
 

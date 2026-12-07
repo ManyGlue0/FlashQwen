@@ -175,6 +175,40 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
             }
             check(&format!("sampler: {name}"), err, 0.035);
         }
+        // speculative sampling (fq_sample_rows): a draft taken with its probability, else a draw without it, must
+        // leave the distribution as it is; rows share the logits (ld 0) and differ in the seed counter
+        let rows = 20000usize;
+        for (name, sm) in &cases[2..] {
+            let want = distribution(&mut logits.clone(), sm, &hist, None);
+            let bl = up(&logits)?;
+            for (dn, draft) in [("likely", want[0].0), ("unlikely", want[want.len() / 2].0), ("outside", top[n / 2])] {
+                let pd = want.iter().find(|w| w.0 == draft).map_or(0.0, |w| w.1);
+                let (bd, bz) = (gpu.upload(as_bytes(&vec![draft as i32; rows]))?, gpu.upload(as_bytes(&vec![0i32; rows]))?);
+                let (bo, ba) = (gpu.alloc(rows * 4)?, gpu.alloc(rows * 4)?);
+                gpu.launch("fq_sample_rows", (rows as u32, 1), 1024, &[
+                    (&bl).into(), Arg::I32(n as i32), Arg::I64(0), Arg::F32(sm.temperature), Arg::F32(sm.top_p), Arg::F32(sm.min_p), Arg::I32(sm.top_k),
+                    Arg::I64(7), Arg::I64(1000), (&bz).into(), Arg::I32(0), (&bz).into(), Arg::F32(1.0), Arg::F32(0.0), Arg::F32(0.0), Arg::I32(-1),
+                    (&bd).into(), (&bo).into(), (&ba).into(),
+                ])?;
+                let (toks, acc) = (gpu.read::<i32>(bo.ptr, rows)?, gpu.read::<i32>(ba.ptr, rows)?);
+                let mut freq: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+                for &t in &toks {
+                    *freq.entry(t as u32).or_default() += 1;
+                }
+                let mut err = 0f64;
+                for &(t, p) in &want {
+                    err = err.max((freq.get(&t).copied().unwrap_or(0) as f64 / rows as f64 - p).abs());
+                }
+                for (&t, &c) in &freq {
+                    if !want.iter().any(|&(w, _)| w == t) {
+                        err = err.max(c as f64 / rows as f64);
+                    }
+                }
+                let taken = acc.iter().filter(|&&a| a == 1).count() as f64 / rows as f64;
+                let consistent = toks.iter().zip(&acc).all(|(&t, &a)| (a == 1) == (t as u32 == draft));
+                check(&format!("spec sampler: {name}, {dn}"), err.max((taken - pd).abs()) + if consistent { 0.0 } else { 1.0 }, 0.02);
+            }
+        }
     }
 
     // ---- dilated causal conv

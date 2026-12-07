@@ -41,12 +41,12 @@ impl Sampling {
         Self { temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, last_n: 0, ban: -1 }
     }
 
-    pub(crate) fn penalized(&self) -> bool {
+    pub fn penalized(&self) -> bool {
         self.last_n > 0 && (self.repeat_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0)
     }
 
     /// Plain argmax: the GPU computes it with the logits, nothing is read back.
-    fn is_greedy(&self) -> bool {
+    pub fn is_greedy(&self) -> bool {
         self.temperature <= 0.0 && !self.penalized() && self.ban < 0
     }
 }
@@ -372,8 +372,8 @@ impl Engine {
         } else {
             pick(self, None)?
         };
-        if greedy && self.spec_ok() {
-            self.spec_greedy(next, max_new, &mut out, on_token)?;
+        if (greedy || on_gpu) && self.spec_ok() {
+            self.spec_greedy(next, max_new, if greedy { None } else { Some(s) }, &mut out, on_token)?;
             return Ok((out, reused));
         }
         loop {

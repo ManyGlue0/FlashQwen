@@ -468,9 +468,12 @@ __device__ __forceinline__ unsigned long long splitmix(unsigned long long x) {
 }
 }  // namespace smp
 
-FQ_EXTERN void __launch_bounds__(1024) fq_sample(float* __restrict__ x, int n, float T, float top_p, float min_p, int top_k, long long seed,
-                                                 long long ctr, const int* __restrict__ pen, int npen, float rp, float pp, float fp, int ban,
-                                                 int* __restrict__ out, int* __restrict__ out2) {
+// With a draft token (>= 0, speculative sampling) it is first accepted with its probability p(draft) under these
+// rules (*acc = 1, the token is the draft), else the token is drawn with the draft left out (*acc = 0): the tokens
+// come out as if sampled directly.
+__device__ __forceinline__ void sample_body(float* __restrict__ x, int n, float T, float top_p, float min_p, int top_k, long long seed,
+                                            long long ctr, const int* __restrict__ pen, int npen, float rp, float pp, float fp, int ban,
+                                            int draft, int* __restrict__ out, int* __restrict__ out2, int* __restrict__ acc) {
     using namespace smp;
     __shared__ float cl[CAP];
     __shared__ int ci[CAP];
@@ -606,13 +609,26 @@ FQ_EXTERN void __launch_bounds__(1024) fq_sample(float* __restrict__ x, int n, f
             for (int i = lane; i < kept; i += 32) wsum += expf((cl[i] - M) / T);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+            // a draft: accepted with its probability, else left out of the draw
+            int skip = -1;
+            bool took = false;
+            if (draft >= 0) {
+                for (int base = 0; base < kept && skip < 0; base += 32) {
+                    const unsigned m = __ballot_sync(0xffffffffu, base + lane < kept && ci[base + lane] == draft);
+                    if (m) skip = base + __ffs(m) - 1;
+                }
+                const float pd = skip >= 0 ? expf((cl[skip] - M) / T) / wsum : 0.0f;
+                const unsigned long long ha = splitmix((unsigned long long)seed ^ splitmix((unsigned long long)ctr + 0xACCE97ull));
+                took = (float)((double)(ha >> 11) * (1.0 / 9007199254740992.0)) < pd;
+                if (!took && skip >= 0) wsum -= expf((cl[skip] - M) / T);
+            }
             const unsigned long long h = splitmix((unsigned long long)seed ^ splitmix((unsigned long long)ctr + 0x51ED27ull));
             const float target = (float)((double)(h >> 11) * (1.0 / 9007199254740992.0)) * wsum;
-            int tok = ci[kept - 1];
+            int tok = ci[kept - 1] == draft && kept > 1 ? ci[kept - 2] : ci[kept - 1];
             float run = 0.0f;
-            for (int base = 0; base < kept; base += 32) {
+            for (int base = 0; base < kept && !took; base += 32) {
                 const int i = base + lane;
-                float e = i < kept ? expf((cl[i] - M) / T) : 0.0f;
+                float e = i < kept && i != skip ? expf((cl[i] - M) / T) : 0.0f;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
                     const float t = __shfl_up_sync(0xffffffffu, e, o);
@@ -625,14 +641,36 @@ FQ_EXTERN void __launch_bounds__(1024) fq_sample(float* __restrict__ x, int n, f
                 }
                 run += __shfl_sync(0xffffffffu, e, 31);
             }
-            if (lane == 0) s_tok = tok;
+            if (lane == 0) {
+                s_tok = took ? draft : tok;
+                if (acc) *acc = took;
+            }
         }
         __syncthreads();
+    } else if (tid == 0 && acc) {
+        *acc = draft == s_tok;
     }
     if (tid == 0) {
         out[0] = s_tok;
         if (out2) out2[0] = s_tok;
     }
+}
+
+FQ_EXTERN void __launch_bounds__(1024) fq_sample(float* __restrict__ x, int n, float T, float top_p, float min_p, int top_k, long long seed,
+                                                 long long ctr, const int* __restrict__ pen, int npen, float rp, float pp, float fp, int ban,
+                                                 int* __restrict__ out, int* __restrict__ out2) {
+    sample_body(x, n, T, top_p, min_p, top_k, seed, ctr, pen, npen, rp, pp, fp, ban, -1, out, out2, nullptr);
+}
+
+// Speculative sampling over the rows of a verify pass, a block per row r: logits x + r ld, the seed counter ctr + r,
+// penalty pairs pen + r pld (npen[r] of them), draft drafts[r] (-1: none, the row after the last draft); the token
+// to out[r] and whether the draft was taken to acc[r].
+FQ_EXTERN void __launch_bounds__(1024) fq_sample_rows(float* __restrict__ x, int n, long long ld, float T, float top_p, float min_p, int top_k,
+                                                      long long seed, long long ctr, const int* __restrict__ pen, int pld, const int* __restrict__ npen,
+                                                      float rp, float pp, float fp, int ban, const int* __restrict__ drafts, int* __restrict__ out,
+                                                      int* __restrict__ acc) {
+    const int r = blockIdx.x;
+    sample_body(x + r * ld, n, T, top_p, min_p, top_k, seed, ctr + r, pen + (size_t)r * pld, npen[r], rp, pp, fp, ban, drafts[r], out + r, nullptr, acc + r);
 }
 
 // The MTP head's input rows, token b of grid.x: out[b][s] = [rms(e) * enorm ; (rms(H) * hnorm)[s]] for each of the

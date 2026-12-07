@@ -407,6 +407,8 @@ struct RequestLog {
     decode_secs: f64,
     finish: &'static str,
     note: Option<&'static str>,
+    /// speculative decoding: verify passes, drafts, drafts accepted
+    spec: flashqwen_engine::SpecStats,
 }
 
 impl std::fmt::Display for RequestLog {
@@ -424,6 +426,10 @@ impl std::fmt::Display for RequestLog {
         // the first token comes with the prompt; the rate counts the ones after it
         if self.decode_secs > 0.0 && self.output > 1 {
             write!(f, " ({:.1} tok/s)", (self.output - 1) as f64 / self.decode_secs)?;
+        }
+        let sp = &self.spec;
+        if sp.passes > 0 {
+            write!(f, ", {:.0}% of drafts accepted", 100.0 * sp.accepted as f64 / sp.drafted.max(1) as f64)?;
         }
         write!(f, " | {}", self.finish)?;
         if let Some(n) = self.note {
@@ -769,7 +775,7 @@ impl Run {
     }
 
     /// Flush held content and report the finish reason.
-    fn done(mut self) {
+    fn done(mut self, spec: flashqwen_engine::SpecStats) {
         if self.finish.is_none() && !self.held.is_empty() {
             let _ = self.tx.send(Out::Ev(Event::Content(std::mem::take(&mut self.held))));
         }
@@ -794,6 +800,7 @@ impl Run {
                 decode_secs: (end - first).as_secs_f64(),
                 finish: if self.tx.is_closed() { "client went away" } else { finish },
                 note,
+                spec,
             };
             println!("{line}");
         }
@@ -804,6 +811,7 @@ impl Run {
 fn run_job(eng: &mut Engine, tok: &Tokenizer, sp: Specials, job: Job, constraint: Option<structured::Constrained>, log: bool) -> Result<()> {
     let mut run = Run::new(tok, sp, job, constraint, log)?;
     let n_ctx = eng.max_ctx;
+    eng.spec.take();
     while run.n < run.max_new {
         let remaining = run.remaining(n_ctx);
         if remaining == 0 {
@@ -838,7 +846,7 @@ fn run_job(eng: &mut Engine, tok: &Tokenizer, sp: Specials, job: Job, constraint
             break;
         }
     }
-    run.done();
+    run.done(eng.spec.take());
     Ok(())
 }
 

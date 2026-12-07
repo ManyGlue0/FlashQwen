@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 use flashqwen_cuda::Arg;
 
-use super::{AMAX_BLOCKS, Engine, LayerState, Pending, draft_n};
+use super::{AMAX_BLOCKS, Engine, LayerState, Pending};
 
 /// The drafts' vocabulary while the text keeps to it: the first tokens of the vocabulary, the common ones (English,
 /// code). Drafting over all 248K rows costs as much as a fifth of the verify pass; a text that uses tokens past
@@ -89,7 +89,7 @@ impl Engine {
 
     /// Whether generation goes through the speculative loop: the head loaded and the batched path available.
     pub(super) fn spec_ok(&self) -> bool {
-        self.mtp.is_some() && draft_n() > 0 && self.batch_ok()
+        self.mtp.is_some() && self.draft_n > 0 && self.batch_ok()
     }
 
     /// `n` drafts after the head's rows `toks` at positions q0.. (residuals in mtp_h rows 0..): the first from the
@@ -133,8 +133,17 @@ impl Engine {
     /// runs the next token and its drafts through the trunk at once and keeps the drafts the trunk agrees with.
     /// Tokens go to `out` and `on_token` as in `generate`; the processed tokens end with the one before the last
     /// emitted.
-    pub(super) fn spec_greedy(&mut self, first: u32, max_new: usize, out: &mut Vec<u32>, on_token: &mut dyn FnMut(u32) -> bool) -> Result<()> {
-        let n = draft_n();
+    /// With `samp` (not greedy) the drafts are taken by speculative sampling (verify_sampled): the tokens follow the
+    /// sampling rules as if drawn one by one.
+    pub(super) fn spec_greedy(
+        &mut self,
+        first: u32,
+        max_new: usize,
+        samp: Option<&super::generate::Sampling>,
+        out: &mut Vec<u32>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<()> {
+        let n = self.draft_n;
         let hb = self.cfg.hc_dim() * 4;
         out.push(first);
         if !on_token(first) || out.len() >= max_new {
@@ -179,9 +188,15 @@ impl Engine {
                 self.save_state(&mut snap, false)?;
             }
             lap(self, 0)?;
-            let g = self.verify_greedy(&chunk)?;
+            let (k, after) = match samp {
+                None => {
+                    let g = self.verify_greedy(&chunk)?;
+                    let k = d.iter().zip(&g).take_while(|(a, b)| a == b).count();
+                    (k, g[k])
+                }
+                Some(s) => self.verify_sampled(&chunk, s)?,
+            };
             lap(self, 1)?;
-            let k = d.iter().zip(&g).take_while(|(a, b)| a == b).count();
             self.spec.passes += 1;
             self.spec.drafted += d.len() as u64;
             self.spec.accepted += k as u64;
@@ -189,7 +204,7 @@ impl Engine {
             let mut fed = 0;
             let mut stop = false;
             for i in 0..=k {
-                let t = if i < k { d[i] } else { g[k] };
+                let t = if i < k { d[i] } else { after };
                 share = high_share(share, t);
                 out.push(t);
                 fed += 1;
@@ -233,7 +248,7 @@ impl Engine {
                 break;
             }
             self.draft_small.set(share < DRAFT_VOCAB_MISS);
-            x = g[k];
+            x = after;
             let mut rows = d[..k].to_vec();
             rows.push(x);
             d = self.mtp_draft(&rows, pos0 + 1, n)?;
@@ -252,7 +267,7 @@ impl Engine {
     pub fn decode_greedy(&mut self, first: u32, max_new: usize) -> Result<Vec<u32>> {
         let mut out = Vec::new();
         if self.spec_ok() {
-            self.spec_greedy(first, max_new, &mut out, &mut |_| true)?;
+            self.spec_greedy(first, max_new, None, &mut out, &mut |_| true)?;
             return Ok(out);
         }
         let mut next = first;
