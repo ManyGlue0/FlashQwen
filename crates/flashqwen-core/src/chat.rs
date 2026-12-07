@@ -64,6 +64,9 @@ pub struct Rendered {
     pub user: Vec<std::ops::Range<usize>>,
     /// the effort the prompt states (`off`: the reasoning is closed in the generation prompt)
     pub effort: String,
+    /// the image content parts, in prompt order: image i is the i-th <|image_pad|> of the text (one per image;
+    /// the caller expands it to the image's token count)
+    pub images: Vec<Value>,
 }
 
 impl Rendered {
@@ -127,10 +130,13 @@ fn render_content(c: Option<&Value>, out: &mut Rendered) -> Result<()> {
                     Value::String(s) => out.u(s),
                     _ => match get(p, "type").and_then(Value::as_str) {
                         Some("text") | Some("input_text") | None => out.u(get(p, "text").and_then(Value::as_str).unwrap_or("")),
-                        Some("image") | Some("image_url") | Some("input_image") => bail!("image input is not supported yet (no vision encoder)"),
+                        Some("image") | Some("image_url") | Some("input_image") => {
+                            out.t("<|vision_start|><|image_pad|><|vision_end|>");
+                            out.images.push(p.clone());
+                        }
                         Some("video") | Some("video_url") => bail!("video input is not supported"),
                         Some("audio") | Some("audio_url") | Some("input_audio") => bail!("audio input is not supported"),
-                        Some(t) => bail!("unexpected content part type {t} (supported: text)"),
+                        Some(t) => bail!("unexpected content part type {t} (supported: text, image)"),
                     },
                 }
             }
@@ -144,6 +150,9 @@ fn render_content(c: Option<&Value>, out: &mut Rendered) -> Result<()> {
 fn content_string(c: Option<&Value>) -> Result<String> {
     let mut r = Rendered::default();
     render_content(c, &mut r)?;
+    if !r.images.is_empty() {
+        bail!("images in assistant messages are not supported");
+    }
     Ok(r.text)
 }
 

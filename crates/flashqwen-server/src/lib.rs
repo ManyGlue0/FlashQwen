@@ -969,7 +969,11 @@ pub fn render_request(body: &Value) -> Result<chat::Rendered> {
     let messages = body.get("messages").and_then(Value::as_array).ok_or_else(|| anyhow!("`messages` must be an array"))?;
     let tool_choice_none = body.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools = if tool_choice_none { None } else { body.get("tools").and_then(Value::as_array).map(|v| v.as_slice()) };
-    chat::render(messages, tools, &template_options(body))
+    let r = chat::render(messages, tools, &template_options(body))?;
+    if !r.images.is_empty() {
+        anyhow::bail!("image input is not supported yet (the vision encoder is in progress)");
+    }
+    Ok(r)
 }
 
 /// Prompt tokens of a request: the rendered chat (`raw` false) or a completion prompt (string or token ids), whether

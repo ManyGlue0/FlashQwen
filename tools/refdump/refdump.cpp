@@ -10,9 +10,18 @@
 //   positions i % S == 0 and the last 32; logits.npy is then [n_kept, n_vocab] and positions.npy lists them
 //   outdir/<tensor-name>.npy    f32   ggml shape reversed (numpy row-major), for every graph tensor matching regex
 //   outdir/manifest.tsv         name, ggml type, ne0..ne3
+// With --mmproj mmproj.gguf --image img.ppm (binary P6), the prompt (special tokens parsed) holds the media marker
+// <__media__> where the image goes; mtmd tokenizes and encodes it and evaluates the whole prompt. Writes
+//   outdir/img_embd.npy         f32   [n_image_tokens, n_embd]   (the encoder's output)
+//   outdir/img_grid.npy         int32 [2]                        (merged grid nx, ny)
+//   outdir/tokens.npy           int32 [n_tokens]   (-1 at the image's cells)
+//   outdir/logits_last.npy      f32   [n_vocab]    (after the last prompt token)
+//   and the encoder's tensors matching --vregex (default none).
 // The whole prompt goes in one ubatch, so every tensor name (e.g. "l_last-17") appears exactly once.
 
 #include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -124,6 +133,95 @@ static bool eval_cb(struct ggml_tensor * t, bool ask, void * ud) {
     return true;
 }
 
+// binary PPM (P6, maxval 255) -> RGB bytes
+static bool read_ppm(const std::string & path, int & w, int & h, std::vector<unsigned char> & rgb) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::string magic;
+    f >> magic;
+    auto num = [&]() {
+        int v = 0;
+        while (f.peek() == '#' || std::isspace(f.peek())) {
+            if (f.peek() == '#') { std::string line; std::getline(f, line); } else f.get();
+        }
+        f >> v;
+        return v;
+    };
+    w = num(); h = num();
+    const int maxval = num();
+    f.get();
+    if (magic != "P6" || maxval != 255 || w <= 0 || h <= 0) return false;
+    rgb.resize((size_t) w * h * 3);
+    f.read((char *) rgb.data(), rgb.size());
+    return (bool) f;
+}
+
+static int run_mm(llama_model * mdl, const std::string & mmproj, const std::string & image, const std::string & prompt,
+                  const std::string & outdir, const std::string & vregex, int n_ctx, int img_min, int img_max) {
+    int w = 0, h = 0;
+    std::vector<unsigned char> rgb;
+    if (!read_ppm(image, w, h, rgb)) { fprintf(stderr, "cannot read %s (binary P6 PPM expected)\n", image.c_str()); return 1; }
+    dump_state vst;
+    vst.dir = outdir;
+    vst.re = std::regex(vregex);
+    vst.manifest.open(fs::path(outdir) / "manifest.tsv");
+    auto mpp = mtmd_context_params_default();
+    mpp.use_gpu = true;
+    mpp.warmup = false;
+    mpp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (img_min > 0) mpp.image_min_tokens = img_min;
+    if (img_max > 0) mpp.image_max_tokens = img_max;
+    mpp.cb_eval = eval_cb;
+    mpp.cb_eval_user_data = &vst;
+    mtmd_context * mctx = mtmd_init_from_file(mmproj.c_str(), mdl, mpp);
+    if (!mctx) { fprintf(stderr, "failed to load %s\n", mmproj.c_str()); return 1; }
+    mtmd_bitmap * bmp = mtmd_bitmap_init((uint32_t) w, (uint32_t) h, rgb.data());
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
+    const mtmd_bitmap * bmps[1] = {bmp};
+    if (mtmd_tokenize(mctx, chunks, &txt, bmps, 1) != 0) { fprintf(stderr, "mtmd_tokenize failed\n"); return 1; }
+    std::vector<int32_t> ti;
+    for (size_t i = 0; i < mtmd_input_chunks_size(chunks); ++i) {
+        const mtmd_input_chunk * ch = mtmd_input_chunks_get(chunks, i);
+        if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            size_t n = 0;
+            const llama_token * t = mtmd_input_chunk_get_tokens_text(ch, &n);
+            ti.insert(ti.end(), t, t + n);
+            continue;
+        }
+        const size_t n = mtmd_input_chunk_get_n_tokens(ch);
+        if (mtmd_encode_chunk(mctx, ch) != 0) { fprintf(stderr, "encode failed\n"); return 1; }
+        const int n_embd = llama_model_n_embd_inp(mdl);
+        write_npy(fs::path(outdir) / "img_embd.npy", "<f4", mtmd_get_output_embd(mctx), sizeof(float), {(int64_t) n, n_embd});
+        const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(ch);
+        // the grid from the decoder positions: x of the last token + 1, y of the last token + 1
+        mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, n - 1);
+        int32_t grid[2] = {(int32_t) last.x + 1, (int32_t) last.y + 1};
+        write_npy(fs::path(outdir) / "img_grid.npy", "<i4", grid, sizeof(int32_t), {2});
+        fprintf(stderr, "refdump: image %dx%d -> %zu tokens (grid %d x %d)\n", w, h, n, grid[0], grid[1]);
+        ti.insert(ti.end(), n, -1);
+    }
+    write_npy(fs::path(outdir) / "tokens.npy", "<i4", ti.data(), sizeof(int32_t), {(int64_t) ti.size()});
+    auto cp = llama_context_default_params();
+    cp.n_ctx = std::max(n_ctx, (int) ti.size() + 16);
+    cp.n_batch = cp.n_ubatch = 2048;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = cp.type_v = GGML_TYPE_F16;
+    llama_context * ctx = llama_init_from_model(mdl, cp);
+    if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+    llama_pos n_past = 0;
+    if (mtmd_helper_eval_chunks(mctx, ctx, chunks, 0, 0, 2048, true, &n_past) != 0) { fprintf(stderr, "eval failed\n"); return 1; }
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mdl));
+    write_npy(fs::path(outdir) / "logits_last.npy", "<f4", llama_get_logits_ith(ctx, -1), sizeof(float), {n_vocab});
+    fprintf(stderr, "refdump: %zu tokens (n_past %d), %d encoder tensors, logits to %s\n", ti.size(), (int) n_past, vst.n_dumped, outdir.c_str());
+    mtmd_input_chunks_free(chunks);
+    mtmd_bitmap_free(bmp);
+    llama_free(ctx);
+    mtmd_free(mctx);
+    llama_model_free(mdl);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     std::string model, outdir = "refdump_out", prompt = "The quick brown fox jumps over the lazy dog.",
                 // the Qwen4 graph's names (src/models/qwen4exp.cpp): the block input after each hyper-connection mix,
@@ -137,7 +235,8 @@ int main(int argc, char ** argv) {
     bool special = false;
     int every = 0;
     bool seq = false;  // decode the prompt one token per llama_decode (the single-token path: mmvq, recurrent delta net)
-    std::string lora, toks_file;
+    std::string lora, toks_file, mmproj, image, vregex = "^$";
+    int img_min = 0, img_max = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -158,6 +257,11 @@ int main(int argc, char ** argv) {
         else if (a == "--seq") seq = true;
         else if (a == "--lora") lora = next();
         else if (a == "--tokens") toks_file = next();
+        else if (a == "--mmproj") mmproj = next();
+        else if (a == "--image") image = next();
+        else if (a == "--vregex") vregex = next();
+        else if (a == "--image-min-tokens") img_min = std::stoi(next());
+        else if (a == "--image-max-tokens") img_max = std::stoi(next());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (model.empty()) {
@@ -181,6 +285,9 @@ int main(int argc, char ** argv) {
 
     std::vector<llama_token> toks;
     int nt = 0;
+    if (!mmproj.empty()) {
+        return run_mm(mdl, mmproj, image, prompt, outdir, vregex, n_ctx, img_min, img_max);
+    }
     if (!toks_file.empty()) {
         // token ids as whitespace-separated integers (the exact sequence of an earlier dump)
         std::ifstream f(toks_file);

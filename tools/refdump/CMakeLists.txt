@@ -12,9 +12,10 @@ set(LLAMA_CPP_BUILD "${LLAMA_CPP_DIR}/build" CACHE PATH "llama.cpp build tree (b
 find_library(LLAMA_LIB llama PATHS "${LLAMA_CPP_BUILD}/src" PATH_SUFFIXES Release RelWithDebInfo NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_LIB ggml PATHS "${LLAMA_CPP_BUILD}/ggml/src" PATH_SUFFIXES Release RelWithDebInfo NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_BASE_LIB ggml-base PATHS "${LLAMA_CPP_BUILD}/ggml/src" PATH_SUFFIXES Release RelWithDebInfo NO_DEFAULT_PATH REQUIRED)
+find_library(MTMD_LIB mtmd PATHS "${LLAMA_CPP_BUILD}/tools/mtmd" PATH_SUFFIXES Release RelWithDebInfo NO_DEFAULT_PATH REQUIRED)
 find_library(GGML_CPU_LIB ggml-cpu PATHS "${LLAMA_CPP_BUILD}/ggml/src" PATH_SUFFIXES Release RelWithDebInfo NO_DEFAULT_PATH REQUIRED)
 
 add_executable(refdump refdump.cpp)
-target_include_directories(refdump PRIVATE "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include")
-target_link_libraries(refdump PRIVATE ${LLAMA_LIB} ${GGML_LIB} ${GGML_BASE_LIB} ${GGML_CPU_LIB})
+target_include_directories(refdump PRIVATE "${LLAMA_CPP_DIR}/include" "${LLAMA_CPP_DIR}/ggml/include" "${LLAMA_CPP_DIR}/tools/mtmd")
+target_link_libraries(refdump PRIVATE ${LLAMA_LIB} ${MTMD_LIB} ${GGML_LIB} ${GGML_BASE_LIB} ${GGML_CPU_LIB})
 target_compile_features(refdump PRIVATE cxx_std_17)
