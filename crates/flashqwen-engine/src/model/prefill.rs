@@ -45,7 +45,7 @@ pub(super) struct Batch {
     inject: DevBuf,
     gate: DevBuf,
     y: DevBuf,
-    q8: Q8,
+    pub(super) q8: Q8,
     qkvz: DevBuf,
     ba: DevBuf,
     conv: DevBuf,
@@ -65,13 +65,13 @@ pub(super) struct Batch {
     ld_cells: usize,
     n_cells: DevBuf,
     router: DevBuf,
-    ids: DevBuf,
+    pub(super) ids: DevBuf,
     wts: DevBuf,
     ent: DevBuf,
     tiles: DevBuf,
     n_tiles: DevBuf,
-    eg: DevBuf,
-    ed: DevBuf,
+    pub(super) eg: DevBuf,
+    pub(super) ed: DevBuf,
     e: DevBuf,
     key: DevBuf,
     keyn: DevBuf,
@@ -82,7 +82,7 @@ pub(super) struct Batch {
     u: DevBuf,
     pconv: DevBuf,
     /// split-K partial sums of the skinny matmuls
-    ws: DevBuf,
+    pub(super) ws: DevBuf,
     /// logits of every token of a chunk (validation), allocated on first use
     logits: Option<DevBuf>,
     /// the MTP head's input rows ([cap][HC][2 D]; one float without the head)
@@ -288,6 +288,7 @@ impl Engine {
             self.tokens.extend_from_slice(chunk);
             let last = (i + 1) * cap >= n;
             let out = if all { Out::All } else if last { Out::Last } else { Out::None };
+            self.offload_more(!last && n - (i + 1) * cap > crate::cpu_moe::cpu_rows());
             self.forward_batch(pos0, chunk, out, &mut logits, mtp)?;
             if mtp {
                 // the head's rows of the chunk (same tokens and positions; residuals one row back, the previous
@@ -1384,6 +1385,10 @@ impl Engine {
         let r = &m.router;
         ops::mm_f(&self.gpu, r, b.x.ptr, d, b.router.ptr, r.n, t, Some(&b.ws))?;
         self.launch("fq_moe_route_b", (t as u32, 1), 32, &[(&b.router).into(), Arg::I32(r.n as i32), (&b.ids).into(), (&b.wts).into(), Arg::I32(c.n_expert as i32), Arg::I32(eu as i32)])?;
+        // an offloaded layer: the routed experts on the CPU for a few rows, else staged to the GPU for the path below
+        if self.on_cpu(l) && self.moe_cpu_b(b, l, t)? {
+            return Ok(());
+        }
         let bn = moe_bn(t, c);
         self.launch(
             "fq_moe_group",
@@ -1414,6 +1419,10 @@ impl Engine {
         let rows = t * eu + t;
         self.launch("fq_swiglu_q8", grid(rows * ff), 256, &[(&b.eg).into(), (&b.q8.xq).into(), (&b.q8.xd).into(), Arg::I32(rows as i32), Arg::I32(ff as i32)])?;
         ops::mm_q(&self.gpu, &m.down, d, xq, xd, b.ed.ptr, d, t, Some((&grp, 1)), None)?;
+        if self.on_cpu(l) {
+            // the staging buffer is free once the routed products are done: copy the next offloaded layer's experts
+            self.stage_next(l)?;
+        }
         let sd = b.ed.at(t * eu * d * 4);
         // the sum over the slots and the shared expert is left to the next mix (Pend::Moe)
         ops::mm_q(&self.gpu, &m.sh_down, d, xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64, sd, d, t, None, Some(&b.ws))

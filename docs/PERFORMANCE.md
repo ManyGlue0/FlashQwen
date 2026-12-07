@@ -87,6 +87,40 @@ the same logits bit for bit as the single-stream short pass; against the single-
 batched prefill does (KL mean 2.6e-2 over 128 tokens, against 2.5e-2 for the prefill), so greedy text from a
 request may change after a few dozen tokens depending on whether it decoded alone or with others.
 
+## CPU offload
+
+`--offload` keeps the routed experts of some MoE layers in system RAM (pinned) and runs them on the CPU. With
+`FLASHQWEN_VRAM_LIMIT` capping the 3090's memory (`bench --ctx 32768 --prompt 8192`; Ryzen 9 5950X, dual-channel
+DDR4-3200):
+
+| VRAM | layers on the CPU | prompt (8K) | decode |
+|--:|--:|--:|--:|
+| 24 GB | 0 | 3,490 tok/s | 164 tok/s |
+| 20 GB | 6 | 3,390 tok/s | 108 tok/s |
+| 18 GB | 11 | 3,310 tok/s | 82 tok/s |
+| 16 GB | 16 | 2,910 tok/s | 69 tok/s |
+| 14 GB | 21 | 2,400 tok/s | 59 tok/s |
+
+Decode: an offloaded layer's 8 experts (IQ4_XS gate and up, Q4_K down: 13.6 MB) take ~410 us on 8 threads, about
+30 GB/s against the 40 GB/s of a plain parallel read of the same bytes; the GPU's export of x and the experts, the
+host node and the copy back add ~100 us. Each layer's dot products run in two phases (gate | up and the hidden
+vector, then down), with the IQ4_XS and Q4_K rows decoded a super-block at a time (2.6x and 1.8x faster than
+decoding each group of 32 on its own). The work stops scaling at 8 threads on this 16-core CPU: 16 threads were
+no faster even with the data in cache, and pinning threads to cores made decoding 7x slower (the CUDA driver's
+callback thread then competes with them). Software prefetching did not help. `bench` prints the CPU's share
+(`CPU experts: ... ms per token`); `FLASHQWEN_CPU_DIAG=1` adds the phase times and the RAM's plain read speed.
+
+Prefill: a chunk of more than 56 tokens copies each offloaded layer's experts (416 MiB, ~17 ms at PCIe 4.0 x16)
+into one GPU staging buffer and runs the regular batched kernels on them (the same logits as without offload). The
+copies run on a second stream, each as soon as the previous offloaded layer's expert products are done, so they
+overlap the layers in between; with up to ~10 offloaded layers they are almost free. Chunks of up to 56 tokens run
+the offloaded layers on the CPU instead (`FLASHQWEN_CPU_ROWS`): the crossover with 16 layers offloaded was ~56
+tokens (a 16-token prompt: 164 tok/s on the CPU, 58 with the copies).
+
+Quality: the CPU sums in another order than the GPU (same int8 products, same hidden quantization); against
+llama.cpp's logits on reference/dumps/astro_seq the decode path gives KL 9.6e-3 with 8 layers offloaded and 1.34e-2
+without, both within the run-to-run spread of equivalent summation orders.
+
 ## Images (vision encoder)
 
 The mmproj is Qwen3-VL's vision transformer: 27 blocks of width 1,152 over 16x16 patches, with a 2x2 merger to the

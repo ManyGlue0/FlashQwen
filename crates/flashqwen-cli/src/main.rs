@@ -224,7 +224,8 @@ fn main() -> Result<()> {
              \x20 --parallel N (1 to 8): N streams with the context divided between them (--ctx 131072 --parallel 2 gives\n\
              \x20 each 65536 tokens); serve then decodes up to N requests at once in one batched pass (no MTP drafts)\n\
              \x20 flashqwen parcheck <model.gguf> --parallel N [--gen G]   (parallel decode against single streams; speed)\n\
-             \x20 planned, accepted but not used yet: --offload auto|off|all|N (MoE layers on the CPU)\n\
+             \x20 --offload auto|off|all|N: MoE layers whose experts stay in system RAM and run on the CPU when the model\n\
+             \x20 and context do not fit in VRAM (auto, the default: only as many as needed; MTP drafts then turn off)\n\
              \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
              \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
              \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | kbench mm [CASE] | --version   (kbench:\n\

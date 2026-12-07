@@ -353,6 +353,10 @@ fn worker(eng: &mut Engine, tok: &Tokenizer, sp: Specials, jobs: std::sync::mpsc
         if let Err(e) = run_job(eng, tok, sp, job, constraint, log) {
             fail(&tx, &e, log);
         }
+        if eng.offload_failed() {
+            // a CPU expert call panicked (its output was zeroed): the request's text may be wrong
+            eprintln!("error: the CPU experts of an offloaded layer failed during the last request; its output may be wrong");
+        }
     }
 }
 

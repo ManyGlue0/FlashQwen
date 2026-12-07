@@ -309,6 +309,15 @@ pub fn g32(fmt: u32, row: &[u8], g: usize) -> G32 {
             r.s0 = f16(b);
             r.s1 = r.s0;
         }
+        Q8_0R => {
+            // Q8_0 repacked by 8 groups: the 8 f16 scales, then the 8 x 32 values
+            let b = &row[g / 8 * 272..];
+            for l in 0..32 {
+                r.q[l] = b[16 + 32 * j + l] as i8;
+            }
+            r.s0 = f16(&b[2 * j..]);
+            r.s1 = r.s0;
+        }
         _ => panic!("codecs: unsupported format {fmt}"),
     }
     r

@@ -134,6 +134,7 @@ pub fn bench(args: &[String]) -> Result<()> {
     let t0 = Instant::now();
     let mut next = eng.prefill(&ids)?;
     let t_pre = t0.elapsed().as_secs_f64();
+    let cpu0 = eng.offload_cpu_time();
     let t1 = Instant::now();
     // per window of 32 tokens too: the median and best windows are steadier figures than the mean (the GPU also
     // drives the display)
@@ -156,6 +157,16 @@ pub fn bench(args: &[String]) -> Result<()> {
         t_gen * 1e3 / gen_n as f64,
         gen_n as f64 / t_gen
     );
+    if let (Some((c0, m0)), Some((c1, m1))) = (cpu0, eng.offload_cpu_time()) {
+        let calls = (c1 - c0).max(1);
+        println!(
+            "  CPU experts: {:.2} ms per token in {} layer visits ({:.0} us each); a layer alone on the CPU: {:.0} us",
+            (m1 - m0) / gen_n as f64,
+            calls / gen_n as u64,
+            (m1 - m0) * 1e3 / calls as f64,
+            eng.offload_bench(1, 50).unwrap_or(0.0)
+        );
+    }
     if args.iter().any(|a| a == "--chunks") {
         // batched passes of 2 to 8 tokens after the prompt (the cost of a speculative verify pass)
         for t in [2usize, 3, 4, 5, 8] {

@@ -153,6 +153,42 @@ impl Gpu {
         Ok(())
     }
 
+    /// Pinned host memory of `bytes` (page-locked: copies to and from it run at the full PCIe rate, asynchronously);
+    /// `mapped`: also addressable by kernels and device copies (HostBuf::dev).
+    pub fn alloc_host(&self, bytes: usize, mapped: bool) -> Result<HostBuf> {
+        use cudarc::driver::sys;
+        self.ctx.bind_to_thread()?;
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE | if mapped { sys::CU_MEMHOSTALLOC_DEVICEMAP } else { 0 };
+        let mut p = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(1), flags) };
+        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "pinning {} MiB of system RAM failed ({r:?})", bytes >> 20);
+        let mut dev = 0;
+        if mapped {
+            let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, p, 0) };
+            if r != sys::CUresult::CUDA_SUCCESS {
+                unsafe { sys::cuMemFreeHost(p) };
+                anyhow::bail!("mapping pinned memory for the GPU failed ({r:?})");
+            }
+        }
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
+        Ok(HostBuf { ptr: p as *mut u8, dev, bytes, _ctx: self.ctx.clone() })
+    }
+
+    /// Queue a call of `f(data)` on the CPU after the work before it (a host node when capturing a graph). `f` must not
+    /// call CUDA and `data` must stay valid until it has run.
+    pub fn launch_host(&self, f: unsafe extern "C" fn(*mut std::ffi::c_void), data: *mut std::ffi::c_void) -> Result<()> {
+        let r = unsafe { cudarc::driver::sys::cuLaunchHostFunc(self.stream.cu_stream(), Some(f), data) };
+        anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "queuing a host function failed ({r:?})");
+        Ok(())
+    }
+
+    /// Copy `bytes` from pinned host memory at `src` to the device at `dst` on `stream` (asynchronously).
+    pub fn write_from(&self, stream: &CudaStream, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+        let data = unsafe { std::slice::from_raw_parts(src, bytes) };
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, data, stream.cu_stream()) }?;
+        Ok(())
+    }
+
     /// Copy `bytes` between device locations (on the stream, asynchronously).
     pub fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
         unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, self.stream.cu_stream()) }?;
@@ -255,6 +291,25 @@ impl Gpu {
 fn raw_ptr(slice: &CudaSlice<u8>, stream: &CudaStream) -> u64 {
     let (ptr, _guard) = slice.device_ptr(stream);
     ptr
+}
+
+/// Pinned (page-locked) host memory from `Gpu::alloc_host`.
+pub struct HostBuf {
+    pub ptr: *mut u8,
+    /// the device address of mapped memory (0 when not mapped)
+    pub dev: u64,
+    pub bytes: usize,
+    /// (freed before the context)
+    _ctx: Arc<CudaContext>,
+}
+
+unsafe impl Send for HostBuf {}
+unsafe impl Sync for HostBuf {}
+
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        unsafe { cudarc::driver::sys::cuMemFreeHost(self.ptr as *mut std::ffi::c_void) };
+    }
 }
 
 pub fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {

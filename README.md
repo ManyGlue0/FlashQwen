@@ -12,7 +12,8 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 > the MTP head loaded), ~340K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an
 > OpenAI-compatible server with tool calls, structured output, prompt caching and image input (the mmproj vision
 > encoder: 70 ms for a 640x480 image) and decodes up to 8 requests at once (`--parallel N`: ~230 tok/s in total
-> with 2 streams, ~350 with 4, ~480 with 8). Built in the style of
+> with 2 streams, ~350 with 4, ~480 with 8). Smaller GPUs keep some MoE layers' experts in system RAM and run them
+> on the CPU (`--offload`: ~107 tok/s on a 20 GB card, ~70 on 16 GB, ~59 on 14 GB). Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
@@ -40,6 +41,7 @@ halved automatically while its scratch does not fit).
 Every command that loads the model takes `--ctx N` or `--ctx auto` (the longest context that fits in the free
 VRAM) and the KV cache format of the sparse attention layers: `--kv f16|q8|q6|q4` (default q8), `--kv K:V` for
 keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as f16; q4 adds 0.3% perplexity.
+When the model and context do not fit, some MoE layers keep their experts in system RAM (`--offload`, below).
 `flashqwen kvcheck <model> <text file> [--prompt N] [--formats f16,q8,q6,q4]` compares the formats on a text (see
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
@@ -97,6 +99,34 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
   size and read time.
 
 `flashqwen render <request.json>` prints the prompt the server would render for a chat request body.
+
+## Smaller GPUs: CPU offload
+
+The routed experts are 16 of the model's 20 GB, and a token reads only 8 of a layer's 256. When the model and the
+context do not fit in the free VRAM, the experts of some MoE layers stay in system RAM (pinned) and run on the CPU
+(AVX2, 8 threads): a layer then costs one read of ~14 MB per token from RAM instead of 416 MiB of VRAM. The router,
+the shared expert and everything else stay on the GPU; the CPU's part runs from a host node inside the step's CUDA
+graph. During prompt processing a chunk of more than 56 tokens copies each offloaded layer's experts to the GPU
+over PCIe instead, overlapped with the layers before it.
+
+- `--offload auto` (the default) moves only as many layers as needed, spread over the depth. With `--ctx auto` it
+  plans for a 32K context, and the context then takes what is left; with `--ctx N` it plans for N.
+- `--offload off`, `--offload all` or `--offload N` (layers) force it.
+- Offloading turns MTP drafts off (the head's 0.6 GB go to the model) and does not combine with `--parallel`.
+- The load checks the free system RAM: the offloaded experts, the 10.7 GB engram table and 2 GB of headroom must
+  fit, or it stops with a message. On a 32 GB PC that allows up to ~23 layers (a 14 GB card).
+
+| VRAM | layers on the CPU | experts in RAM | prompt (8K) | decode |
+|--:|--:|--:|--:|--:|
+| 24 GB | 0 | - | 3,490 tok/s | 164 tok/s |
+| 20 GB | 6 | 2.6 GB | 3,390 tok/s | 108 tok/s |
+| 18 GB | 11 | 4.8 GB | 3,310 tok/s | 82 tok/s |
+| 16 GB | 16 | 7.0 GB | 2,910 tok/s | 69 tok/s |
+| 14 GB | 21 | 9.2 GB | 2,400 tok/s | 59 tok/s |
+
+RTX 3090 with its memory capped by `FLASHQWEN_VRAM_LIMIT=<GiB>`, Ryzen 9 5950X, dual-channel DDR4-3200, 32K
+context. A real smaller card is also a slower GPU, but most of the added time is the CPU's part, bound by the RAM's
+bandwidth. `FLASHQWEN_CPU_THREADS` sets the CPU threads (default: the physical cores, at most 8; more ran slower).
 
 ## How it is fast
 

@@ -15,6 +15,7 @@ use crate::ops::{self, Mat, Q8};
 
 pub mod generate;
 mod mtp;
+mod off;
 mod par;
 mod prefill;
 
@@ -84,8 +85,18 @@ impl SpecStats {
 
 /// Draft tokens per speculative step (FLASHQWEN_DRAFT_N, 0 to 4; 0 leaves the MTP head unloaded).
 pub fn draft_n() -> usize {
+    if DRAFTS_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
     std::env::var("FLASHQWEN_DRAFT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(4)
 }
+
+/// Set when the load offloads MoE layers: speculative decoding is off then (whatever FLASHQWEN_DRAFT_N says).
+static DRAFTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The context `--ctx auto` plans the offload for: when the model and this much context do not fit, MoE layers
+/// move to the CPU until they do (and the context then takes the rest).
+const MIN_AUTO_CTX: usize = 32768;
 
 /// Parallel streams (FLASHQWEN_PARALLEL, 1 to par::MAX_STREAMS; default 1): the context is divided between them.
 pub fn n_streams_env() -> usize {
@@ -319,6 +330,8 @@ pub struct Engine {
     pub par_reference: bool,
     /// a parallel step of one row runs the single-sequence step on that stream (off for checks of the row kernels)
     pub par_single_step: bool,
+    /// MoE layers with their routed experts in system RAM (--offload; off.rs)
+    off: Option<off::Offload>,
 }
 
 /// An image in the cache: cells start.. (nx x ny merged tokens in raster order) and the hash of its pixels (equal
@@ -406,8 +419,9 @@ impl Loader<'_> {
         })
     }
 
-    /// The weights of layer l (blk.l.*; the trunk's, or the MTP head's block).
-    fn layer(&mut self, cfg: &Config, l: usize) -> Result<Layer> {
+    /// The weights of layer l (blk.l.*; the trunk's, or the MTP head's block). `staging`: the routed experts go to
+    /// system RAM (returned) and the layer's expert matrices point into this staging buffer.
+    fn layer(&mut self, cfg: &Config, l: usize, staging: Option<u64>) -> Result<(Layer, Option<(flashqwen_cuda::HostBuf, crate::cpu_moe::CpuLayer)>)> {
         let ld = self;
         let p = |s: &str| format!("blk.{l}.{s}");
         let mixer = if cfg.is_recurrent[l] {
@@ -445,19 +459,27 @@ impl Loader<'_> {
             }),
             _ => None,
         };
+        let router = ld
+            .stack(&[p("ffn_gate_inp.weight"), p("ffn_gate_inp_shexp.weight")], 1)?
+            .filter(|m| m.fmt == codecs::F32)
+            .context("router and shared-expert gate: expected F32 tensors of the same width")?;
+        let (gate_up, down, host) = match staging {
+            Some(st) => {
+                let (gu, dn, hb, cl) = ld.host_experts(cfg, l, st)?;
+                (gu, dn, Some((hb, cl)))
+            }
+            None => (ld.gate_up(p("ffn_gate_exps.weight"), p("ffn_up_exps.weight"), cfg.n_expert)?, ld.mat(&p("ffn_down_exps.weight"))?, None),
+        };
         let moe = Moe {
-            router: ld
-                .stack(&[p("ffn_gate_inp.weight"), p("ffn_gate_inp_shexp.weight")], 1)?
-                .filter(|m| m.fmt == codecs::F32)
-                .context("router and shared-expert gate: expected F32 tensors of the same width")?,
-            gate_up: ld.gate_up(p("ffn_gate_exps.weight"), p("ffn_up_exps.weight"), cfg.n_expert)?,
-            down: ld.mat(&p("ffn_down_exps.weight"))?,
+            router,
+            gate_up,
+            down,
             sh_gate_up: ld.gate_up(p("ffn_gate_shexp.weight"), p("ffn_up_shexp.weight"), 1)?,
             sh_down: ld.mat(&p("ffn_down_shexp.weight"))?,
         };
         let hc_attn = ld.hc(&p("hc_attn"), &cfg, true)?;
         let hc_ffn = ld.hc(&p("hc_ffn"), &cfg, true)?;
-        Ok(Layer { hc_attn, hc_ffn, mixer, moe, ple })
+        Ok((Layer { hc_attn, hc_ffn, mixer, moe, ple }, host))
     }
 
     fn hc(&mut self, prefix: &str, cfg: &Config, inject: bool) -> Result<Hc> {
@@ -515,7 +537,7 @@ fn stream_state_bytes(cfg: &Config) -> usize {
 /// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
 fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), vision: bool, extra: usize, streams: usize) -> Result<usize> {
     let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + extra;
-    let room = gpu.free_vram()?.saturating_sub(reserve);
+    let room = crate::offload::effective_free_vram(gpu.free_vram()?, gpu.info.total_mem)?.saturating_sub(reserve);
     let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length * streams) / 4096 * 4096;
     ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + reserve) >> 20);
     Ok(n)
@@ -600,6 +622,39 @@ fn grid(n: usize) -> (u32, u32) {
 impl Engine {
     /// Load the model (every part of a split GGUF) onto GPU 0 with room for `max_ctx` positions (0: the longest
     /// context that fits in the free VRAM, see `auto_ctx`).
+    /// Which MoE layers keep their experts in system RAM (offload.rs): what the GPU needs besides the experts is
+    /// every other weight, the context's cache (`max_ctx`, or MIN_AUTO_CTX for --ctx auto) and the scratch reserve.
+    /// Offloading turns speculative decoding off (the MTP head's 0.6 GB go to the plan); it does not combine with
+    /// parallel streams.
+    fn plan_offload(gpu: &Gpu, model: &Model, cfg: &Config, kv: (KvType, KvType), max_ctx: usize, vision: bool, n: usize) -> Result<crate::offload::Plan> {
+        let eb: Vec<usize> = (0..cfg.n_layer).map(|l| off::expert_bytes(model, l)).collect();
+        let free = crate::offload::effective_free_vram(gpu.free_vram()?, gpu.info.total_mem)?;
+        let engram = model.tensor("per_layer_token_embd.weight").map_or(0, |t| t.n_bytes);
+        let make = || -> Result<crate::offload::Plan> {
+            let mtp = format!("blk.{}.", cfg.n_layer);
+            let exps = |name: &str| name.starts_with("blk.") && name.contains("_exps.") && !name.starts_with(&mtp);
+            // every tensor the GPU holds but the experts: not the engram table (RAM) nor the MTP head unless drafting
+            let other_w: usize = model
+                .tensors()
+                .filter(|t| !exps(&t.name) && !t.name.starts_with("per_layer_token_embd") && (draft_n() > 0 || !t.name.starts_with(&mtp)))
+                .map(|t| t.n_bytes + ops::PAD)
+                .sum();
+            let ctx = if max_ctx > 0 { max_ctx } else { MIN_AUTO_CTX.min(cfg.context_length) * n };
+            let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + (n - 1) * 2 * stream_state_bytes(cfg);
+            let other = other_w + ctx * ctx_bytes_per_token(cfg, kv.0, kv.1) + reserve;
+            crate::offload::plan(&eb, other, free, &format!("for a {ctx}-token context"))
+        };
+        let mut p = make()?;
+        if p.n_cpu() > 0 && draft_n() > 0 {
+            DRAFTS_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+            p = make()?;
+            eprintln!("note: speculative decoding is off while MoE layers run on the CPU (the MTP head's memory goes to the model)");
+        }
+        ensure!(p.n_cpu() == 0 || n == 1, "--parallel needs the whole model on the GPU, but {} MoE layers would have to go to the CPU: use a smaller --ctx or --kv q4", p.n_cpu());
+        crate::offload::check_ram(&p, engram)?;
+        Ok(p)
+    }
+
     pub fn load(path: &str, max_ctx: usize) -> Result<Self> {
         Self::load_with(path, max_ctx, None)
     }
@@ -619,26 +674,54 @@ impl Engine {
         ensure!(cfg.n_expert <= 256 && cfg.n_expert_used <= 32 && cfg.n_embd % 256 == 0, "more than 256 experts or an embedding width not a multiple of 256");
         ensure!(cfg.n_ff_shexp == cfg.n_ff_exp && cfg.n_ff_exp % 32 == 0, "shared expert size {} differs from the experts' {}", cfg.n_ff_shexp, cfg.n_ff_exp);
         let gpu = Gpu::new(0)?;
+        // the image encoder first: its memory counts in the offload plan (its scratch takes the prefill chunk's place
+        // while it runs)
+        let vision = match mmproj {
+            Some((path, lo, hi)) => {
+                let v = crate::vision::Vision::load(&gpu, path, lo, hi)?;
+                ensure!(v.p.out == cfg.n_embd, "the mmproj's output width {} is not the model's embedding width {}", v.p.out, cfg.n_embd);
+                ensure!(cfg.ple.as_ref().is_some_and(|p| p.image_token != 0), "the model names no image token (ple.image_token_id)");
+                Some(v)
+            }
+            None => None,
+        };
+        let n = n_streams_env();
+        let plan = Self::plan_offload(&gpu, &model, &cfg, kv, max_ctx, vision.is_some(), n)?;
+        let staging = if plan.n_cpu() > 0 { Some(gpu.alloc(plan.staging).context("the GPU staging buffer for offloaded experts")?) } else { None };
         let mut ld = Loader { gpu: &gpu, model: &model, bufs: Vec::new(), bytes: 0 };
+        let (mut host_bufs, mut cpu_layers): (Vec<Option<flashqwen_cuda::HostBuf>>, Vec<Option<crate::cpu_moe::CpuLayer>>) = (Vec::new(), Vec::new());
+        let mut host_bytes = 0usize;
 
         let embd = ld.mat("token_embd.weight")?;
         let output = ld.mat("output.weight")?;
         let hc_out = ld.hc("output_hc", &cfg, false)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
-            layers.push(ld.layer(&cfg, l)?);
-            eprint!("
-loading: layer {}/{} ({:.1} GB)", l + 1, cfg.n_layer, ld.bytes as f64 / 1e9);
+            let st = staging.as_ref().filter(|_| plan.on_cpu[l]).map(|b| b.ptr);
+            let (layer, host) = ld.layer(&cfg, l, st)?;
+            layers.push(layer);
+            match host {
+                Some((hb, cl)) => {
+                    host_bytes += hb.bytes;
+                    host_bufs.push(Some(hb));
+                    cpu_layers.push(Some(cl));
+                }
+                None => {
+                    host_bufs.push(None);
+                    cpu_layers.push(None);
+                }
+            }
+            let ram = if host_bytes > 0 { format!(", {:.1} GB in RAM", host_bytes as f64 / 1e9) } else { String::new() };
+            eprint!("\rloading: layer {}/{} ({:.1} GB{ram})", l + 1, cfg.n_layer, ld.bytes as f64 / 1e9);
         }
         // the MTP head (layer n_layer) only when drafting
         let mtp = if draft_n() > 0 && cfg.n_layer_mtp > 0 {
             let l = cfg.n_layer;
-            layers.push(ld.layer(&cfg, l)?);
+            layers.push(ld.layer(&cfg, l, None)?.0);
             let p = |s: &str| format!("blk.{l}.nextn.{s}");
             let m = Mtp { eh_proj: ld.mat(&p("eh_proj.weight"))?, enorm: ld.vec_f32(&p("enorm.weight"))?, hnorm: ld.vec_f32(&p("hnorm.weight"))?, hc_head: ld.hc(&format!("blk.{l}.nextn.hc_head"), &cfg, false)? };
             ensure!(m.eh_proj.k == 2 * cfg.n_embd && m.eh_proj.n == cfg.n_embd, "nextn.eh_proj: unexpected shape");
-            eprint!("
-loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
+            eprint!("\rloading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             Some(m)
         } else {
             None
@@ -667,18 +750,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         };
 
         let (d, hcd) = (cfg.n_embd, cfg.hc_dim());
-        // the image encoder's weights (its scratch takes the prefill chunk's place while it runs)
-        let vision = match mmproj {
-            Some((path, lo, hi)) => {
-                let v = crate::vision::Vision::load(&gpu, path, lo, hi)?;
-                ensure!(v.p.out == cfg.n_embd, "the mmproj's output width {} is not the model's embedding width {}", v.p.out, cfg.n_embd);
-                ensure!(cfg.ple.as_ref().is_some_and(|p| p.image_token != 0), "the model names no image token (ple.image_token_id)");
-                Some(v)
-            }
-            None => None,
-        };
         // parallel streams: the context (given or auto) divided between them, each with its own states
-        let n = n_streams_env();
         ensure!(n == 1 || mtp.is_none(), "speculative decoding (--draft-n) does not combine with --parallel yet: pass --draft-n 0");
         let total = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vision.is_some(), (n - 1) * 2 * stream_state_bytes(&cfg), n)? } else { max_ctx };
         // (a multiple of the indexer block per stream: the streams' pooled keys follow each other)
@@ -766,8 +838,13 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             dlogits: f32buf(&gpu, if mtp.is_some() { n_vocab } else { 1 })?,
             dnext: gpu.alloc(4)?,
         };
+        let off = match staging {
+            Some(st) => Some(off::Offload::new(&gpu, &cfg, plan.on_cpu.clone(), host_bufs, cpu_layers, st)?),
+            None => None,
+        };
         let streams = if n > 1 { format!(" x {n} streams") } else { String::new() };
-        eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens{streams}, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
+        let offl = off.as_ref().map_or(String::new(), |o| format!(" | {} of {} MoE layers on the CPU ({:.2} GB of experts in RAM, {})", o.n_cpu(), cfg.n_layer, o.host_bytes as f64 / 1e9, o.describe()));
+        eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens{streams}, {} KV cache{offl}", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let mut rope = rope_freqs(cfg.rope_base, cfg.n_rot, cfg.rope_sections)?;
         rope.resize(mrope_table_off(cfg.n_rot) + 3 * max_ctx, 0.0);
         let rope_mem = gpu.upload_f32(&rope.repeat(n))?;
@@ -786,7 +863,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true, off })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -1285,7 +1362,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         let c = &self.cfg;
         let s = &self.sc;
         let m = &self.layers[l].moe;
-        let (d, ff, eu) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
+        let (d, eu) = (c.n_embd, c.n_expert_used);
         // router and shared-expert gate (F32, one stacked matrix) read x in f32; the router kernel also quantizes
         // x to q8_1 for the projections
         let r = &m.router;
@@ -1308,9 +1385,27 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
                 (&s.done).into(),
             ],
         )?;
+        let sd = s.ed.at(eu * d * 4);
+        if self.on_cpu(l) {
+            self.moe_cpu_step(l)?;
+        } else {
+            self.moe_gpu_experts(m, sd)?;
+        }
+        if defer_sum {
+            return Ok(());
+        }
+        let sgate = s.router.at(c.n_expert * 4);
+        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), Arg::Ptr(sd), Arg::Ptr(sgate), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
+    }
+
+    /// The decode step's experts on the GPU (after fq_router): the routed slots into ed[0..eu], the shared expert
+    /// into ed[eu] (`sd`).
+    fn moe_gpu_experts(&self, m: &Moe, sd: u64) -> Result<()> {
+        let c = &self.cfg;
+        let s = &self.sc;
+        let (d, ff, eu) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
         // gate | up of the routed slots into eg[0..eu], of the shared expert into eg[eu]
         let sh = s.eg.at(eu * 2 * ff * 4);
-        let sd = s.ed.at(eu * d * 4);
         let fused = match (&m.gate_up, &m.sh_gate_up) {
             (GateUp::Stacked(w), GateUp::Stacked(ws)) => ops::matvec_ex2(&self.gpu, w, ws, 2 * ff, s.ids.ptr, &s.q8, 0, s.eg.ptr, 2 * ff, eu)?.is_some(),
             _ => false,
@@ -1324,11 +1419,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             ops::matvec_ex(&self.gpu, &m.down, d, s.ids.ptr, &s.q8, ff, s.ed.ptr, d, eu)?;
             ops::matvec_q8(&self.gpu, &m.sh_down, s.q8.xq.at(eu * ff), s.q8.xd.at(eu * ff / 32 * 4), sd, false)?;
         }
-        if defer_sum {
-            return Ok(());
-        }
-        let sgate = s.router.at(c.n_expert * 4);
-        self.launch("fq_moe_sum", grid(d), 256, &[(&s.ed).into(), (&s.wts).into(), Arg::Ptr(sd), Arg::Ptr(sgate), (&s.y).into(), Arg::I32(d as i32), Arg::I32(eu as i32)])
+        Ok(())
     }
 
     /// The gate | up projections of the routed slots into eg[0..eu] and of the shared expert into eg[eu] (`sh`),
