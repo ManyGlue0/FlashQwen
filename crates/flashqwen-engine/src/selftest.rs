@@ -122,6 +122,61 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
     let mut r = Rng(12345);
     let up = |v: &[f32]| gpu.upload_f32(v);
 
+    // ---- GPU sampler against the CPU sampler's distribution
+    {
+        use crate::model::Sampling;
+        use crate::model::generate::distribution;
+        let n = 20000usize;
+        let logits: Vec<f32> = (0..n).map(|_| r.f() * 12.0).collect();
+        // the window's tokens: the best few logits, so the penalties change the outcome
+        let mut top: Vec<u32> = (0..n as u32).collect();
+        top.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+        let hist: Vec<u32> = vec![top[0], top[0], top[1], top[3], 7, 7, 7];
+        let cases = [
+            ("greedy with penalties", Sampling { repeat_penalty: 1.3, presence_penalty: 0.5, frequency_penalty: 0.4, last_n: 64, ..Sampling::greedy() }),
+            ("top-k 40, T 0.8, penalties", Sampling { temperature: 0.8, top_k: 40, top_p: 1.0, repeat_penalty: 1.2, presence_penalty: 0.3, frequency_penalty: 0.2, last_n: 64, ban: top[2] as i32, ..Sampling::greedy() }),
+            ("top-p 0.9, min-p 0.05, T 1.2", Sampling { temperature: 1.2, top_p: 0.9, min_p: 0.05, ..Sampling::greedy() }),
+            ("top-k 20, top-p 0.95, T 1", Sampling { temperature: 1.0, top_k: 20, top_p: 0.95, ..Sampling::greedy() }),
+        ];
+        let pairs = |s: &Sampling| -> Vec<i32> {
+            let mut c: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
+            if s.last_n > 0 {
+                for &t in &hist {
+                    *c.entry(t).or_default() += 1;
+                }
+            }
+            c.into_iter().flat_map(|(t, k)| [t as i32, k]).collect()
+        };
+        let draws = 3000;
+        for (name, sm) in cases {
+            let want = distribution(&mut logits.clone(), &sm, &hist, None);
+            let pen = pairs(&sm);
+            let (bp, bo) = (gpu.upload(as_bytes(&pen))?, gpu.alloc(4)?);
+            let mut freq: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+            let n_draw = if want.len() == 1 { 20 } else { draws };
+            for d in 0..n_draw {
+                let bl = up(&logits)?;
+                gpu.launch("fq_sample", (1, 1), 1024, &[
+                    (&bl).into(), Arg::I32(n as i32), Arg::F32(sm.temperature), Arg::F32(sm.top_p), Arg::F32(sm.min_p), Arg::I32(sm.top_k),
+                    Arg::I64(99), Arg::I64(d as i64), (&bp).into(), Arg::I32((pen.len() / 2) as i32), Arg::F32(sm.repeat_penalty),
+                    Arg::F32(sm.presence_penalty), Arg::F32(sm.frequency_penalty), Arg::I32(sm.ban), (&bo).into(), Arg::Ptr(0),
+                ])?;
+                *freq.entry(gpu.read::<i32>(bo.ptr, 1)?[0] as u32).or_default() += 1;
+            }
+            // largest gap between the drawn frequency and the probability, over every token either side has
+            let mut err = 0f64;
+            for &(t, p) in &want {
+                err = err.max((freq.get(&t).copied().unwrap_or(0) as f64 / n_draw as f64 - p).abs());
+            }
+            for (&t, &c) in &freq {
+                if !want.iter().any(|&(w, _)| w == t) {
+                    err = err.max(c as f64 / n_draw as f64);
+                }
+            }
+            check(&format!("sampler: {name}"), err, 0.035);
+        }
+    }
+
     // ---- dilated causal conv
     {
         let (c, k, dil) = (96usize, 4usize, 3usize);

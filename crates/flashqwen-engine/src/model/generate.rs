@@ -8,9 +8,12 @@
 //! rendered a little differently from how it was generated (reasoning trimmed or dropped).
 
 use anyhow::{Result, ensure};
-use flashqwen_cuda::DevBuf;
+use flashqwen_cuda::{Arg, DevBuf};
 
 use super::{Engine, LayerState};
+
+/// The penalty window's distinct tokens the GPU sampler takes (the window is at most this long).
+pub(crate) const MAX_PENALIZED: usize = 4096;
 
 /// Sampling parameters of a request (llama.cpp's chain: penalties, top-k, top-p, min-p, then the temperature).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,7 +41,7 @@ impl Sampling {
         Self { temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, last_n: 0, ban: -1 }
     }
 
-    fn penalized(&self) -> bool {
+    pub(crate) fn penalized(&self) -> bool {
         self.last_n > 0 && (self.repeat_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0)
     }
 
@@ -86,6 +89,20 @@ impl Rng {
 /// Sample a token from `logits` (changed in place). `history`: the context tokens (penalties); `mask`: allowed tokens,
 /// one bit per token, 32 per word (structured output).
 pub fn sample(logits: &mut [f32], s: &Sampling, history: &[u32], mask: Option<&[u32]>, rng: &mut Rng) -> u32 {
+    let d = distribution(logits, s, history, mask);
+    let mut r = rng.next_f64();
+    for &(t, p) in &d {
+        r -= p;
+        if r < 0.0 {
+            return t;
+        }
+    }
+    d[d.len() - 1].0
+}
+
+/// The tokens `sample` draws from and their probabilities (in order of logit, then index). The GPU sampler
+/// (fq_sample) follows the same rules.
+pub fn distribution(logits: &mut [f32], s: &Sampling, history: &[u32], mask: Option<&[u32]>) -> Vec<(u32, f64)> {
     let n = logits.len();
     if let Some(m) = mask {
         for (i, l) in logits.iter_mut().enumerate() {
@@ -94,11 +111,8 @@ pub fn sample(logits: &mut [f32], s: &Sampling, history: &[u32], mask: Option<&[
             }
         }
     }
-    if s.ban >= 0 && (s.ban as usize) < n {
-        logits[s.ban as usize] = f32::NEG_INFINITY;
-    }
     if s.penalized() {
-        let window = &history[history.len().saturating_sub(s.last_n as usize)..];
+        let window = &history[history.len().saturating_sub((s.last_n as usize).min(MAX_PENALIZED))..];
         let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
         for &t in window {
             *counts.entry(t).or_default() += 1;
@@ -112,51 +126,49 @@ pub fn sample(logits: &mut [f32], s: &Sampling, history: &[u32], mask: Option<&[
             *l -= s.presence_penalty + s.frequency_penalty * c as f32;
         }
     }
-    let argmax = || logits.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &l)| if l > b.1 { (i, l) } else { b });
-    let (best, m) = argmax();
-    if s.temperature <= 0.0 || m == f32::NEG_INFINITY {
-        return best as u32;
+    if s.ban >= 0 && (s.ban as usize) < n {
+        logits[s.ban as usize] = f32::NEG_INFINITY;
     }
-    // candidates: tokens within e^-30 of the best at temperature max(1, T) (the rest has no mass that counts)
+    let (best, m) = logits.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &l)| if l > b.1 { (i, l) } else { b });
+    if s.temperature <= 0.0 || s.top_k == 1 || m == f32::NEG_INFINITY {
+        return vec![(best as u32, 1.0)];
+    }
+    // candidates: tokens within 30 max(1, T) of the best logit (the rest has no mass that counts)
     let cut = m - 30.0 * s.temperature.max(1.0);
     let mut cand: Vec<(u32, f32)> = logits.iter().enumerate().filter(|&(_, &l)| l >= cut).map(|(i, &l)| (i as u32, l)).collect();
-    let desc = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
+    let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     if s.top_k > 0 && cand.len() > s.top_k as usize {
-        cand.select_nth_unstable_by(s.top_k as usize - 1, desc);
+        cand.select_nth_unstable_by(s.top_k as usize - 1, order);
         cand.truncate(s.top_k as usize);
     }
-    cand.sort_unstable_by(desc);
+    cand.sort_unstable_by(order);
     // top-p and min-p on the untempered distribution
-    let probs: Vec<f64> = {
-        let e: Vec<f64> = cand.iter().map(|&(_, l)| ((l - m) as f64).exp()).collect();
-        let z: f64 = e.iter().sum();
-        e.into_iter().map(|x| x / z).collect()
-    };
+    let e: Vec<f64> = cand.iter().map(|&(_, l)| ((l - m) as f64).exp()).collect();
+    let total: f64 = e.iter().sum();
     let mut keep = cand.len();
     if s.top_p < 1.0 {
         let mut acc = 0.0;
-        for (i, p) in probs.iter().enumerate() {
-            acc += p;
-            if acc >= s.top_p as f64 {
+        for (i, x) in e.iter().enumerate() {
+            acc += x;
+            if acc >= s.top_p as f64 * total {
                 keep = i + 1;
                 break;
             }
         }
     }
     if s.min_p > 0.0 {
-        let floor = probs[0] * s.min_p as f64;
-        keep = keep.min(probs.iter().take_while(|&&p| p >= floor).count().max(1));
+        let floor = m + (s.min_p as f64).ln() as f32;
+        keep = keep.min(cand.iter().take_while(|&&(_, l)| l >= floor).count()).max(1);
     }
     cand.truncate(keep.max(1));
     let w: Vec<f64> = cand.iter().map(|&(_, l)| (((l - m) / s.temperature) as f64).exp()).collect();
-    let mut r = rng.next_f64() * w.iter().sum::<f64>();
-    for (i, x) in w.iter().enumerate() {
-        r -= x;
-        if r < 0.0 {
-            return cand[i].0;
-        }
-    }
-    cand[cand.len() - 1].0
+    let z: f64 = w.iter().sum();
+    cand.iter().zip(w).map(|(&(t, _), x)| (t, x / z)).collect()
+}
+
+/// FLASHQWEN_CPU_SAMPLING=1: sample on the CPU from the logits read back (the reference for the GPU sampler).
+fn cpu_sampling() -> bool {
+    std::env::var("FLASHQWEN_CPU_SAMPLING").is_ok_and(|v| v == "1")
 }
 
 /// Copies of the recurrent device state after `tokens`.
@@ -189,6 +201,56 @@ impl Engine {
         v.push((self.sc.logits.ptr, self.sc.logits.bytes));
         v.push((self.sc.next.ptr, self.sc.next.bytes));
         v
+    }
+
+    /// Sample the next token on the GPU from the logits left by the last step or prefill (they are changed), with
+    /// the rules of `sample`; `ctr` seeds the draw with the request's seed. With `stage` the token is also left as
+    /// the next step's input (right after a step, whose argmax moved the position on).
+    fn sample_gpu(&self, s: &Sampling, ctr: u64, stage: bool) -> Result<u32> {
+        let mut npen = 0;
+        if s.penalized() {
+            let window = &self.tokens[self.tokens.len().saturating_sub((s.last_n as usize).min(MAX_PENALIZED))..];
+            let mut counts: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
+            for &t in window {
+                *counts.entry(t).or_default() += 1;
+            }
+            let pairs: Vec<i32> = counts.iter().flat_map(|(&t, &c)| [t as i32, c]).collect();
+            npen = counts.len();
+            self.gpu.write(self.sc.pen.ptr, flashqwen_cuda::as_bytes(&pairs))?;
+        }
+        let sc = &self.sc;
+        self.gpu.launch(
+            "fq_sample",
+            (1, 1),
+            1024,
+            &[
+                (&sc.logits).into(),
+                Arg::I32(self.cfg.n_vocab as i32),
+                Arg::F32(s.temperature),
+                Arg::F32(s.top_p),
+                Arg::F32(s.min_p),
+                Arg::I32(s.top_k),
+                Arg::I64(s.seed as i64),
+                Arg::I64(ctr as i64),
+                (&sc.pen).into(),
+                Arg::I32(npen as i32),
+                Arg::F32(s.repeat_penalty),
+                Arg::F32(s.presence_penalty),
+                Arg::F32(s.frequency_penalty),
+                Arg::I32(s.ban),
+                (&sc.next).into(),
+                Arg::Ptr(if stage { sc.tok.ptr } else { 0 }),
+            ],
+        )?;
+        Ok(self.gpu.read::<i32>(sc.next.ptr, 1)?[0] as u32)
+    }
+
+    /// Run `token` through the model and sample the next one on the GPU (it stays staged as the next input).
+    fn step_sampled(&mut self, token: u32, s: &Sampling) -> Result<u32> {
+        self.enqueue_step(token)?;
+        let next = self.sample_gpu(s, self.tokens.len() as u64, true)?;
+        self.staged = Some((next, self.tokens.len()));
+        Ok(next)
     }
 
     /// Keep the recurrent state after the current tokens (one snapshot; the buffers are allocated once).
@@ -273,6 +335,8 @@ impl Engine {
         }
         let mut rng = Rng::new(s.seed);
         let greedy = s.is_greedy() && mask.is_none();
+        // structured output reads the logits and samples on the CPU (the mask); otherwise the GPU samples
+        let on_gpu = !greedy && !cpu_sampling() && mask.is_none();
         let mut pick = |eng: &Engine, logits: Option<Vec<f32>>| -> Result<u32> {
             let mut lg = match logits {
                 Some(l) => l,
@@ -281,7 +345,13 @@ impl Engine {
             let m = mask.as_mut().and_then(|f| f());
             Ok(sample(&mut lg, s, &eng.tokens, m.as_deref(), &mut rng))
         };
-        let mut next = if greedy { self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32 } else { pick(self, None)? };
+        let mut next = if greedy {
+            self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32
+        } else if on_gpu {
+            self.sample_gpu(s, self.tokens.len() as u64, false)?
+        } else {
+            pick(self, None)?
+        };
         loop {
             out.push(next);
             if !on_token(next) || out.len() >= max_new || self.tokens.len() >= self.max_ctx {
@@ -289,6 +359,8 @@ impl Engine {
             }
             next = if greedy {
                 self.step_greedy(next)?
+            } else if on_gpu {
+                self.step_sampled(next, s)?
             } else {
                 let lg = self.step(next)?;
                 pick(self, Some(lg))?

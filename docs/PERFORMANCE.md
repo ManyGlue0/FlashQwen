@@ -19,6 +19,11 @@ token attends to only 8,192 selected cells; what grows is the indexer's scoring 
 block and layer) and the selection of the top 2,048 (a radix select in one 1024-thread block). Prefill slows
 because every chunk scores and selects for each of its tokens.
 
+Through `serve`, sampled decoding (temperature, top-k/top-p/min-p, penalties) runs at 154 to 165 tok/s on a short
+prompt: the sampler is one GPU kernel after the step (penalties, a candidate cut, a bitonic sort of up to 1,024
+candidates, the draw), and only the token comes back. Sampling on the CPU from the logits read back
+(`FLASHQWEN_CPU_SAMPLING=1`, and always with structured output) gives 125 to 131 tok/s.
+
 ## KV cache formats
 
 The 11 sparse attention layers keep keys and values per position (2 KV heads of 256 channels each). DeltaNet layers

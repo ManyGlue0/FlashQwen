@@ -449,3 +449,188 @@ FQ_EXTERN void fq_argmax_final(const float* __restrict__ pv, const int* __restri
         if (pos_inc) pos_inc[0] += 1;
     }
 }
+
+// ---- sampling ------------------------------------------------------------------------------------------------
+
+// One block of 1024 threads samples the next token from x[0..n) (changed in place), with the rules of the CPU
+// sampler (engine model/generate.rs): penalties on the npen distinct tokens pen[2 i] seen pen[2 i + 1] times
+// (l = l > 0 ? l / rp : l rp, then l -= count fp + pp); `ban` (-1: none) never sampled; candidates within
+// 30 max(1, T) of the best logit (the bound tightened while more than CAP remain), sorted by logit (ties by index),
+// cut to top_k (0: off), then top-p and min-p on the untempered probabilities, and one drawn at temperature T > 0
+// with a counter-based RNG (seed, ctr). The token goes to out[0] and out2[0] (the next step's input).
+namespace smp {
+constexpr int CAP = 1024;
+__device__ __forceinline__ unsigned long long splitmix(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+}  // namespace smp
+
+FQ_EXTERN void __launch_bounds__(1024) fq_sample(float* __restrict__ x, int n, float T, float top_p, float min_p, int top_k, long long seed,
+                                                 long long ctr, const int* __restrict__ pen, int npen, float rp, float pp, float fp, int ban,
+                                                 int* __restrict__ out, int* __restrict__ out2) {
+    using namespace smp;
+    __shared__ float cl[CAP];
+    __shared__ int ci[CAP];
+    __shared__ float wv[32];
+    __shared__ int wi[32];
+    __shared__ int ncand, s_tok;
+    __shared__ float s_max;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nt = blockDim.x;
+    for (int k = tid; k < npen; k += nt) {
+        const int t = pen[2 * k];
+        if (t >= 0 && t < n && x[t] != -INFINITY) {
+            float l = x[t];
+            l = l > 0.0f ? l / rp : l * rp;
+            x[t] = l - (float)pen[2 * k + 1] * fp - pp;
+        }
+    }
+    __syncthreads();
+    if (tid == 0 && ban >= 0 && ban < n) x[ban] = -INFINITY;
+    __syncthreads();
+    float v = -INFINITY;
+    int idx = 0x7fffffff;
+    for (int i = tid; i < n; i += nt) {
+        const float t = x[i];
+        if (t > v) v = t, idx = i;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (ov > v || (ov == v && oi < idx)) v = ov, idx = oi;
+    }
+    if (lane == 0) wv[warp] = v, wi[warp] = idx;
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < (nt >> 5) ? wv[lane] : -INFINITY;
+        idx = lane < (nt >> 5) ? wi[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (ov > v || (ov == v && oi < idx)) v = ov, idx = oi;
+        }
+        if (lane == 0) s_max = v, s_tok = idx;
+    }
+    __syncthreads();
+    const float M = s_max;
+    if (T > 0.0f && top_k != 1 && M != -INFINITY) {
+        float span = 30.0f * fmaxf(T, 1.0f);
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            if (tid == 0) ncand = 0;
+            __syncthreads();
+            int mine = 0;
+            for (int i = tid; i < n; i += nt) mine += x[i] >= M - span;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mine += __shfl_xor_sync(0xffffffffu, mine, o);
+            if (lane == 0) atomicAdd(&ncand, mine);
+            __syncthreads();
+            const int c = ncand;
+            __syncthreads();
+            if (c <= CAP) break;
+            span *= 0.5f;
+        }
+        if (tid == 0) ncand = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += nt) {
+            const float t = x[i];
+            if (t >= M - span) {
+                const int slot = atomicAdd(&ncand, 1);
+                if (slot < CAP) cl[slot] = t, ci[slot] = i;
+            }
+        }
+        __syncthreads();
+        const int c = min(ncand, CAP);
+        for (int i = c + tid; i < CAP; i += nt) cl[i] = -INFINITY, ci[i] = 0x7fffffff;
+        __syncthreads();
+        // bitonic sort: descending logit, ascending index on ties
+        for (int k = 2; k <= CAP; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < CAP; i += nt) {
+                    const int l = i ^ j;
+                    if (l > i) {
+                        const bool desc = (i & k) == 0;
+                        const bool i_first = cl[i] > cl[l] || (cl[i] == cl[l] && ci[i] < ci[l]);
+                        if (desc != i_first) {
+                            const float tl = cl[i];
+                            cl[i] = cl[l], cl[l] = tl;
+                            const int ti = ci[i];
+                            ci[i] = ci[l], ci[l] = ti;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (warp == 0) {
+            const int kmax = top_k > 0 ? min(c, top_k) : c;
+            // untempered probabilities (unnormalized: e^(l - M)) and their total
+            float total = 0.0f;
+            for (int i = lane; i < kmax; i += 32) total += expf(cl[i] - M);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) total += __shfl_xor_sync(0xffffffffu, total, o);
+            int kept = kmax;
+            if (top_p < 1.0f) {
+                const float target = top_p * total;
+                float run = 0.0f;
+                for (int base = 0; base < kmax; base += 32) {
+                    const int i = base + lane;
+                    float e = i < kmax ? expf(cl[i] - M) : 0.0f;
+#pragma unroll
+                    for (int o = 1; o < 32; o <<= 1) {
+                        const float t = __shfl_up_sync(0xffffffffu, e, o);
+                        if (lane >= o) e += t;
+                    }
+                    const unsigned m = __ballot_sync(0xffffffffu, i < kmax && run + e >= target);
+                    if (m) {
+                        kept = base + __ffs(m);
+                        break;
+                    }
+                    run += __shfl_sync(0xffffffffu, e, 31);
+                }
+            }
+            if (min_p > 0.0f) {
+                // p_i >= min_p p_0  <=>  l_i >= l_0 + ln(min_p)
+                const float floor_l = M + logf(min_p);
+                int cnt = 0;
+                for (int i = lane; i < kept; i += 32) cnt += cl[i] >= floor_l;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+                kept = max(1, min(kept, cnt));  // sorted: the ones above the floor are a prefix
+            }
+            // tempered weights over the kept prefix, then the draw
+            float wsum = 0.0f;
+            for (int i = lane; i < kept; i += 32) wsum += expf((cl[i] - M) / T);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+            const unsigned long long h = splitmix((unsigned long long)seed ^ splitmix((unsigned long long)ctr + 0x51ED27ull));
+            const float target = (float)((double)(h >> 11) * (1.0 / 9007199254740992.0)) * wsum;
+            int tok = ci[kept - 1];
+            float run = 0.0f;
+            for (int base = 0; base < kept; base += 32) {
+                const int i = base + lane;
+                float e = i < kept ? expf((cl[i] - M) / T) : 0.0f;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const float t = __shfl_up_sync(0xffffffffu, e, o);
+                    if (lane >= o) e += t;
+                }
+                const unsigned m = __ballot_sync(0xffffffffu, i < kept && run + e > target);
+                if (m) {
+                    tok = ci[base + __ffs(m) - 1];
+                    break;
+                }
+                run += __shfl_sync(0xffffffffu, e, 31);
+            }
+            if (lane == 0) s_tok = tok;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out[0] = s_tok;
+        if (out2) out2[0] = s_tok;
+    }
+}

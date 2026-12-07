@@ -136,6 +136,8 @@ struct Scratch {
     amax_v: DevBuf,
     amax_i: DevBuf,
     next: DevBuf,
+    /// the sampler's penalized tokens: (token, count) pairs
+    pen: DevBuf,
 }
 
 /// The combine still to apply to h before the next use (h += y * 2 sigmoid(inject)): none, with y in sc.y, or
@@ -496,6 +498,7 @@ impl Engine {
             amax_v: f32buf(&gpu, AMAX_BLOCKS)?,
             amax_i: gpu.alloc(AMAX_BLOCKS * 4)?,
             next: gpu.alloc(4)?,
+            pen: gpu.alloc(generate::MAX_PENALIZED * 8)?,
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
