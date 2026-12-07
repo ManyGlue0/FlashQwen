@@ -114,6 +114,8 @@ pub(super) enum Kind {
     Rerun,
     MtpRows,
     MtpStep,
+    /// a rollback's copies (by the tokens kept)
+    Keep,
 }
 
 /// Most tokens of a speculative verify pass (the next token and up to 7 drafts).
@@ -357,9 +359,13 @@ impl Engine {
         let engram = |eng: &Engine| -> Result<()> {
             // the engram rows, gathered on the CPU while the GPU runs the layers before
             if eng.cfg.ple.is_some() && split < eng.cfg.n_layer {
+                let te = std::time::Instant::now();
                 let mut e = Vec::with_capacity(t * eng.cfg.n_embd);
                 for p in pos0..pos0 + t {
                     e.extend(eng.engram_rows(p)?);
+                }
+                if kind.is_some() {
+                    eng.engram_ms.set(eng.engram_ms.get() + te.elapsed().as_secs_f64() * 1e3);
                 }
                 eng.gpu.write(b.e.ptr, flashqwen_cuda::as_bytes(&e))?;
             }
@@ -483,8 +489,9 @@ impl Engine {
         Ok(())
     }
 
-    /// The head's rows `toks` at positions q0.. (residuals in mtp_h rows 0..): the draft after the last one.
-    pub(super) fn mtp_rows(&mut self, toks: &[u32], q0: usize) -> Result<u32> {
+    /// Queue the head's rows `toks` at positions q0.. (residuals in mtp_h rows 0..): the draft after the last one
+    /// goes to sc.dnext.
+    pub(super) fn mtp_rows(&mut self, toks: &[u32], q0: usize) -> Result<()> {
         self.ensure_batch(toks.len())?;
         let b = self.batch.as_ref().unwrap();
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
@@ -494,8 +501,7 @@ impl Engine {
         b.short.set(true);
         let r = self.run_pass(Kind::MtpRows, toks.len(), &|| self.mtp_b(toks.len(), true));
         b.short.set(false);
-        r?;
-        Ok(self.gpu.read::<i32>(self.sc.dnext.ptr, 1)?[0] as u32)
+        r
     }
 
     /// A short pass `f` of `t` tokens as one CUDA graph (captured on first use), or eagerly.
@@ -634,7 +640,79 @@ impl Engine {
             Pend::Moe => (0, f(&b.ed, eu * d)),
         };
         let lr = c.n_expert + 1;
-        if n * d / 256 < 2 * self.gpu.info.sm_count as usize {
+        let few = n * d / 256 < 2 * self.gpu.info.sm_count as usize;
+        if few && self.hc_fused(hc) && !std::env::var("FLASHQWEN_NO_HC_T").is_ok_and(|v| v == "1") {
+            // a few tokens: the token step's three fused kernels with a token grid dimension (the mix weights
+            // stay in L2 across the tokens), then x quantized for the block's projections
+            let nb = d / 256;
+            self.gpu.launch3(
+                "fq_hc_norm_t",
+                (hcn as u32, nb as u32, n as u32),
+                256,
+                0,
+                &[
+                    Arg::Ptr(f(&b.h, hcn * d)),
+                    Arg::Ptr(y),
+                    Arg::Ptr(f(&b.inject, hcn)),
+                    Arg::Ptr(ed),
+                    Arg::Ptr(f(&b.wts, eu)),
+                    Arg::Ptr(b.ed.at((t * eu + r0) * d * 4)),
+                    Arg::Ptr(f(&b.router, lr)),
+                    Arg::I32(lr as i32),
+                    Arg::I32(c.n_expert as i32),
+                    Arg::I32(eu as i32),
+                    Arg::Ptr(hc.norm),
+                    (&b.q8.xq).into(),
+                    (&b.q8.xd).into(),
+                    (&b.ws).into(),
+                    Arg::I32(d as i32),
+                ],
+            )?;
+            let tp = ops::tpr(&self.gpu, nr, hc.down.k, n).clamp(32, 64);
+            let inj = if hc.has_inject { b.inject.ptr } else { 0 };
+            self.launch(
+                &format!("fq_hc_down_t_{}", hc.down.fmt),
+                ((nr * tp).div_ceil(256) as u32, n as u32),
+                256,
+                &[
+                    (&b.q8.xq).into(),
+                    (&b.q8.xd).into(),
+                    Arg::Ptr(hc.down.ptr),
+                    Arg::I32(nr as i32),
+                    Arg::I32(d as i32),
+                    Arg::I32(r as i32),
+                    Arg::I32(hcn as i32),
+                    (&b.li).into(),
+                    Arg::Ptr(inj),
+                    Arg::I32(tp as i32),
+                    (&b.ws).into(),
+                    Arg::I32(nb as i32),
+                    Arg::F32(c.rms_eps),
+                ],
+            )?;
+            let e = 32 / hcn;
+            self.launch(
+                &format!("fq_hc_mix2_t_{}", hc.up.fmt),
+                ((d / e) as u32, n as u32),
+                256,
+                &[
+                    (&b.li).into(),
+                    Arg::Ptr(hc.up.ptr),
+                    Arg::Ptr(f(&b.h, hcn * d)),
+                    Arg::Ptr(hc.norm),
+                    (&b.ws).into(),
+                    Arg::I32(nb as i32),
+                    Arg::F32(c.rms_eps),
+                    (&b.gate).into(),
+                    (&b.x).into(),
+                    Arg::I32(hcn as i32),
+                    Arg::I32(d as i32),
+                    Arg::I32(r as i32),
+                ],
+            )?;
+            return b.q8.quantize(&self.gpu, b.x.ptr, n * d);
+        }
+        if few {
             // a few tokens: over the column slabs, in two kernels (the per-token kernel would run n blocks); the
             // slabs' sums of squares go through the split-K scratch, free until the projections
             let nb = (d / 256) as u32;
@@ -780,18 +858,22 @@ impl Engine {
         let sl = self.slots.as_ref().expect("rollback slots");
         ensure!(m >= 1 && m <= sl.ns, "rollback to {m} tokens with {} slots", sl.ns);
         let k = m - 1;
-        for (st, (a, c)) in self.states[..self.cfg.n_layer].iter().zip(&sl.layer) {
-            match st {
-                LayerState::Delta { conv, s } => {
-                    self.gpu.copy(s.ptr, a.at(k * s.bytes), s.bytes)?;
-                    self.gpu.copy(conv.ptr, c.as_ref().unwrap().at(k * conv.bytes), conv.bytes)?;
+        let copies = || -> Result<()> {
+            for (st, (a, c)) in self.states[..self.cfg.n_layer].iter().zip(&sl.layer) {
+                match st {
+                    LayerState::Delta { conv, s } => {
+                        self.gpu.copy(s.ptr, a.at(k * s.bytes), s.bytes)?;
+                        self.gpu.copy(conv.ptr, c.as_ref().unwrap().at(k * conv.bytes), conv.bytes)?;
+                    }
+                    LayerState::Attn { kraw, .. } => self.gpu.copy(kraw.ptr, a.at(k * kraw.bytes), kraw.bytes)?,
                 }
-                LayerState::Attn { kraw, .. } => self.gpu.copy(kraw.ptr, a.at(k * kraw.bytes), kraw.bytes)?,
             }
-        }
-        if let (Some(p), Some(ps)) = (&self.ple_state, &sl.ple) {
-            self.gpu.copy(p.ptr, ps.at(k * p.bytes), p.bytes)?;
-        }
+            if let (Some(p), Some(ps)) = (&self.ple_state, &sl.ple) {
+                self.gpu.copy(p.ptr, ps.at(k * p.bytes), p.bytes)?;
+            }
+            Ok(())
+        };
+        self.run_pass(Kind::Keep, m, &copies)?;
         self.tokens.truncate(pos0 + m);
         self.staged = None;
         Ok(())

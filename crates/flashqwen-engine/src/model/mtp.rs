@@ -67,24 +67,34 @@ impl Engine {
     /// entries are put back afterwards (their positions get real rows later; the ring still holds keys of the
     /// block being filled).
     fn mtp_draft(&mut self, toks: &[u32], q0: usize, n: usize) -> Result<Vec<u32>> {
-        let mut d = vec![self.mtp_rows(toks, q0)?];
+        // the engram rows of the next verify pass's tokens are gathered while the GPU drafts: the last token here
+        // (at position p) during the rows' pass, each draft during the next draft step
+        let p = q0 + toks.len() - 1;
+        let dnext = |eng: &Engine| -> Result<u32> { Ok(eng.gpu.read::<i32>(eng.sc.dnext.ptr, 1)?[0] as u32) };
+        let mut ctx: Vec<u32> = self.tokens[..p.min(self.tokens.len())].iter().rev().take(2).rev().copied().collect();
+        self.mtp_rows(toks, q0)?;
+        self.engram_prepare(p, &ctx, toks[toks.len() - 1])?;
+        ctx.push(toks[toks.len() - 1]);
+        let mut d = vec![dnext(self)?];
         if n > 1 {
             let LayerState::Attn { kraw, .. } = &self.states[self.cfg.n_layer] else { unreachable!() };
             let (ring, save) = (kraw.ptr, self.mtp_ring.as_ref().unwrap());
             self.gpu.copy(save.ptr, ring, save.bytes)?;
-            let p = q0 + toks.len();
             for i in 1..n {
-                if p + i > self.max_ctx {
+                if p + i + 1 > self.max_ctx {
                     break;
                 }
                 self.gpu.write(self.sc.tok.ptr, &(d[i - 1] as i32).to_le_bytes())?;
-                self.gpu.write(self.sc.pos.ptr, &((p + i - 1) as i32).to_le_bytes())?;
+                self.gpu.write(self.sc.pos.ptr, &((p + i) as i32).to_le_bytes())?;
                 self.run_pass(super::prefill::Kind::MtpStep, 1, &|| self.mtp_step())?;
-                d.push(self.gpu.read::<i32>(self.sc.dnext.ptr, 1)?[0] as u32);
+                self.engram_prepare(p + i, &ctx, d[i - 1])?;
+                ctx.push(d[i - 1]);
+                d.push(dnext(self)?);
             }
             self.gpu.copy(ring, save.ptr, save.bytes)?;
             self.staged = None;
         }
+        self.engram_prepare(p + d.len(), &ctx, d[d.len() - 1])?;
         Ok(d)
     }
 
@@ -192,7 +202,7 @@ impl Engine {
         }
         if timing {
             let p = self.spec.passes.max(1) as f64;
-            eprintln!("per pass: snapshot {:.2} ms, verify {:.2} ms (queuing {:.2}), rollback {:.2} ms, drafts {:.2} ms", tm[0] / p, tm[1] / p, self.enqueue_ms.get() / p, tm[2] / p, tm[3] / p);
+            eprintln!("per pass: snapshot {:.2} ms, verify {:.2} ms (queuing {:.2}, engram rows {:.2}), rollback {:.2} ms, drafts {:.2} ms", tm[0] / p, tm[1] / p, self.enqueue_ms.get() / p, self.engram_ms.get() / p, tm[2] / p, tm[3] / p);
         }
         Ok(())
     }

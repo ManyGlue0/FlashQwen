@@ -216,6 +216,10 @@ pub struct Engine {
     pub spec: SpecStats,
     /// (timing) host time spent queuing verify passes
     pub enqueue_ms: std::cell::Cell<f64>,
+    /// (timing) host time gathering engram rows for short passes
+    pub engram_ms: std::cell::Cell<f64>,
+    /// engram rows gathered ahead: (position, its tokens back to the n-gram's first, rows)
+    engram_pre: RefCell<Vec<(usize, Vec<u32>, Vec<f32>)>>,
     engram: Option<Engram>,
     ple_state: Option<DevBuf>,
     /// RoPE frequencies theta_scale^p (p < n_rot / 2) as ggml computes them in f32
@@ -417,6 +421,31 @@ fn kv_oom(cfg: &Config, max_ctx: usize, (k, v): (KvType, KvType)) -> String {
     )
 }
 
+/// The engram rows of the token at `pos` of `tokens` (n_heads x head_dim values), dequantized and scaled.
+fn engram_rows(cfg: &Config, model: &Model, eg: Option<&Engram>, tokens: &[u32], pos: usize) -> Result<Vec<f32>> {
+    let (Some(p), Some(eg)) = (&cfg.ple, eg) else { bail!("no engram") };
+    let tok = tokens[pos];
+    let prev: Vec<Option<u32>> = (1..p.ngram).map(|j| pos.checked_sub(j).map(|i| tokens[i])).collect();
+    let mut rows = vec![0u32; p.n_heads()];
+    p.rows(tok, &prev, &mut rows);
+    let fmt = eg.t.ty.id();
+    let rb = codecs::row_bytes(fmt, p.head_dim);
+    let data = model.data(&eg.t);
+    let ranges: Vec<(usize, usize)> = rows.iter().map(|&r| (r as usize * rb, rb)).filter(|&(o, n)| o + n <= data.len()).collect();
+    // rows not yet in RAM (until the background read of the table is through) load concurrently
+    model.prefetch(&eg.t, &ranges);
+    let mut e = Vec::with_capacity(p.n_heads() * p.head_dim);
+    for &r in &rows {
+        let off = r as usize * rb;
+        ensure!(off + rb <= data.len(), "engram row {r} out of range");
+        codecs::dequant_row_into(fmt, &data[off..off + rb], p.head_dim, &mut e);
+    }
+    if eg.scale != 1.0 {
+        e.iter_mut().for_each(|v| *v *= eg.scale);
+    }
+    Ok(e)
+}
+
 fn f32buf(gpu: &Gpu, n: usize) -> Result<DevBuf> {
     gpu.alloc(n * 4)
 }
@@ -593,7 +622,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), engram_ms: Default::default(), engram_pre: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -810,27 +839,30 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
 
     /// The engram rows of the token at `pos` of self.tokens (n_heads x head_dim values), dequantized and scaled.
     fn engram_rows(&self, pos: usize) -> Result<Vec<f32>> {
-        let (Some(p), Some(eg)) = (&self.cfg.ple, &self.engram) else { bail!("no engram") };
-        let tok = self.tokens[pos];
-        let prev: Vec<Option<u32>> = (1..p.ngram).map(|j| pos.checked_sub(j).map(|i| self.tokens[i])).collect();
-        let mut rows = vec![0u32; p.n_heads()];
-        p.rows(tok, &prev, &mut rows);
-        let fmt = eg.t.ty.id();
-        let rb = codecs::row_bytes(fmt, p.head_dim);
-        let data = self.model.data(&eg.t);
-        let ranges: Vec<(usize, usize)> = rows.iter().map(|&r| (r as usize * rb, rb)).filter(|&(o, n)| o + n <= data.len()).collect();
-        // rows not yet in RAM (until the background read of the table is through) load concurrently
-        self.model.prefetch(&eg.t, &ranges);
-        let mut e = Vec::with_capacity(p.n_heads() * p.head_dim);
-        for &r in &rows {
-            let off = r as usize * rb;
-            ensure!(off + rb <= data.len(), "engram row {r} out of range");
-            codecs::dequant_row_into(fmt, &data[off..off + rb], p.head_dim, &mut e);
+        // gathered ahead (engram_prepare) for these tokens?
+        let n = self.cfg.ple.as_ref().map_or(1, |p| p.ngram);
+        let ctx = &self.tokens[(pos + 1).saturating_sub(n)..=pos];
+        let mut pre = self.engram_pre.borrow_mut();
+        if let Some(i) = pre.iter().position(|(p, c, _)| *p == pos && c == ctx) {
+            return Ok(pre.swap_remove(i).2);
         }
-        if eg.scale != 1.0 {
-            e.iter_mut().for_each(|v| *v *= eg.scale);
+        pre.clear();
+        drop(pre);
+        engram_rows(&self.cfg, &self.model, self.engram.as_ref(), &self.tokens, pos)
+    }
+
+    /// The engram rows of `tok` at position `pos` after the tokens `prev` (the last ones before it), gathered ahead
+    /// of the pass that runs it (`engram_rows` takes them from there).
+    pub(super) fn engram_prepare(&self, pos: usize, prev: &[u32], tok: u32) -> Result<()> {
+        if self.engram.is_none() {
+            return Ok(());
         }
-        Ok(e)
+        let n = self.cfg.ple.as_ref().map_or(1, |p| p.ngram);
+        let mut ctx: Vec<u32> = prev[prev.len().saturating_sub(n - 1)..].to_vec();
+        ctx.push(tok);
+        let rows = engram_rows(&self.cfg, &self.model, self.engram.as_ref(), &ctx, ctx.len() - 1)?;
+        self.engram_pre.borrow_mut().push((pos, ctx, rows));
+        Ok(())
     }
 
     fn ple(&self, w: &PleW) -> Result<()> {

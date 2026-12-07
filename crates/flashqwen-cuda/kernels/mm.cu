@@ -501,21 +501,46 @@ FQ_EXTERN void fq_sum_parts(const float* __restrict__ parts, int S, long long ps
 // (expert, begin, end, 0), *n_tiles of them. One block of 1024 threads; n_expert <= 1024.
 FQ_EXTERN void __launch_bounds__(1024) fq_moe_group(const int* __restrict__ ids, int n, int n_expert, int BN, int* __restrict__ ent, int4* __restrict__ tiles,
                                                     int* __restrict__ n_tiles) {
-    __shared__ int cnt[1024], off[1024];
-    const int tid = threadIdx.x;
-    for (int e = tid; e < n_expert; e += 1024) cnt[e] = 0;
+    __shared__ int cnt[1024], off[1024], wc[32], wt[32];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    cnt[tid] = 0;
     __syncthreads();
     for (int i = tid; i < n; i += 1024) atomicAdd(&cnt[ids[i]], 1);
     __syncthreads();
-    if (tid == 0) {
-        int o = 0, nt = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            off[e] = o;
-            for (int b = 0; b < cnt[e]; b += BN) tiles[nt++] = make_int4(e, o + b, o + min(b + BN, cnt[e]), 0);
-            o += cnt[e];
+    // exclusive scans of the entry counts and of the tile counts over the experts (thread e: expert e)
+    const int c = tid < n_expert ? cnt[tid] : 0, nt = (c + BN - 1) / BN;
+    int sc = c, st = nt;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int a = __shfl_up_sync(0xffffffffu, sc, o), b = __shfl_up_sync(0xffffffffu, st, o);
+        if (lane >= o) {
+            sc += a;
+            st += b;
         }
-        *n_tiles = nt;
     }
+    if (lane == 31) {
+        wc[w] = sc;
+        wt[w] = st;
+    }
+    __syncthreads();
+    if (w == 0) {
+        int a = wc[lane], b = wt[lane];
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, a, o), y = __shfl_up_sync(0xffffffffu, b, o);
+            if (lane >= o) {
+                a += x;
+                b += y;
+            }
+        }
+        wc[lane] = a;
+        wt[lane] = b;
+    }
+    __syncthreads();
+    const int eo = sc - c + (w > 0 ? wc[w - 1] : 0), to = st - nt + (w > 0 ? wt[w - 1] : 0);
+    off[tid] = eo;
+    for (int b = 0; b < nt; ++b) tiles[to + b] = make_int4(tid, eo + b * BN, eo + min((b + 1) * BN, c), 0);
+    if (tid == 1023) *n_tiles = to + nt;
     __syncthreads();
     for (int i = tid; i < n; i += 1024) ent[atomicAdd(&off[ids[i]], 1)] = i;
 }

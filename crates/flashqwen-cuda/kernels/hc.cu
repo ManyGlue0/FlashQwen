@@ -19,7 +19,7 @@ __device__ __forceinline__ float hc_inv(const float* __restrict__ ssp, int s, in
 // y = sum_e wts[e] ed[e] + sigmoid(sg) sd (fq_moe_sum). Then h * nw quantized to q8_1 (xq, xd: a warp per group as
 // in fq_quant_q8_1; q8_1 is scale-invariant, so the 1 / rms of the norm is applied by its users), and the block's
 // sum of squares of h to ssp[s][blockIdx.y].
-FQ_EXTERN void __launch_bounds__(256) fq_hc_norm(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+__device__ __forceinline__ void hc_norm1(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
                                                  const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
                                                  const float* __restrict__ sg, int n_used, const float* __restrict__ nw, int8_t* __restrict__ xq,
                                                  float* __restrict__ xd, float* __restrict__ ssp, int D) {
@@ -44,6 +44,26 @@ FQ_EXTERN void __launch_bounds__(256) fq_hc_norm(float* __restrict__ h, const fl
     const float d = amax / 127.0f;
     xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(x / d);
     if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
+}
+
+FQ_EXTERN void __launch_bounds__(256) fq_hc_norm(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+                                                 const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
+                                                 const float* __restrict__ sg, int n_used, const float* __restrict__ nw, int8_t* __restrict__ xq,
+                                                 float* __restrict__ xd, float* __restrict__ ssp, int D) {
+    hc_norm1(h, y, inject, ed, wts, sd, sg, n_used, nw, xq, xd, ssp, D);
+}
+
+// fq_hc_norm over T tokens (a short pass): grid (HC, D / 256, T), every buffer [T][...]: h, xq [T][HC D], y [T][D],
+// inject [T][HC], ed [T][n_used][D], sd [T][D], wts [T][n_used], router logits [T][ld] (the shared expert's gate
+// at n_expert), ssp [T][HC][D / 256].
+FQ_EXTERN void __launch_bounds__(256) fq_hc_norm_t(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+                                                   const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
+                                                   const float* __restrict__ logits, int ld, int n_expert, int n_used, const float* __restrict__ nw,
+                                                   int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ ssp, int D) {
+    const int t = blockIdx.z, HC = gridDim.x, NB = gridDim.y;
+    const size_t n = (size_t)HC * D;
+    hc_norm1(h + t * n, y ? y + (size_t)t * D : y, inject ? inject + t * HC : inject, ed ? ed + (size_t)t * n_used * D : ed, wts ? wts + t * n_used : wts,
+             sd ? sd + (size_t)t * D : sd, logits ? logits + (size_t)t * ld + n_expert : logits, n_used, nw, xq + t * n, xd + t * n / 32, ssp + (size_t)t * HC * NB, D);
 }
 
 // Part 1b: rows of the down projection W [NR][HC D] against part 1a's activations, TPR (<= D / 32) threads per row,
@@ -138,6 +158,16 @@ __device__ __forceinline__ void hc_mix2(const float* __restrict__ lo, const uint
                                                           float* __restrict__ gate, float* __restrict__ x, int HC, int D) {        \
         hc_mix2<FM, 8>(lo, W, h, nw, ssp, NB, eps, gate, x, HC, D);                                                               \
     }
+// The same over T tokens (grid y the token): xq / xd [T][HC D], lo [T][R], inject [T][HC], ssp [T][HC][NB], h /
+// gate [T][HC D], x [T][D].
+#define FQ_HC_T_KERNELS(FM)                                                                                                          FQ_EXTERN void __launch_bounds__(256) fq_hc_down_t_##FM(const int8_t* __restrict__ xq, const float* __restrict__ xd,                                                                       const uint8_t* __restrict__ W, int NR, int D, int R, int HC,                                                                       float* __restrict__ lo, float* __restrict__ inject, int tpr,                                                                       const float* __restrict__ ssp, int NB, float eps) {                            const int t = blockIdx.y;                                                                                                        const size_t n = (size_t)HC * D;                                                                                                 xq += t * n;                                                                                                                     xd += t * n / 32;                                                                                                                lo += t * R;                                                                                                                     if (inject) inject += t * HC;                                                                                                    ssp += t * HC * NB;                                                                                                              if (tpr == 64) hc_down<FM, 64>(xq, xd, W, NR, D, R, HC, lo, inject, ssp, NB, eps);                                                else hc_down<FM, 32>(xq, xd, W, NR, D, R, HC, lo, inject, ssp, NB, eps);                                                      }                                                                                                                                FQ_EXTERN void __launch_bounds__(256) fq_hc_mix2_t_##FM(const float* __restrict__ lo, const uint8_t* __restrict__ W,                                                                       const float* __restrict__ h, const float* __restrict__ nw,                                                                         const float* __restrict__ ssp, int NB, float eps,                                                                                  float* __restrict__ gate, float* __restrict__ x, int HC, int D, int R) {         const int t = blockIdx.y;                                                                                                        const size_t n = (size_t)HC * D;                                                                                                 hc_mix2<FM, 8>(lo + t * R, W, h + t * n, nw, ssp + t * HC * NB, NB, eps, gate + t * n, x + (size_t)t * D, HC, D);             }
+FQ_HC_T_KERNELS(8)
+FQ_HC_T_KERNELS(12)
+FQ_HC_T_KERNELS(13)
+FQ_HC_T_KERNELS(14)
+FQ_HC_T_KERNELS(23)
+FQ_HC_T_KERNELS(108)
+
 FQ_HC_KERNELS(8)
 FQ_HC_KERNELS(12)
 FQ_HC_KERNELS(13)
