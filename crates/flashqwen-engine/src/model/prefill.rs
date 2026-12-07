@@ -36,7 +36,7 @@ pub(super) struct Batch {
     tok: DevBuf,
     /// position of the chunk's first token (the kernels add the token's row), and on the host
     pos: DevBuf,
-    pos0: std::cell::Cell<usize>,
+    pub(crate) pos0: std::cell::Cell<usize>,
     x: DevBuf,
     h: DevBuf,
     li: DevBuf,
@@ -95,7 +95,7 @@ pub(super) struct Batch {
     vnext: DevBuf,
     /// a short pass (speculative decoding): attention always through the cell selection, whose launches do not
     /// depend on the position, so the pass can be a CUDA graph
-    short: std::cell::Cell<bool>,
+    pub(crate) short: std::cell::Cell<bool>,
     /// a verify pass: the recurrent state after each token also goes to the rollback slots
     slotting: std::cell::Cell<bool>,
     /// the CUDA graphs of the short passes by (kind, tokens): the part before the engram and the rest
@@ -250,6 +250,7 @@ impl Engine {
     /// Run the prompt `toks` at the next positions; returns the greedy next token (as `step_greedy` after the last).
     pub fn prefill(&mut self, toks: &[u32]) -> Result<u32> {
         if !self.batch_ok() {
+            ensure!(self.inject.borrow().is_empty(), "images need the batched prefill, which this model's shapes or formats do not have");
             let mut next = 0;
             for &t in toks {
                 next = self.step_greedy(t)?;
@@ -404,6 +405,7 @@ impl Engine {
         let c = &self.cfg;
         let (d, hcd) = (c.n_embd, c.hc_dim());
         ops::gather_rows(&self.gpu, &self.embd, b.tok.ptr, t, b.x.ptr)?;
+        self.inject_rows(b.x.ptr, t)?;
         self.launch("fq_hc_init_b", grid(t * hcd), 256, &[(&b.x).into(), (&b.h).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32), Arg::I32((t * hcd) as i32)])?;
         let mut pend = Pend::None;
         for l in 0..self.split_layer() {
@@ -477,6 +479,7 @@ impl Engine {
         let (d, hcd) = (c.n_embd, c.hc_dim());
         self.gpu.set_tag("mtp/");
         ops::gather_rows(&self.gpu, &self.embd, b.tok.ptr, t, b.x.ptr)?;
+        self.inject_rows(b.x.ptr, t)?;
         self.launch("fq_mtp_in", (t as u32, 1), 1024, &[(&b.x).into(), hin.into(), Arg::Ptr(m.enorm), Arg::Ptr(m.hnorm), (&b.xin).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32), Arg::F32(c.rms_eps)])?;
         b.q8.quantize(&self.gpu, b.xin.ptr, t * 2 * hcd)?;
         ops::mm_q(&self.gpu, &m.eh_proj, d, b.q8.xq.ptr, b.q8.xd.ptr, b.h.ptr, d, t * c.hc, None, Some(&b.ws))?;

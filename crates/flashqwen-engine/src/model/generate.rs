@@ -174,6 +174,8 @@ fn cpu_sampling() -> bool {
 /// Copies of the recurrent device state after `tokens`.
 pub(crate) struct Snapshot {
     tokens: Vec<u32>,
+    /// the images among the tokens
+    imgs: Vec<super::ImgSpan>,
     /// (source, copy) per buffer
     bufs: Vec<(u64, DevBuf)>,
 }
@@ -216,13 +218,15 @@ impl Engine {
             for &(src, bytes) in &want {
                 bufs.push((src, self.gpu.alloc(bytes)?));
             }
-            *slot = Some(Snapshot { tokens: Vec::new(), bufs });
+            *slot = Some(Snapshot { tokens: Vec::new(), imgs: Vec::new(), bufs });
         }
         let snap = slot.as_mut().unwrap();
         for (src, copy) in &snap.bufs {
             self.gpu.copy(copy.ptr, *src, copy.bytes)?;
         }
         snap.tokens.clone_from(&self.tokens);
+        let n = self.tokens.len();
+        snap.imgs = self.imgs.iter().filter(|s| s.start < n).copied().collect();
         Ok(())
     }
 
@@ -233,6 +237,10 @@ impl Engine {
         }
         self.tokens.clone_from(&snap.tokens);
         self.staged = None;
+        if self.imgs != snap.imgs {
+            self.imgs.clone_from(&snap.imgs);
+            self.mrope_sync()?;
+        }
         Ok(())
     }
 
@@ -313,11 +321,20 @@ impl Engine {
     pub fn begin(&mut self, prompt: &[u32], snapshot: bool) -> Result<usize> {
         ensure!(!prompt.is_empty(), "empty prompt");
         ensure!(prompt.len() <= self.max_ctx, "prompt is {} tokens; the context is {}", prompt.len(), self.max_ctx);
-        let p = self.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let images = std::mem::take(&mut self.next_images);
+        let spans = self.image_spans(prompt, &images)?;
+        let mut p = self.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        // an image of the cache that is not the prompt's (same placeholders, other pixels) ends the shared prefix
+        for s in &self.imgs {
+            if s.start < p && !spans.contains(s) {
+                p = p.min(s.start);
+            }
+        }
         let snap = self.snapshot_tokens().len();
+        let snap_ok = snap > 0 && prompt.starts_with(self.snapshot_tokens()) && self.snap.as_ref().is_some_and(|s| s.imgs.iter().all(|i| spans.contains(i)));
         let reused = if p == self.tokens.len() && p > 0 {
             p
-        } else if snap > 0 && prompt.starts_with(self.snapshot_tokens()) {
+        } else if snap_ok {
             // (a reset forgets the snapshot: its KV cache positions may have been overwritten since)
             self.restore()?;
             snap
@@ -325,13 +342,54 @@ impl Engine {
             self.reset()?;
             0
         };
+        if self.imgs != spans {
+            self.imgs.clone_from(&spans);
+            self.mrope_sync()?;
+        }
         if reused < prompt.len() {
-            self.prefill(&prompt[reused..])?;
+            // encode the images with cells still to run
+            let mut inj = Vec::new();
+            for (s, (_, img)) in spans.iter().zip(&images) {
+                if s.end() > reused {
+                    let v = self.vision.as_ref().expect("checked by image_spans");
+                    let rows = match self.image_rows_override.take() {
+                        Some(r) => self.gpu.upload_f32(&r)?,
+                        None => v.encode(&self.gpu, img)?,
+                    };
+                    inj.push((s.start, s.nx * s.ny, rows));
+                }
+            }
+            *self.inject.borrow_mut() = inj;
+            let r = self.prefill(&prompt[reused..]);
+            self.inject.borrow_mut().clear();
+            r?;
         }
         if snapshot && self.snapshot_tokens() != prompt {
             self.snapshot()?;
         }
         Ok(reused)
+    }
+
+    /// The cache spans of a prompt's images (`set_images`), checked: each image's placeholders are where it says
+    /// and every image token of the prompt belongs to an image.
+    fn image_spans(&self, prompt: &[u32], images: &[(usize, crate::vision::Prepared)]) -> Result<Vec<super::ImgSpan>> {
+        let img_tok = self.image_token();
+        let mut spans = Vec::with_capacity(images.len());
+        let mut covered = 0;
+        for (start, img) in images {
+            ensure!(self.vision.is_some(), "image input needs the image encoder (--mmproj)");
+            let (nx, ny) = img.grid();
+            let s = super::ImgSpan { start: *start, nx, ny, hash: img.hash };
+            ensure!(spans.last().is_none_or(|l: &super::ImgSpan| l.end() <= s.start), "images out of order or overlapping");
+            ensure!(s.end() <= prompt.len() && prompt[s.start..s.end()].iter().all(|&t| t == img_tok), "image at token {start}: its {} placeholder tokens are not there", nx * ny);
+            covered += nx * ny;
+            spans.push(s);
+        }
+        if img_tok != 0 {
+            let n = prompt.iter().filter(|&&t| t == img_tok).count();
+            ensure!(n == covered, "the prompt has {n} image placeholder tokens, the images {covered}");
+        }
+        Ok(spans)
     }
 
     /// Generate after `prompt`: up to `max_new` tokens, each passed to `on_token` (false stops). `mask` is asked

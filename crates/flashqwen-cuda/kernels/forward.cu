@@ -141,10 +141,10 @@ FQ_EXTERN void __launch_bounds__(128) fq_dn_out_q8(const float* __restrict__ o, 
 // element i. The angle as ggml computes it, pos * theta_scale^p in float (freq[p] = theta_scale^p, a host-made
 // table: fast-math powf is too coarse); reduced to [-pi, pi] in double before the fast-math sine and cosine,
 // which are only accurate on small arguments (long positions reach 1e6 radians).
-__device__ __forceinline__ float rope_at(const float* t, int i, int pos, int n_rot, const float* __restrict__ freq) {
+__device__ __forceinline__ float rope_at(const float* t, int i, int cell, int n_rot, const float* __restrict__ freq) {
     if (i >= n_rot) return t[i];
     const int half = n_rot / 2, p = i % half;
-    const float theta = (float)pos * freq[p];
+    const float theta = (float)mrope_pos(freq, n_rot, cell, p) * freq[p];
     const double td = (double)theta;
     const float r = (float)(td - 6.283185307179586 * rint(td * 0.15915494309189535));
     float sn, cs;

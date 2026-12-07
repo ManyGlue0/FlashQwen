@@ -596,6 +596,9 @@ pub fn mtpcheck(args: &[String]) -> Result<()> {
 /// print the timing and, with --ref (a refdump --mmproj dump), the error against llama.cpp's image embeddings.
 pub fn visioncheck(args: &[String]) -> Result<()> {
     use flashqwen_engine::vision::{Vision, decode_image};
+    if let Some(m) = args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)) {
+        return visioncheck_text(args, m);
+    }
     let gpu = flashqwen_cuda::Gpu::new(0)?;
     let v = Vision::load(&gpu, &args[1], num_arg(args, "--image-min-tokens", 0)?, num_arg(args, "--image-max-tokens", 0)?)?;
     let img = decode_image(&std::fs::read(&args[2]).with_context(|| format!("reading {}", args[2]))?)?;
@@ -645,6 +648,68 @@ pub fn visioncheck(args: &[String]) -> Result<()> {
             let first = x.chunks(v.p.d).zip(r.data.chunks(v.p.d)).position(|(a, b)| a.iter().zip(b).any(|(p, q)| (p - q).abs() > 0.05 * q.abs().max(0.1)));
             println!("  {name}: relative rms error {:.2e}, first row off by 5% {first:?}", (se / sr).sqrt());
         }
+    }
+    Ok(())
+}
+
+/// visioncheck --model M --ref DIR: the reference prompt (refdump's tokens, the image at its -1 cells) through the
+/// model with the image, against llama.cpp's last logits; with FlashQwen's image embeddings and with the
+/// reference's (the text model alone).
+fn visioncheck_text(args: &[String], model: &str) -> Result<()> {
+    use flashqwen_engine::vision::decode_image;
+    let dir = std::path::Path::new(args.iter().position(|a| a == "--ref").and_then(|i| args.get(i + 1)).context("--ref DIR")?);
+    let mut eng = Engine::load_with(model, ctx_arg(args, 4096)?, Some((args[1].as_str(), num_arg(args, "--image-min-tokens", 0)?, num_arg(args, "--image-max-tokens", 0)?)))?;
+    let img = decode_image(&std::fs::read(&args[2]).with_context(|| format!("reading {}", args[2]))?)?;
+    let prep = eng.vision.as_ref().unwrap().prepare(&img);
+    let toks = flashqwen_core::npy::read(dir.join("tokens.npy"))?;
+    let start = toks.data.iter().position(|&t| t < 0.0).context("no image cells in tokens.npy")?;
+    let prompt: Vec<u32> = toks.data.iter().map(|&t| if t < 0.0 { eng.image_token() } else { t as u32 }).collect();
+    let n_img = toks.data.iter().filter(|&&t| t < 0.0).count();
+    anyhow::ensure!(n_img == prep.n_tokens(), "the reference image has {n_img} tokens, FlashQwen's {}", prep.n_tokens());
+    let rl = flashqwen_core::npy::read(dir.join("logits_last.npy"))?.data;
+    let refe = flashqwen_core::npy::read(dir.join("img_embd.npy"))?.data;
+    let softmax = |l: &[f32]| {
+        let m = l.iter().cloned().fold(f32::MIN, f32::max);
+        let e: Vec<f64> = l.iter().map(|&x| ((x - m) as f64).exp()).collect();
+        let s: f64 = e.iter().sum();
+        e.into_iter().map(|x| x / s).collect::<Vec<f64>>()
+    };
+    let top = |l: &[f32], k: usize| {
+        let mut i: Vec<usize> = (0..l.len()).collect();
+        i.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        i.truncate(k);
+        i
+    };
+    // with logits_tail.npy (the text after the image, every position): mean KL and top-1 agreement over it
+    let tail = flashqwen_core::npy::read(dir.join("logits_tail.npy")).ok();
+    let nt = tail.as_ref().map_or(1, |t| t.shape[0]);
+    let refrows: Vec<&[f32]> = match &tail {
+        Some(t) => t.data.chunks(t.shape[1]).collect(),
+        None => vec![&rl[..]],
+    };
+    for (label, rows) in [("FlashQwen image embeddings", None), ("llama.cpp image embeddings", Some(refe))] {
+        eng.reset()?;
+        eng.image_rows_override = rows;
+        eng.set_images(vec![(start, prep.clone())]);
+        let t = std::time::Instant::now();
+        let n0 = prompt.len() - nt;
+        let ours: Vec<f32> = if tail.is_some() {
+            eng.begin(&prompt[..n0], false)?;
+            eng.prefill_logits(&prompt[n0..])?
+        } else {
+            eng.begin(&prompt, false)?;
+            eng.logits()?
+        };
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let (mut kl_sum, mut kl_max, mut agree) = (0f64, 0f64, 0usize);
+        for (lo, rr) in ours.chunks(rl.len()).zip(&refrows) {
+            let (pr, po) = (softmax(rr), softmax(lo));
+            let kl: f64 = pr.iter().zip(&po).filter(|(p, _)| **p > 0.0).map(|(p, q)| p * (p / q.max(1e-300)).ln()).sum();
+            kl_sum += kl;
+            kl_max = kl_max.max(kl);
+            agree += (top(lo, 1)[0] == top(rr, 1)[0]) as usize;
+        }
+        println!("{label}: over {nt} positions mean KL {:.4} (max {kl_max:.3}), top-1 agreement {agree}/{nt}; {} tokens in {ms:.0} ms", kl_sum / nt as f64, prompt.len());
     }
     Ok(())
 }

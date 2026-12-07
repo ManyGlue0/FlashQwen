@@ -300,7 +300,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         let (qg, kin, vin, qn, kn) = (r.vec((t + 1) * nh * 2 * hd), r.vec((t + 1) * nkv * hd), r.vec((t + 1) * nkv * hd), r.vec(hd), r.vec(hd));
         let (bqg, bk, bv, bqn, bkn) = (up(&qg)?, up(&kin)?, up(&vin)?, up(&qn)?, up(&kn)?);
         let bq = gpu.alloc((t + 1) * nh * hd * 4)?;
-        let bfreq = up(&crate::model::rope_freqs(base, n_rot))?;
+        let bfreq = up(&crate::model::rope_freqs(base, n_rot, [0; 4])?)?;
         let normed = |x: &[f32], w: &[f32]| {
             let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
             x.iter().zip(w).map(|(v, w)| v / (ms + eps).sqrt() * w).collect::<Vec<f32>>()

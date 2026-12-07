@@ -15,6 +15,7 @@
 //   outdir/img_embd.npy         f32   [n_image_tokens, n_embd]   (the encoder's output)
 //   outdir/img_grid.npy         int32 [2]                        (merged grid nx, ny)
 //   outdir/tokens.npy           int32 [n_tokens]   (-1 at the image's cells)
+//   outdir/logits_tail.npy      f32   [n, n_vocab]  (every token of the text after the image)
 //   outdir/logits_last.npy      f32   [n_vocab]    (after the last prompt token)
 //   and the encoder's tensors matching --vregex (default none).
 // The whole prompt goes in one ubatch, so every tensor name (e.g. "l_last-17") appears exactly once.
@@ -209,10 +210,36 @@ static int run_mm(llama_model * mdl, const std::string & mmproj, const std::stri
     cp.type_k = cp.type_v = GGML_TYPE_F16;
     llama_context * ctx = llama_init_from_model(mdl, cp);
     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+    // every chunk but the last through the helper; the last (text, after the image) decoded with all its logits
     llama_pos n_past = 0;
-    if (mtmd_helper_eval_chunks(mctx, ctx, chunks, 0, 0, 2048, true, &n_past) != 0) { fprintf(stderr, "eval failed\n"); return 1; }
+    const size_t nc = mtmd_input_chunks_size(chunks);
+    for (size_t i = 0; i + 1 < nc; ++i) {
+        if (mtmd_helper_eval_chunk_single(mctx, ctx, mtmd_input_chunks_get(chunks, i), n_past, 0, 2048, false, &n_past) != 0) {
+            fprintf(stderr, "eval failed\n");
+            return 1;
+        }
+    }
+    const mtmd_input_chunk * last = mtmd_input_chunks_get(chunks, nc - 1);
+    if (mtmd_input_chunk_get_type(last) != MTMD_INPUT_CHUNK_TYPE_TEXT) { fprintf(stderr, "the prompt must end with text\n"); return 1; }
+    size_t nl = 0;
+    const llama_token * lt = mtmd_input_chunk_get_tokens_text(last, &nl);
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mdl));
-    write_npy(fs::path(outdir) / "logits_last.npy", "<f4", llama_get_logits_ith(ctx, -1), sizeof(float), {n_vocab});
+    llama_batch b = llama_batch_init((int) nl, 0, 1);
+    for (size_t j = 0; j < nl; ++j) {
+        b.token[j] = lt[j];
+        b.pos[j] = n_past + (llama_pos) j;
+        b.n_seq_id[j] = 1;
+        b.seq_id[j][0] = 0;
+        b.logits[j] = 1;
+    }
+    b.n_tokens = (int) nl;
+    if (llama_decode(ctx, b) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
+    std::vector<float> tail(nl * (size_t) n_vocab);
+    for (size_t j = 0; j < nl; ++j) memcpy(&tail[j * n_vocab], llama_get_logits_ith(ctx, (int) j), n_vocab * sizeof(float));
+    write_npy(fs::path(outdir) / "logits_tail.npy", "<f4", tail.data(), sizeof(float), {(int64_t) nl, n_vocab});
+    write_npy(fs::path(outdir) / "logits_last.npy", "<f4", &tail[(nl - 1) * n_vocab], sizeof(float), {n_vocab});
+    n_past += (llama_pos) nl;
+    llama_batch_free(b);
     fprintf(stderr, "refdump: %zu tokens (n_past %d), %d encoder tensors, logits to %s\n", ti.size(), (int) n_past, vst.n_dumped, outdir.c_str());
     mtmd_input_chunks_free(chunks);
     mtmd_bitmap_free(bmp);

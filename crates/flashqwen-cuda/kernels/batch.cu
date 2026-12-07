@@ -364,10 +364,10 @@ FQ_EXTERN void __launch_bounds__(128) fq_dn_out_q8_b(const float* __restrict__ o
 // ---- attention ------------------------------------------------------------------------------------------------
 
 // rope_at of forward.cu
-__device__ __forceinline__ float b_rope_at(const float* t, int i, int pos, int n_rot, const float* __restrict__ freq) {
+__device__ __forceinline__ float b_rope_at(const float* t, int i, int cell, int n_rot, const float* __restrict__ freq) {
     if (i >= n_rot) return t[i];
     const int half = n_rot / 2, p = i % half;
-    const float theta = (float)pos * freq[p];
+    const float theta = (float)mrope_pos(freq, n_rot, cell, p) * freq[p];
     const double td = (double)theta;
     const float r = (float)(td - 6.283185307179586 * rint(td * 0.15915494309189535));
     float sn, cs;

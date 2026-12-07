@@ -251,6 +251,33 @@ pub struct Engine {
     batch: Option<prefill::Batch>,
     /// The prompt cache's snapshot of the recurrent state (see generate.rs).
     snap: Option<generate::Snapshot>,
+    /// The image encoder (an mmproj), when loaded.
+    pub vision: Option<crate::vision::Vision>,
+    /// The images among the tokens (and the rest of the current prompt's), in order: their cells and M-RoPE
+    /// positions (`mrope_sync`).
+    imgs: Vec<ImgSpan>,
+    /// Images of the next `begin`'s prompt (`set_images`).
+    next_images: Vec<(usize, crate::vision::Prepared)>,
+    /// Image embeddings the prefill writes over the placeholder tokens' rows: (first cell, cells, rows [n][n_embd]).
+    inject: RefCell<Vec<(usize, usize, DevBuf)>>,
+    /// (checks) rows to inject instead of encoding the next prompt's images (the first image's)
+    pub image_rows_override: Option<Vec<f32>>,
+}
+
+/// An image in the cache: cells start.. (nx x ny merged tokens in raster order) and the hash of its pixels (equal
+/// spans, equal cache contents).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImgSpan {
+    pub start: usize,
+    pub nx: usize,
+    pub ny: usize,
+    pub hash: u64,
+}
+
+impl ImgSpan {
+    pub fn end(&self) -> usize {
+        self.start + self.nx * self.ny
+    }
 }
 
 /// Uploads tensors and keeps their buffers alive.
@@ -409,8 +436,8 @@ pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
 const AUTO_CTX_RESERVE: usize = 1 << 30;
 
 /// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
-fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType)) -> Result<usize> {
-    let room = gpu.free_vram()?.saturating_sub(AUTO_CTX_RESERVE);
+fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), extra: usize) -> Result<usize> {
+    let room = gpu.free_vram()?.saturating_sub(AUTO_CTX_RESERVE + extra);
     let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length) / 4096 * 4096;
     ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + AUTO_CTX_RESERVE) >> 20);
     Ok(n)
@@ -455,10 +482,37 @@ fn f32buf(gpu: &Gpu, n: usize) -> Result<DevBuf> {
     gpu.alloc(n * 4)
 }
 
-/// RoPE frequencies as ggml computes them: theta_scale = base^(-2 / n_rot), then theta_scale^p, in f32.
-pub fn rope_freqs(base: f32, n_rot: usize) -> Vec<f32> {
+/// The rope table the kernels read (mrope_pos in kernels/common.cuh): the frequencies as ggml computes them
+/// (theta_scale = base^(-2 / n_rot), then theta_scale^p, in f32), each rotated pair's M-RoPE section as int bits
+/// (interleaved: pair p turns with t, h or w as p % 3, while p < 3 x that section's size; the text model's
+/// `rope.dimension_sections`), then the image header {delta, img_end, 0, 0} of a cache without images. The engine
+/// appends room for the per-cell image positions.
+pub fn rope_freqs(base: f32, n_rot: usize, sections: [u32; 4]) -> Result<Vec<f32>> {
     let ts = base.powf(-2.0 / n_rot as f32);
-    (0..n_rot / 2).map(|p| ts.powf(p as f32)).collect()
+    let half = n_rot / 2;
+    let mut t: Vec<f32> = (0..half).map(|p| ts.powf(p as f32)).collect();
+    let plain = sections.iter().all(|&s| s == 0);
+    for p in 0..half {
+        let sec = if plain {
+            0
+        } else {
+            match p % 3 {
+                1 if p < 3 * sections[1] as usize => 1,
+                2 if p < 3 * sections[2] as usize => 2,
+                0 if p < 3 * sections[0] as usize => 0,
+                // the fourth section (llama.cpp's z, 0 for text) would turn text differently from plain rope
+                _ => bail!("rope sections {sections:?} leave pair {p} of {half} to the fourth section (unsupported)"),
+            }
+        };
+        t.push(f32::from_bits(sec));
+    }
+    t.extend([0.0; 4]);
+    Ok(t)
+}
+
+/// Where the per-cell image positions start in the rope table (in values).
+pub fn mrope_table_off(n_rot: usize) -> usize {
+    n_rot + 4
 }
 
 fn grid(n: usize) -> (u32, u32) {
@@ -469,6 +523,11 @@ impl Engine {
     /// Load the model (every part of a split GGUF) onto GPU 0 with room for `max_ctx` positions (0: the longest
     /// context that fits in the free VRAM, see `auto_ctx`).
     pub fn load(path: &str, max_ctx: usize) -> Result<Self> {
+        Self::load_with(path, max_ctx, None)
+    }
+
+    /// `load`, with the image encoder of an mmproj GGUF: (path, min image tokens, max image tokens; 0 the defaults).
+    pub fn load_with(path: &str, max_ctx: usize, mmproj: Option<(&str, usize, usize)>) -> Result<Self> {
         let t0 = Instant::now();
         let model = Model::open(path)?;
         let n_vocab = model.require("token_embd.weight")?.dims[1] as usize;
@@ -530,7 +589,18 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         };
 
         let (d, hcd) = (cfg.n_embd, cfg.hc_dim());
-        let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv)? } else { max_ctx };
+        // the image encoder's weights, and room for its scratch at the largest image
+        let vision = match mmproj {
+            Some((path, lo, hi)) => {
+                let v = crate::vision::Vision::load(&gpu, path, lo, hi)?;
+                ensure!(v.p.out == cfg.n_embd, "the mmproj's output width {} is not the model's embedding width {}", v.p.out, cfg.n_embd);
+                ensure!(cfg.ple.as_ref().is_some_and(|p| p.image_token != 0), "the model names no image token (ple.image_token_id)");
+                Some(v)
+            }
+            None => None,
+        };
+        let vreserve = vision.as_ref().map_or(0, |v| v.p.scratch_bytes(v.p.max_tokens));
+        let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vreserve)? } else { max_ctx };
         let mut states = Vec::with_capacity(layers.len());
         for l in 0..layers.len() {
             states.push(if cfg.is_recurrent[l] {
@@ -614,7 +684,9 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             dnext: gpu.alloc(4)?,
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
-        let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
+        let mut rope = rope_freqs(cfg.rope_base, cfg.n_rot, cfg.rope_sections)?;
+        rope.resize(mrope_table_off(cfg.n_rot) + 3 * max_ctx, 0.0);
+        let rope_freq = gpu.upload_f32(&rope)?;
         let mtp_h = match &mtp {
             Some(_) => {
                 let b = f32buf(&gpu, (Self::ubatch().max(prefill::VERIFY_MAX) + 1) * hcd)?;
@@ -627,7 +699,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -650,6 +722,72 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         self.staged = None;
         if let Some(s) = &mut self.snap {
             s.forget();
+        }
+        if !self.imgs.is_empty() {
+            self.imgs.clear();
+            self.mrope_sync()?;
+        }
+        Ok(())
+    }
+
+    /// Write the images' M-RoPE positions into the rope table (layout: mrope_pos in kernels/common.cuh). An image
+    /// of nx x ny tokens from cell s, whose text position would be r0 = s - delta, puts cell s + i at (t, h, w) =
+    /// (r0, r0 + i / nx, r0 + i % nx); the text after it goes on from r0 + max(nx, ny) (delta grows by
+    /// nx ny - max(nx, ny)). The table covers the cells up to the last image's end; later cells are cell - delta.
+    pub(crate) fn mrope_sync(&self) -> Result<()> {
+        let mut head = [0i32; 4];
+        let mut table: Vec<i32> = Vec::new();
+        // FLASHQWEN_NO_MROPE=1 (checks): images at plain sequential positions
+        let plain = std::env::var("FLASHQWEN_NO_MROPE").is_ok_and(|v| v == "1");
+        if let Some(last) = self.imgs.last().filter(|_| !plain) {
+            table.reserve(3 * last.end());
+            let (mut delta, mut cell) = (0usize, 0usize);
+            for s in &self.imgs {
+                while cell < s.start {
+                    let v = (cell - delta) as i32;
+                    table.extend([v, v, v]);
+                    cell += 1;
+                }
+                let r0 = (s.start - delta) as i32;
+                for i in 0..s.nx * s.ny {
+                    table.extend([r0, r0 + (i / s.nx) as i32, r0 + (i % s.nx) as i32]);
+                }
+                cell = s.end();
+                delta += s.nx * s.ny - s.nx.max(s.ny);
+            }
+            head = [delta as i32, last.end() as i32, 0, 0];
+        }
+        // the header right after the frequencies and sections (n_rot values), the per-cell table after it
+        if !table.is_empty() {
+            self.gpu.write(self.rope_freq.ptr + (mrope_table_off(self.cfg.n_rot) * 4) as u64, flashqwen_cuda::as_bytes(&table))?;
+        }
+        self.gpu.write(self.rope_freq.ptr + (self.cfg.n_rot * 4) as u64, flashqwen_cuda::as_bytes(&head))
+    }
+
+    /// The image placeholder token (the PLE metadata's; 0 when the model names none).
+    pub fn image_token(&self) -> u32 {
+        self.cfg.ple.as_ref().map_or(0, |p| p.image_token)
+    }
+
+    /// The images of the next `begin` (or `generate`) prompt: (index of the image's first placeholder token in the
+    /// prompt, the prepared image). Each image's placeholders are `nx x ny` image tokens in a row.
+    pub fn set_images(&mut self, images: Vec<(usize, crate::vision::Prepared)>) {
+        self.next_images = images;
+    }
+
+    /// Write the image rows of the chunk at b.pos0 (t tokens) over the embeddings at `x` (prompt passes only).
+    pub(crate) fn inject_rows(&self, x: u64, t: usize) -> Result<()> {
+        let b = self.batch.as_ref().unwrap();
+        let inj = self.inject.borrow();
+        if b.short.get() || inj.is_empty() {
+            return Ok(());
+        }
+        let (pos0, rb) = (b.pos0.get(), self.cfg.n_embd * 4);
+        for (start, n, e) in inj.iter() {
+            let (lo, hi) = (pos0.max(*start), (pos0 + t).min(start + n));
+            if lo < hi {
+                self.gpu.copy(x + ((lo - pos0) * rb) as u64, e.at((lo - start) * rb), (hi - lo) * rb)?;
+            }
         }
         Ok(())
     }
