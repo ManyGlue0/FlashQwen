@@ -16,6 +16,26 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 > on the CPU (`--offload`: ~107 tok/s on a 20 GB card, ~70 on 16 GB, ~59 on 14 GB). Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
+## Install
+
+Release zips for Windows and Linux (x86-64) hold `flashqwen`, the `hfget` downloader and these docs; unzip and run
+from that folder (`.\flashqwen.exe` on Windows, `./flashqwen` on Linux). Each zip has a `.sha256` file next to it.
+
+- **GPU:** NVIDIA, compute capability 7.5 or newer (RTX 20xx, 30xx, 40xx, 50xx; T4, A10, A100, L4, L40, H100, B200).
+  The whole model needs a 24 GB card; smaller ones keep part of it in system RAM (see
+  [CPU offload](#smaller-gpus-cpu-offload)). One binary carries the kernels of every architecture from sm_75 to
+  sm_120.
+- **Driver:** a recent NVIDIA driver with CUDA 12.8 or newer (R570+). No CUDA toolkit is needed to run.
+- **OS:** Windows 10/11, or Linux with glibc 2.34+ (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 or newer). WSL2
+  works; keep the model on the Linux file system there (files under /mnt/c or /mnt/e load several times slower).
+- **RAM:** the 10.7 GB engram table is read from system RAM every token, so 32 GB is comfortable; CPU offload needs
+  more.
+- **CPU:** CPU offload uses AVX2 when the CPU has it (a scalar fallback otherwise).
+
+Tested on an RTX 3090 under Windows 11 and Ubuntu 24.04 (WSL2): the same logits on both. Turing's code paths
+(no int8 / bf16 MMA, no flash attention) were checked by running the sm_75 build on the 3090 through the driver's
+PTX compiler with `FLASHQWEN_FORCE_CC=75`.
+
 ## Commands
 
 ```sh
@@ -175,6 +195,22 @@ cargo run --release -p hfget -- unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF1
 
 It fetches byte ranges over several connections straight from the CDN, resumes an interrupted run, and checks each
 file's SHA-256.
+
+## Building from source
+
+Needs Rust 1.85+ and the CUDA toolkit 12.8+ (`nvcc`; found through `CUDA_PATH`, `NVCC` or the `PATH`). On Windows,
+`nvcc` needs Visual Studio's C++ compiler (the Build Tools are enough; the build finds `cl.exe` itself); on Linux,
+gcc 14 or older.
+
+```sh
+cargo build --release                 # kernels for the GPUs in this machine only (about a minute)
+cargo test --release                  # unit tests (tokenizer, chat template, server, codecs, CPU kernels)
+target/release/flashqwen selftest     # every kernel against a CPU reference
+```
+
+`FLASHQWEN_CUDA_ARCHS=75,80,86,89,90,100,120` builds the portable binary the release zips carry (PTX for the
+newest architecture is added for GPUs after it; about 8 minutes). `python tools/package.py <target>/release
+<version> <windows-x64|linux-x64> dist` makes the zip and its `.sha256`.
 
 ## Validating against llama.cpp
 

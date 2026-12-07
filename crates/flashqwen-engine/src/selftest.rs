@@ -414,7 +414,11 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
                 let want = attn_cpu(t, cl.map(|c| &c[..]).unwrap_or(&all), &kc, &vc);
                 check(&format!("attention {name}, {what}"), rel(&gpu.read_f32(bo.ptr, nh * hd)?, &want), 1e-4);
             }
-            // the tensor-core prefill kernel: tokens 0..t, each over its causal prefix (f16 operands)
+            // the tensor-core prefill kernel: tokens 0..t, each over its causal prefix (f16 operands); sm_80 on (the
+            // engine takes the cell-list path before)
+            if gpu.info.compute_capability.0 < 8 {
+                continue;
+            }
             let (nsp, ch) = (8usize, 128usize);
             let pa = [(&bq).into(), (&bkc).into(), (&bvc).into(), kf, vf, (&pos0).into(), (&bp).into(), (&bml).into(), Arg::I32(t as i32), Arg::I32(nkv as i32), Arg::I32(nsp as i32), Arg::I32(ch as i32), Arg::F32(scale)];
             gpu.launch3(&format!("fq_attn_pf_{g}"), (t.div_ceil(64 / g) as u32, nkv as u32, t.div_ceil(ch) as u32), 128, 0, &pa)?;

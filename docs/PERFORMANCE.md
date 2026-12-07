@@ -4,6 +4,13 @@ Measured on an RTX 3090 (24 GB, Windows 11, about 0.9 GB of VRAM taken by the de
 Qwen4-35B-A3B UD-IQ4_XS (19.9 GB of weights), q8 KV cache unless noted. `flashqwen bench` prefills an N-token prose
 prompt in one call, then times greedy decoding after it.
 
+## Linux
+
+Ubuntu 24.04 under WSL2 on the same PC gives the same logits as Windows (`validate`: identical KL and top-1 on
+both paths) and the same speed in `bench` (4,790 tok/s prefill at 2,048 tokens, 162 tok/s decode). Two things cost
+more there: reading a model from the Windows drives (/mnt/e: a 150 s load, and slower engram reads), and each
+CPU offload handoff (a host node took ~620 us per offloaded layer against ~410 us on Windows).
+
 ## Speed
 
 | context | prefill | decode |

@@ -83,7 +83,7 @@ impl Gpu {
         // single stream + graph capture: cudarc's cross-stream event bookkeeping is unnecessary overhead
         unsafe { ctx.disable_event_tracking() };
         let attr = |a| ctx.attribute(a).map_err(anyhow::Error::from);
-        let info = DeviceInfo {
+        let mut info = DeviceInfo {
             ordinal,
             name: ctx.name()?,
             compute_capability: (
@@ -94,6 +94,11 @@ impl Gpu {
             sm_count: attr(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
             l2_bytes: attr(Attr::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?,
         };
+        // (checks) FLASHQWEN_FORCE_CC=75: take the code paths of an older GPU (with a build of its PTX, which the
+        // driver compiles for this one)
+        if let Some(cc) = std::env::var("FLASHQWEN_FORCE_CC").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+            info.compute_capability = (cc / 10, cc % 10);
+        }
         let (major, minor) = info.compute_capability;
         anyhow::ensure!(
             (major, minor) >= (7, 5),
