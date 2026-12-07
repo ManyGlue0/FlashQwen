@@ -480,8 +480,8 @@ impl Engine {
         if last {
             self.gpu.set_tag("mtp/");
             self.hc_mix_b(b, &m.hc_head, t, t - 1, 1, pend)?;
-            self.mv(&self.output, b.x.ptr, s.dlogits.ptr)?;
-            self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
+            self.mv(&self.draft_out(), b.x.ptr, s.dlogits.ptr)?;
+            self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(self.draft_out().n as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
             self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.dnext).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
             self.gpu.copy(s.h.ptr, b.h.at((t - 1) * hcd * 4), hcd * 4)?;
         }
@@ -491,7 +491,7 @@ impl Engine {
 
     /// Queue the head's rows `toks` at positions q0.. (residuals in mtp_h rows 0..): the draft after the last one
     /// goes to sc.dnext.
-    pub(super) fn mtp_rows(&mut self, toks: &[u32], q0: usize) -> Result<()> {
+    pub(super) fn mtp_rows(&mut self, toks: &[u32], q0: usize, key: usize) -> Result<()> {
         self.ensure_batch(toks.len())?;
         let b = self.batch.as_ref().unwrap();
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
@@ -499,7 +499,7 @@ impl Engine {
         self.gpu.write(b.pos.ptr, &(q0 as i32).to_le_bytes())?;
         b.pos0.set(q0);
         b.short.set(true);
-        let r = self.run_pass(Kind::MtpRows, toks.len(), &|| self.mtp_b(toks.len(), true));
+        let r = self.run_pass(Kind::MtpRows, key, &|| self.mtp_b(toks.len(), true));
         b.short.set(false);
         r
     }

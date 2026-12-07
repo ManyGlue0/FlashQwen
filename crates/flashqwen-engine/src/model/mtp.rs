@@ -5,9 +5,39 @@ use anyhow::{Result, ensure};
 use flashqwen_cuda::Arg;
 
 use super::{AMAX_BLOCKS, Engine, LayerState, Pending, draft_n};
+
+/// The drafts' vocabulary while the text keeps to it: the first tokens of the vocabulary, the common ones (English,
+/// code). Drafting over all 248K rows costs as much as a fifth of the verify pass; a text that uses tokens past
+/// these (Chinese, ...) switches back to the whole vocabulary.
+const DRAFT_VOCAB: usize = 65536;
+/// The drafts use the small vocabulary while the recent share of tokens past it (an average over about 64
+/// tokens) stays under this: a draft of such a token is lost, which costs more than the smaller output saves
+/// (~7% of a pass) once it is a few percent of the tokens.
+const DRAFT_VOCAB_MISS: f32 = 0.03;
+
+/// The running share of tokens past DRAFT_VOCAB, updated by token `t`.
+fn high_share(share: f32, t: u32) -> f32 {
+    share + ((t as usize >= DRAFT_VOCAB) as u32 as f32 - share) / 64.0
+}
 use crate::ops;
 
 impl Engine {
+    /// The output rows the drafts choose from: the first DRAFT_VOCAB tokens while the text keeps to them
+    /// (`draft_small`), else all (FLASHQWEN_DRAFT_VOCAB=N: always the first N).
+    pub(super) fn draft_out(&self) -> crate::ops::Mat {
+        let n = match std::env::var("FLASHQWEN_DRAFT_VOCAB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => n,
+            None if self.draft_small.get() => DRAFT_VOCAB,
+            None => self.cfg.n_vocab,
+        };
+        crate::ops::Mat { n: n.clamp(1, self.cfg.n_vocab), ..self.output }
+    }
+
+    /// The graph key of a draft pass of `t` rows: the vocabulary it drafts from is part of the graph.
+    fn draft_key(&self, t: usize) -> usize {
+        t | (self.draft_out().n << 8)
+    }
+
     /// Whether the MTP head is loaded (FLASHQWEN_DRAFT_N > 0 and the model has one).
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
@@ -30,8 +60,8 @@ impl Engine {
         let pend = self.layer(c.n_layer, Pending::None)?;
         self.gpu.set_tag("mtp/");
         self.hc_mix(&m.hc_head, pend)?;
-        self.mv(&self.output, s.x.ptr, s.dlogits.ptr)?;
-        self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
+        self.mv(&self.draft_out(), s.x.ptr, s.dlogits.ptr)?;
+        self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(self.draft_out().n as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
         self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.dnext).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
         self.gpu.set_tag("");
         Ok(())
@@ -72,7 +102,8 @@ impl Engine {
         let p = q0 + toks.len() - 1;
         let dnext = |eng: &Engine| -> Result<u32> { Ok(eng.gpu.read::<i32>(eng.sc.dnext.ptr, 1)?[0] as u32) };
         let mut ctx: Vec<u32> = self.tokens[..p.min(self.tokens.len())].iter().rev().take(2).rev().copied().collect();
-        self.mtp_rows(toks, q0)?;
+        let key = self.draft_key(toks.len());
+        self.mtp_rows(toks, q0, key)?;
         self.engram_prepare(p, &ctx, toks[toks.len() - 1])?;
         ctx.push(toks[toks.len() - 1]);
         let mut d = vec![dnext(self)?];
@@ -86,7 +117,7 @@ impl Engine {
                 }
                 self.gpu.write(self.sc.tok.ptr, &(d[i - 1] as i32).to_le_bytes())?;
                 self.gpu.write(self.sc.pos.ptr, &((p + i) as i32).to_le_bytes())?;
-                self.run_pass(super::prefill::Kind::MtpStep, 1, &|| self.mtp_step())?;
+                self.run_pass(super::prefill::Kind::MtpStep, self.draft_key(1), &|| self.mtp_step())?;
                 self.engram_prepare(p + i, &ctx, d[i - 1])?;
                 ctx.push(d[i - 1]);
                 d.push(dnext(self)?);
@@ -110,6 +141,13 @@ impl Engine {
             return Ok(());
         }
         let mut x = first;
+        // the share of tokens past the drafts' small vocabulary, from the prompt's last 256 tokens (the chat
+        // template's special tokens aside) on
+        let mut share = DRAFT_VOCAB_MISS;
+        for &t in self.tokens.iter().rev().take(256).rev().filter(|&&t| (t as usize) < self.cfg.n_vocab.saturating_sub(1024)) {
+            share = high_share(share, t);
+        }
+        self.draft_small.set(share < DRAFT_VOCAB_MISS);
         let mut d = self.mtp_draft(&[x], self.tokens.len(), n)?;
         // FLASHQWEN_SPEC_RERUN=1: roll back by snapshot and re-run instead of the verify pass's state slots
         let check = std::env::var("FLASHQWEN_SPEC_CHECK").is_ok_and(|v| v == "1");
@@ -152,6 +190,7 @@ impl Engine {
             let mut stop = false;
             for i in 0..=k {
                 let t = if i < k { d[i] } else { g[k] };
+                share = high_share(share, t);
                 out.push(t);
                 fed += 1;
                 if !on_token(t) || out.len() >= max_new {
@@ -193,6 +232,7 @@ impl Engine {
                 self.gpu.copy(h.ptr, h.at((fed - 1) * hb), hb)?;
                 break;
             }
+            self.draft_small.set(share < DRAFT_VOCAB_MISS);
             x = g[k];
             let mut rows = d[..k].to_vec();
             rows.push(x);

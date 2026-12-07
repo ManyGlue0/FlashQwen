@@ -220,6 +220,8 @@ pub struct Engine {
     pub engram_ms: std::cell::Cell<f64>,
     /// engram rows gathered ahead: (position, its tokens back to the n-gram's first, rows)
     engram_pre: RefCell<Vec<(usize, Vec<u32>, Vec<f32>)>>,
+    /// drafts from the small vocabulary (mtp.rs)
+    draft_small: std::cell::Cell<bool>,
     engram: Option<Engram>,
     ple_state: Option<DevBuf>,
     /// RoPE frequencies theta_scale^p (p < n_rot / 2) as ggml computes them in f32
@@ -622,7 +624,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), engram_ms: Default::default(), engram_pre: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
