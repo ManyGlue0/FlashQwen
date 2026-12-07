@@ -56,8 +56,35 @@ A verify pass of 3 tokens takes about 9.5 ms against 5.85 ms for a single step. 
 - The drafts choose from the first 65,536 vocabulary rows while under 3% of the recent tokens fall outside them
   (English, code: 0.8 ms less per pass), from all 248K otherwise (Chinese).
 
-The head's weights take 0.6 GB: with `--ctx auto` the context goes from ~213K to ~160K tokens. `--draft-n 0`
+The head's weights take 0.6 GB: with `--ctx auto` the context goes from ~213K to ~152K tokens. `--draft-n 0`
 leaves it unloaded.
+
+## Images (vision encoder)
+
+The mmproj is Qwen3-VL's vision transformer: 27 blocks of width 1,152 over 16x16 patches, with a 2x2 merger to the
+model's 2,048-wide embeddings (one token per 32x32 pixels). It runs on the GPU in f32 activations with the BF16
+weights through the tensor-core GEMM, and with a non-causal attention kernel (a thread per query, keys in shared
+memory). `flashqwen visioncheck <mmproj> <image>` times it:
+
+| image | resized to | tokens | encode |
+|---|---|--:|--:|
+| 640 x 480 | 640 x 480 | 300 | 66–71 ms (llama.cpp: 72 ms) |
+| 2,400 x 1,800 | 1,696 x 1,248 | 2,067 | 937 ms |
+
+Preprocessing (llama.cpp's resize rule and a PIL-style antialiased bicubic) takes 1.6 ms and 95 ms on the CPU, while
+the request is prepared. The weights take 0.86 GB; the encoder's scratch (252 MB at the largest image) takes the
+place of the prefill chunk's, which is freed while it runs, so `--ctx auto` only gives up the weights and 128 MiB.
+
+**Accuracy.** Against a float64 NumPy implementation of the encoder (640 x 480 image), FlashQwen's embeddings are
+off by 9.3e-4 (relative RMS; worst token cosine 0.9999) and llama.cpp's by 9.9e-2 (worst cosine 0.596): its patch
+stage starts 7e-4 off and the error grows through the blocks. On the text after an image, FlashQwen's logits match
+llama.cpp's with a mean KL of 0.022 over 119 positions (`visioncheck --model`, f16 KV); without the M-RoPE positions
+it was 0.058. For scale, the two engines differ by a mean KL of 0.10 on a text-only prompt.
+
+**Through `serve`.** A chat turn with the 640 x 480 image (334 tokens) is processed in 0.22 s, encoding included; a
+2,101-token turn with the largest image in 2.0 s. The prompt cache keeps the image when the next request continues
+the conversation; a request that changes the text after an image runs the image again, because the recurrent
+state can only return to the end of the previous prompt.
 
 ## KV cache formats
 
@@ -67,14 +94,18 @@ have a fixed-size state and no cache. `--kv K` or `--kv K:V` sets the format of 
 
 | format | layout per 256-channel row | bytes / position | context that fits (`--ctx auto`) |
 |---|---|--:|--:|
-| f16 | 256 halves | 22,528 | 114,688 |
-| q8 | 256 int8 + 8 f16 scales (groups of 32) | 11,968 | 204,800 |
-| q6 | 6-bit (4 + 2 bit planes) + 8 f16 scales | 9,152 | 253,952 |
-| q4 | 4-bit, ggml q4_0-style scales + 8 f16 scales | 6,336 | 323,584 |
+| f16 | 256 halves | 22,528 | 122,880 |
+| q8 | 256 int8 + 8 f16 scales (groups of 32) | 11,968 | 212,992 |
+| q6 | 6-bit (4 + 2 bit planes) + 8 f16 scales | 9,152 | 262,144 |
+| q4 | 4-bit, ggml q4_0-style scales + 8 f16 scales | 6,336 | 339,968 |
 
 The bytes per position count K and V only. `--ctx auto` also budgets the indexer's pooled keys and block scores
-(about 2.4 KB per position) and leaves 1 GiB for the scratch. It picks the longest multiple of 4,096 that fits in the
-VRAM free after the weights, so the figures above depend on what else uses the GPU.
+(about 2.4 KB per position) and leaves 1.25 GiB for the scratch (1.375 GiB with `--mmproj`). It picks the longest
+multiple of 4,096 that fits in the VRAM free after the weights, so the figures depend on what else uses the GPU
+(here the desktop took 0.96 GB; `--draft-n 0`, so without the MTP head). The reserve has to hold the peak: a full
+1,024-token prefill chunk takes 736 MiB of scratch, and on Windows an allocation past the VRAM does not fail but
+pages memory out to the host. With a 1 GiB reserve a long prompt pushed 64 MiB out and decoding slowed by a fifth
+afterwards (133 against 154 tok/s).
 
 ### Quality
 

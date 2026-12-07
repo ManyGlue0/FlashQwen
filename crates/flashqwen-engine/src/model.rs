@@ -431,15 +431,20 @@ pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
     kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch())) / cfg.idx_block
 }
 
-/// VRAM left free by `auto_ctx` for everything that does not grow with the context: the decode and prefill scratch,
-/// the CUDA graphs, the prompt cache snapshot and the allocator's slack.
-const AUTO_CTX_RESERVE: usize = 1 << 30;
+/// VRAM left free by `auto_ctx` for everything that does not grow with the context: the decode and prefill scratch
+/// (736 MiB for a full 1024-token chunk), the CUDA graphs, the prompt cache snapshot and the allocator's slack. On
+/// Windows an allocation past the VRAM does not fail: it pages memory out to the host and decoding slows by a fifth,
+/// so this must hold the peak (1 GiB was 64 MiB short after a long prompt).
+const AUTO_CTX_RESERVE: usize = 5 << 28;
+/// More with the image encoder: its output rows stay through the prefill, beside the chunk scratch.
+const AUTO_CTX_RESERVE_VISION: usize = 128 << 20;
 
 /// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
-fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), extra: usize) -> Result<usize> {
-    let room = gpu.free_vram()?.saturating_sub(AUTO_CTX_RESERVE + extra);
+fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), vision: bool) -> Result<usize> {
+    let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 };
+    let room = gpu.free_vram()?.saturating_sub(reserve);
     let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length) / 4096 * 4096;
-    ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + AUTO_CTX_RESERVE) >> 20);
+    ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + reserve) >> 20);
     Ok(n)
 }
 
@@ -589,7 +594,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         };
 
         let (d, hcd) = (cfg.n_embd, cfg.hc_dim());
-        // the image encoder's weights, and room for its scratch at the largest image
+        // the image encoder's weights (its scratch takes the prefill chunk's place while it runs)
         let vision = match mmproj {
             Some((path, lo, hi)) => {
                 let v = crate::vision::Vision::load(&gpu, path, lo, hi)?;
@@ -599,8 +604,7 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             }
             None => None,
         };
-        let vreserve = vision.as_ref().map_or(0, |v| v.p.scratch_bytes(v.p.max_tokens));
-        let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vreserve)? } else { max_ctx };
+        let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vision.is_some())? } else { max_ctx };
         let mut states = Vec::with_capacity(layers.len());
         for l in 0..layers.len() {
             states.push(if cfg.is_recurrent[l] {

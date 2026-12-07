@@ -194,12 +194,18 @@ fn main() -> Result<()> {
              \x20 flashqwen serve <model.gguf> [--ctx N|auto] [--host H] [--port P] [--api-key KEY] [--model-id NAME]\n\
              \x20               [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P] [--repeat-penalty R]\n\
              \x20               [--repeat-last-n N] [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--silent]\n\
+             \x20               [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]]\n\
              \x20   OpenAI-compatible API at /v1 (chat/completions, completions, models; /health). --ctx defaults to auto\n\
              \x20   (the longest context that fits); sampling defaults to the model's recommendation. A line per finished\n\
              \x20   request is printed (--silent turns it off). An address other machines can reach (--host 0.0.0.0) needs\n\
-             \x20   --api-key KEY (or FLASHQWEN_API_KEY), or --insecure-no-auth to serve without one.\n\
+             \x20   --api-key KEY (or FLASHQWEN_API_KEY), or --insecure-no-auth to serve without one. --mmproj loads the\n\
+             \x20   image encoder: chat messages then take images as base64 data: URLs (8 to 2116 tokens an image by\n\
+             \x20   default; the token flags change the bounds)\n\
              \x20 flashqwen render <request.json>   (the prompt serve renders for a chat request body)\n\
-             \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N]   (greedy; special tokens parsed)\n\
+             \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N] [--mmproj FILE --image FILE...]   (greedy;\n\
+             \x20   special tokens parsed; each <|image_pad|> of the prompt takes the next --image)\n\
+             \x20 flashqwen visioncheck <mmproj.gguf> <image> [--ref DIR] [--model M]   (encoder timing; against a refdump\n\
+             \x20   --mmproj dump: the embeddings, and with --model the text logits after the image)\n\
              \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME] [--no-trace] [--batch]   (logits and\n\
              \x20   traced tensors against a tools/refdump dump; --show prints the per-position error of tensors named\n\
              \x20   NAME*; --batch runs the tokens through the batched prefill)\n\

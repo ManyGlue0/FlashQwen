@@ -105,16 +105,6 @@ impl VisionParams {
         self.patch * self.merge
     }
 
-    /// Device bytes the encoder's scratch takes at most for an image of `n_tokens` merged tokens: the largest of
-    /// its phases (patch embedding; the blocks, the MLP over chunks of MLP_ROWS patches; the merger).
-    pub fn scratch_bytes(&self, n_tokens: usize) -> usize {
-        let n = n_tokens * self.merge * self.merge;
-        let kp = 3 * self.patch * self.patch;
-        let embed = n * (2 * kp + self.d);
-        let blocks = n * 6 * self.d + MLP_ROWS.min(n) * self.ff_pad;
-        let merger = n * 3 * self.d + n_tokens * self.out;
-        4 * embed.max(blocks).max(merger)
-    }
 }
 
 struct VLayer {

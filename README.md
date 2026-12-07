@@ -8,9 +8,10 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 > own batched and single-token runs match each other) and fast on an RTX 3090 with UD-IQ4_XS: **about 5,000 tok/s
 > of prompt processing** (2,048-token prompt; ~3,750 tok/s at 8,192, ~2,100 at 131,072) and **about 170 tok/s of
 > decoding**, nearly flat with the context (152 tok/s at 128K); **~185–205 tok/s with MTP speculative decoding** on
-> English and code (greedy or sampled). Up to ~200K tokens of context fit with the default q8 KV cache (~160K with
-> the MTP head loaded), ~320K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an
-> OpenAI-compatible server with tool calls, structured output and prompt caching. Next: vision. Built in the style of
+> English and code (greedy or sampled). Up to ~210K tokens of context fit with the default q8 KV cache (~150K with
+> the MTP head loaded), ~340K with q4 ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). `serve` runs an
+> OpenAI-compatible server with tool calls, structured output, prompt caching and image input (the mmproj vision
+> encoder: 70 ms for a 640x480 image). Next: parallel streams. Built in the style of
 > [InklingEngine](https://github.com/ManyGlue0/InklingEngine).
 
 ## Commands
@@ -18,6 +19,7 @@ embedding (engram) and the MTP head each get their own fused, specialized kernel
 ```sh
 flashqwen serve    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--ctx N|auto] [--host H] [--port P] [--api-key KEY]   # OpenAI API at /v1
 flashqwen generate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf "The three largest moons of Jupiter are" 64 [--ctx N]
+flashqwen generate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf "<prompt with <|image_pad|>>" 64 --mmproj mmproj-BF16.gguf --image photo.jpg
 flashqwen bench    Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--prompt N] [--gen N] [--ctx N] [--profile]   # prefill and decode speed
 flashqwen validate Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf <refdump folder> [--batch]   # logits and per-layer tensors vs llama.cpp
 flashqwen pcheck   Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf [--prompt N] [--gen N]   # batched prefill vs token-by-token steps
@@ -26,6 +28,7 @@ flashqwen tokenize Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf prompt.txt
 flashqwen codectest Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf                   # GPU weight decoders vs CPU
 flashqwen selftest                                                                # forward-pass kernels vs CPU
 flashqwen kbench [CASE] | kbench mm [CASE]                                        # matvec / batched matmul kernel timings
+flashqwen visioncheck mmproj-BF16.gguf <image> [--ref DIR] [--model M]             # image encoder timing, vs llama.cpp
 ```
 
 `bench --prompt N` times the prefill of an N-token prose prompt; `validate --batch` runs the dump's tokens through
@@ -65,6 +68,12 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
   (`usage.prompt_tokens_details.cached_tokens`). After each prompt the server snapshots the recurrent state, so a
   re-rendered earlier answer only costs its own tokens.
 - **Queue.** Requests run one at a time in arrival order (up to 16 admitted).
+- **Images.** With `--mmproj mmproj-BF16.gguf`, user messages take image parts (`image_url`, or `input_image`) as
+  base64 `data:` URLs in PNG, JPEG, WebP, GIF or BMP; remote URLs are refused, so the server never fetches anything.
+  An image is resized to between 8 and 2,116 tokens of 32x32 pixels (`--image-min-tokens`, `--image-max-tokens`),
+  encoded on the GPU (70 ms at 640x480, 0.94 s at the largest size) and placed with the model's M-RoPE positions.
+  The prompt cache reuses an image only when its pixels match. The encoder takes 0.86 GB of VRAM, which `--ctx auto`
+  gives up from the context (~78K tokens with q8 and the MTP head, ~135K with `--kv q4`).
 - **Speculative decoding.** The model's MTP head drafts 2 tokens per pass (`--draft-n N`, 0 to 4; 0 turns it off
   and gives its 0.6 GB back to the context). Sampled requests keep their exact distribution (speculative sampling);
   structured output decodes without drafts.
@@ -77,7 +86,7 @@ keys and values apart, or `--k K` / `--v V` alone. q8 and q6 measure as good as 
 
 `flashqwen render <request.json>` prints the prompt the server would render for a chat request body.
 
-Not yet: images (the vision projector), parallel streams.
+Not yet: parallel streams.
 
 ## How it is fast
 
@@ -146,8 +155,8 @@ through llama.cpp's chunked tensor-core DeltaNet). The two llama.cpp modes diffe
 
 - [docs/MODEL.md](docs/MODEL.md): the forward pass the kernels implement (hyper-connections, Gated DeltaNet, Qwen
   Sparse Attention, the n-gram engram, MoE, MTP) and the bytes each decoded token reads.
-- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): speed by context length, and the KV cache formats: memory, context
-  that fits, quality against f16 and speed.
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): speed by context length, speculative decoding, the image encoder, and
+  the KV cache formats: memory, context that fits, quality against f16 and speed.
 
 ## License
 

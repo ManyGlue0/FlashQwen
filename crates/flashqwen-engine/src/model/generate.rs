@@ -355,8 +355,14 @@ impl Engine {
             self.mrope_sync()?;
         }
         if reused < prompt.len() {
-            // encode the images with cells still to run
+            // encode the images with cells still to run. Their scratch takes the place of the prefill chunk's (always
+            // the larger for a prompt that holds the image), freed first: on Windows an allocation beyond the VRAM
+            // does not fail but pages memory out to the host, so trying first does not work.
             let mut inj = Vec::new();
+            if spans.iter().any(|s| s.end() > reused) && self.image_rows_override.is_none() {
+                self.batch = None;
+                self.gpu.sync()?;
+            }
             for (s, (_, img)) in spans.iter().zip(&images) {
                 if s.end() > reused {
                     let v = self.vision.as_ref().expect("checked by image_spans");
@@ -366,6 +372,10 @@ impl Engine {
                     };
                     inj.push((s.start, s.nx * s.ny, rows));
                 }
+            }
+            if !inj.is_empty() {
+                // the encoder's freed scratch goes back to the device before the chunk scratch is allocated again
+                self.gpu.sync()?;
             }
             *self.inject.borrow_mut() = inj;
             let r = self.prefill(&prompt[reused..]);
