@@ -145,6 +145,33 @@ pub fn bench(args: &[String]) -> Result<()> {
         t_gen * 1e3 / gen_n as f64,
         gen_n as f64 / t_gen
     );
+    if args.iter().any(|a| a == "--chunks") {
+        // batched passes of 2 to 8 tokens after the prompt (the cost of a speculative verify pass)
+        for t in [2usize, 3, 4, 5, 8] {
+            let reps = 16;
+            if eng.tokens.len() + (reps + 1) * t + 8 > eng.max_ctx {
+                break;
+            }
+            let chunk: Vec<u32> = (0..t).map(|i| ids[i % ids.len()]).collect();
+            eng.prefill(&chunk)?; // allocates and warms at this size
+            let tc = Instant::now();
+            for _ in 0..reps {
+                eng.prefill(&chunk)?;
+            }
+            let ms = tc.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            println!("batched pass of {t} tokens: {ms:.2} ms ({:.2} decode steps)", ms / (t_gen * 1e3 / gen_n as f64));
+            if t == 2 && args.iter().any(|a| a == "--profile") {
+                eng.gpu.profile_start();
+                eng.prefill(&chunk)?;
+                let rep = eng.gpu.profile_report()?;
+                let total: f64 = rep.iter().map(|r| r.2).sum();
+                println!("  profile: {} launches, kernels {total:.2} ms", rep.iter().map(|r| r.1).sum::<usize>());
+                for (name, n, tm) in rep.iter().take(25) {
+                    println!("  {name:<34} {n:>5} {tm:>8.3} ms {:>5.1}%", tm / total * 100.0);
+                }
+            }
+        }
+    }
     if args.iter().any(|a| a == "--profile") {
         let steps = 4;
         eng.gpu.profile_start();
@@ -416,5 +443,77 @@ pub fn kvcheck(args: &[String]) -> Result<()> {
         println!("{line}");
         lines.push(line);
     }
+    Ok(())
+}
+
+/// `mtpcheck <model> [--prompt N] [--gen N] [--draft-n N]`: how often the MTP head's greedy drafts match the trunk's
+/// greedy tokens, by draft depth (every step token by token, the head run after each).
+pub fn mtpcheck(args: &[String]) -> Result<()> {
+    let prompt_n = num_arg(args, "--prompt", 256)?;
+    let gen_n = num_arg(args, "--gen", 256)?;
+    if flashqwen_engine::model::draft_n() == 0 {
+        // SAFETY: before any thread is started
+        unsafe { std::env::set_var("FLASHQWEN_DRAFT_N", "3") };
+    }
+    let n = flashqwen_engine::model::draft_n();
+    let mut eng = Engine::load(&args[1], ctx_arg(args, prompt_n + gen_n + 64)?)?;
+    let tok = Tokenizer::from_gguf(eng.model.meta())?;
+    // --text T: a raw prompt (special tokens parsed), else the prose prompt of --prompt tokens
+    let ids = match args.iter().position(|a| a == "--text").and_then(|i| args.get(i + 1)) {
+        Some(t) => tok.encode(&t.replace("\\n", "\n"), true)?,
+        None => long_prompt(&tok, prompt_n)?,
+    };
+    ensure!(ids.len() + gen_n + n + 1 <= eng.max_ctx, "--prompt / --gen too large for the context");
+    ensure!(eng.has_mtp(), "the model has no MTP head");
+    let t0 = Instant::now();
+    // the prompt: the head's cache filled at every position (its drafts unused)
+    let mut next = 0;
+    for (i, &t) in ids.iter().enumerate() {
+        next = eng.step_greedy(t)?;
+        let follow = ids.get(i + 1).copied().unwrap_or(next);
+        if i + 1 < ids.len() {
+            eng.draft_greedy(follow, 1)?;
+        }
+    }
+    let t_prompt = t0.elapsed().as_secs_f64();
+    // generation: drafts after each step, checked against the tokens the trunk then produces
+    let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(gen_n);
+    let mut out = vec![next];
+    for _ in 0..gen_n {
+        drafts.push(eng.draft_greedy(next, n)?);
+        next = eng.step_greedy(next)?;
+        out.push(next);
+    }
+    // drafts[i] follows out[i]: draft j predicts out[i + 1 + j]
+    let mut hit = vec![0usize; n];
+    let mut chain = vec![0usize; n];
+    let mut rounds = 0;
+    for (i, d) in drafts.iter().enumerate() {
+        if i + n >= out.len() {
+            break;
+        }
+        rounds += 1;
+        let mut ok = true;
+        for j in 0..n {
+            let m = d[j] == out[i + 1 + j];
+            hit[j] += m as usize;
+            ok &= m;
+            chain[j] += ok as usize;
+        }
+    }
+    println!("{} prompt tokens ({:.1} s token by token), {rounds} draft rounds of {n}", ids.len(), t_prompt);
+    for j in 0..n {
+        println!(
+            "draft {}: matches {:.1}% alone, {:.1}% with every draft before it",
+            j + 1,
+            100.0 * hit[j] as f64 / rounds as f64,
+            100.0 * chain[j] as f64 / rounds as f64
+        );
+    }
+    for k in 1..=n {
+        let e: f64 = 1.0 + chain[..k].iter().map(|&c| c as f64 / rounds as f64).sum::<f64>();
+        println!("verifying {k} draft(s): {e:.2} tokens per pass (greedy)");
+    }
+    println!("text: {}", tok.decode(&out[..out.len().min(80)], false).replace('\n', " "));
     Ok(())
 }

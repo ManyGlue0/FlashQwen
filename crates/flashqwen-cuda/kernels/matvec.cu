@@ -61,6 +61,60 @@ __device__ __forceinline__ void mvq_tpr(const uint8_t* __restrict__ w, const int
         mvq_tpr<FM>(w, xq + (size_t)s * x_stride, xd + (size_t)s * x_stride / 32, y + (size_t)s * y_stride, N, K, \
                     0, (size_t)ids[s] * N, tpr);                                                                  \
     }
+// A short chain: up to 8 token rows against W at once (each weight group decoded once), with the arguments of
+// fq_mm_q_F_BN (mm.cu). Dense: activation and output row r for r < T. Grouped (MoE, tiles of at most 8 entries):
+// block y takes tile k = (expert, first, end) of the entry list; entry c reads activation row ent[c] / adiv and
+// writes output row ent[c]. tpr (8, 16 or 32) threads per weight row, 256 / tpr rows per block.
+template <int FM, int TPR>
+__device__ __forceinline__ void mvqt_rows(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                          float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,
+                                          const int* __restrict__ n_tiles) {
+    __shared__ int sA[8], sO[8];
+    int nr, expert = 0;
+    if (tiles) {
+        if ((int)blockIdx.y >= *n_tiles) return;
+        const int4 tl = tiles[blockIdx.y];
+        expert = tl.x;
+        nr = min(8, tl.z - tl.y);
+        if ((int)threadIdx.x < nr) {
+            sA[threadIdx.x] = ent[tl.y + threadIdx.x] / adiv;
+            sO[threadIdx.x] = ent[tl.y + threadIdx.x];
+        }
+    } else {
+        nr = min(T, 8);
+        if ((int)threadIdx.x < nr) sA[threadIdx.x] = sO[threadIdx.x] = threadIdx.x;
+    }
+    __syncthreads();
+    const int t = threadIdx.x % TPR, row = blockIdx.x * (256 / TPR) + threadIdx.x / TPR;
+    const int G = K / 32;
+    const uint8_t* r = W + ((size_t)expert * N + min(row, N - 1)) * cdc::row_bytes(FM, K);
+    const cdc::Tabs TB = cdc::global_tabs(FM);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    // rows past N compute nothing but stay for the warp shuffles of row_sum
+    for (int g = row < N ? t : G; g < G; g += TPR) {
+        const cdc::G32 q = cdc::g32t(FM, r, g, TB);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < nr) {
+                const int8_t* xg = xq + (size_t)sA[j] * K + 32 * g;
+                const int4 a = *reinterpret_cast<const int4*>(xg), b = *reinterpret_cast<const int4*>(xg + 16);
+                const int x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                const float sc = xd[(size_t)sA[j] * G + g];
+                acc[j] += cdc::g32_dot(q, x, sc, sc);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j < nr) {
+            const float v = row_sum<TPR>(acc[j]);
+            if (t == 0 && row < N) y[(size_t)sO[j] * ldy + row] = v;
+        }
+    }
+}
+
+#define FQ_MVQT_KERNEL(FM)                                                                                                   FQ_EXTERN void __launch_bounds__(256)                                                                                        fq_mv_qt_##FM(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,                       float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,                       const int* __restrict__ n_tiles, int tpr) {                                                                 switch (tpr) {                                                                                                               case 8: mvqt_rows<FM, 8>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                                 case 16: mvqt_rows<FM, 16>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                               default: mvqt_rows<FM, 32>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                           }                                                                                                                    }
+
 FQ_MVQ_KERNELS(2)
 FQ_MVQ_KERNELS(6)
 FQ_MVQ_KERNELS(7)
@@ -81,6 +135,26 @@ FQ_MVQ_KERNELS(29)
 FQ_MVQ_KERNELS(39)
 FQ_MVQ_KERNELS(42)
 FQ_MVQ_KERNELS(108)
+FQ_MVQT_KERNEL(2)
+FQ_MVQT_KERNEL(6)
+FQ_MVQT_KERNEL(7)
+FQ_MVQT_KERNEL(8)
+FQ_MVQT_KERNEL(11)
+FQ_MVQT_KERNEL(12)
+FQ_MVQT_KERNEL(13)
+FQ_MVQT_KERNEL(14)
+FQ_MVQT_KERNEL(16)
+FQ_MVQT_KERNEL(17)
+FQ_MVQT_KERNEL(18)
+FQ_MVQT_KERNEL(19)
+FQ_MVQT_KERNEL(20)
+FQ_MVQT_KERNEL(21)
+FQ_MVQT_KERNEL(22)
+FQ_MVQT_KERNEL(23)
+FQ_MVQT_KERNEL(29)
+FQ_MVQT_KERNEL(39)
+FQ_MVQT_KERNEL(42)
+FQ_MVQT_KERNEL(108)
 
 // element i of a float-typed row (ggml ids: 0 F32, 1 F16, 30 BF16)
 __device__ __forceinline__ float fval(const void* row, int fmt, int i) {

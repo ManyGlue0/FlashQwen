@@ -164,6 +164,7 @@ fn main() -> Result<()> {
         Some("bench") if args.len() > 1 => run::bench(&args),
         Some("pcheck") if args.len() > 1 => run::pcheck(&args),
         Some("kvcheck") if args.len() > 2 => run::kvcheck(&args),
+        Some("mtpcheck") if args.len() > 1 => run::mtpcheck(&args),
         Some("serve") if args.len() > 1 => serve(&args[1], &args[2..]),
         Some("render") if args.len() > 1 => {
             // the prompt the server renders for a chat request body (a JSON file)
@@ -171,7 +172,7 @@ fn main() -> Result<()> {
             print!("{}", flashqwen_server::render_request(&body)?.text);
             Ok(())
         }
-        Some(cmd @ ("generate" | "bench" | "serve" | "validate" | "pcheck" | "kvcheck")) => {
+        Some(cmd @ ("generate" | "bench" | "serve" | "validate" | "pcheck" | "kvcheck" | "mtpcheck")) => {
             bail!("`{cmd}`: missing arguments (see the usage below or the README)")
         }
         Some("--version" | "-V" | "version") => {

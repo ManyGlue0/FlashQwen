@@ -634,3 +634,25 @@ FQ_EXTERN void __launch_bounds__(1024) fq_sample(float* __restrict__ x, int n, f
         if (out2) out2[0] = s_tok;
     }
 }
+
+// The MTP head's input rows, token b of grid.x: out[b][s] = [rms(e) * enorm ; (rms(H) * hnorm)[s]] for each of the
+// HC streams, e the token's embedding (D values) and H its HC D trunk residual (one norm over all of it). 1024
+// threads.
+FQ_EXTERN void __launch_bounds__(1024) fq_mtp_in(const float* __restrict__ e, const float* __restrict__ H, const float* __restrict__ enorm,
+                                                const float* __restrict__ hnorm, float* __restrict__ out, int D, int HC, float eps) {
+    const int n = HC * D;
+    e += (size_t)blockIdx.x * D;
+    H += (size_t)blockIdx.x * n;
+    out += (size_t)blockIdx.x * 2 * n;
+    float se = 0.0f, sh = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) se += e[i] * e[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sh += H[i] * H[i];
+    se = block_sum(se);
+    sh = block_sum(sh);
+    const float ie = 1.0f / sqrtf(se / D + eps), ih = 1.0f / sqrtf(sh / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int s = i / D, j = i - s * D;
+        out[2 * s * D + j] = e[j] * ie * enorm[j];
+        out[2 * s * D + D + j] = H[i] * ih * hnorm[i];
+    }
+}

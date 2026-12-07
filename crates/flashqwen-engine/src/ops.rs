@@ -237,6 +237,36 @@ pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, 
         }
         return Ok(());
     }
+    // a short chain (speculative verify): every weight row decoded once for all the tokens
+    if t <= 8 && grp.is_none_or(|(g, _)| g.bn <= 8) && !std::env::var("FLASHQWEN_NO_CHAIN_MV").is_ok_and(|v| v == "1") {
+        let (ent, adiv, tiles, nt, ty) = match grp {
+            Some((g, adiv)) => (g.ent, adiv, g.tiles, g.n_tiles, g.max_tiles),
+            None => (0, 1, 0, 0, 1),
+        };
+        let slots = if grp.is_some() { ty } else { 1 };
+        let tp = tpr(gpu, n, w.k, slots).min(32);
+        return gpu.launch3(
+            &format!("fq_mv_qt_{}", w.fmt),
+            ((n * tp).div_ceil(256) as u32, ty as u32, 1),
+            256,
+            0,
+            &[
+                Arg::Ptr(w.ptr),
+                Arg::I32(n as i32),
+                Arg::I32(w.k as i32),
+                Arg::Ptr(xq),
+                Arg::Ptr(xd),
+                Arg::Ptr(y),
+                Arg::I32(ldy as i32),
+                Arg::I32(t as i32),
+                Arg::Ptr(ent),
+                Arg::I32(adiv as i32),
+                Arg::Ptr(tiles),
+                Arg::Ptr(nt),
+                Arg::I32(tp as i32),
+            ],
+        );
+    }
     let (bn, ty) = match grp {
         Some((g, _)) => (g.bn, g.max_tiles),
         None => {

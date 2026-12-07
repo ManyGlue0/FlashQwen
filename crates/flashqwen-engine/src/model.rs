@@ -14,6 +14,7 @@ use crate::kv::{self, KvType};
 use crate::ops::{self, Mat, Q8};
 
 pub mod generate;
+mod mtp;
 mod prefill;
 
 pub use generate::Sampling;
@@ -54,6 +55,20 @@ struct PleW {
     norm_query: u64,
     norm_conv: u64,
     conv: u64,
+}
+
+/// The MTP head: the embedding / residual input projection, its norms and the output mix (the block itself is
+/// layers[n_layer]).
+struct Mtp {
+    eh_proj: Mat,
+    enorm: u64,
+    hnorm: u64,
+    hc_head: Hc,
+}
+
+/// Draft tokens per speculative step (FLASHQWEN_DRAFT_N, 0 to 4; 0 leaves the MTP head unloaded).
+pub fn draft_n() -> usize {
+    std::env::var("FLASHQWEN_DRAFT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(4)
 }
 
 struct Layer {
@@ -138,6 +153,10 @@ struct Scratch {
     next: DevBuf,
     /// the sampler's penalized tokens: (token, count) pairs
     pen: DevBuf,
+    /// the MTP head's input rows ([HC][2 D]), draft logits and token
+    mtp_in: DevBuf,
+    dlogits: DevBuf,
+    dnext: DevBuf,
 }
 
 /// The combine still to apply to h before the next use (h += y * 2 sigmoid(inject)): none, with y in sc.y, or
@@ -166,7 +185,9 @@ pub struct Engine {
     embd: Mat,
     output: Mat,
     hc_out: Hc,
+    /// the trunk's n_layer layers, then the MTP head's block when it is loaded
     layers: Vec<Layer>,
+    mtp: Option<Mtp>,
     engram: Option<Engram>,
     ple_state: Option<DevBuf>,
     /// RoPE frequencies theta_scale^p (p < n_rot / 2) as ggml computes them in f32
@@ -264,6 +285,60 @@ impl Loader<'_> {
         })
     }
 
+    /// The weights of layer l (blk.l.*; the trunk's, or the MTP head's block).
+    fn layer(&mut self, cfg: &Config, l: usize) -> Result<Layer> {
+        let ld = self;
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let mixer = if cfg.is_recurrent[l] {
+            Mixer::Delta {
+                qkvz: ld.mat(&p("attn_qkv_gate.weight"))?,
+                ba: ld.mat(&p("ssm_beta_alpha.weight"))?,
+                conv: ld.vec_f32(&p("ssm_conv1d.weight"))?,
+                dt_bias: ld.vec_f32(&p("ssm_dt.bias"))?,
+                ssm_a: ld.vec_f32(&p("ssm_a"))?,
+                norm: ld.vec_f32(&p("ssm_norm.weight"))?,
+                out: ld.mat(&p("ssm_out.weight"))?,
+            }
+        } else {
+            Mixer::Attn {
+                q: ld.mat(&p("attn_q.weight"))?,
+                k: ld.mat(&p("attn_k.weight"))?,
+                v: ld.mat(&p("attn_v.weight"))?,
+                q_norm: ld.vec_f32(&p("attn_q_norm.weight"))?,
+                k_norm: ld.vec_f32(&p("attn_k_norm.weight"))?,
+                out: ld.mat(&p("attn_output.weight"))?,
+                idx_k: ld.mat(&p("indexer.k_proj.weight"))?,
+                idx_q: ld.mat(&p("indexer.q_proj.weight"))?,
+                idx_k_norm: ld.vec_f32(&p("indexer.k_norm.weight"))?,
+                idx_q_norm: ld.vec_f32(&p("indexer.q_norm.weight"))?,
+            }
+        };
+        let ple = match &cfg.ple {
+            Some(pc) if pc.layer == l => Some(PleW {
+                key: ld.mat(&p("ple_key.weight"))?,
+                value: ld.mat(&p("ple_value.weight"))?,
+                norm_key: ld.vec_f32(&p("ple_norm_key.weight"))?,
+                norm_query: ld.vec_f32(&p("ple_norm_query.weight"))?,
+                norm_conv: ld.vec_f32(&p("ple_norm_conv.weight"))?,
+                conv: ld.vec_f32(&p("ple_conv1d.weight"))?,
+            }),
+            _ => None,
+        };
+        let moe = Moe {
+            router: ld
+                .stack(&[p("ffn_gate_inp.weight"), p("ffn_gate_inp_shexp.weight")], 1)?
+                .filter(|m| m.fmt == codecs::F32)
+                .context("router and shared-expert gate: expected F32 tensors of the same width")?,
+            gate_up: ld.gate_up(p("ffn_gate_exps.weight"), p("ffn_up_exps.weight"), cfg.n_expert)?,
+            down: ld.mat(&p("ffn_down_exps.weight"))?,
+            sh_gate_up: ld.gate_up(p("ffn_gate_shexp.weight"), p("ffn_up_shexp.weight"), 1)?,
+            sh_down: ld.mat(&p("ffn_down_shexp.weight"))?,
+        };
+        let hc_attn = ld.hc(&p("hc_attn"), &cfg, true)?;
+        let hc_ffn = ld.hc(&p("hc_ffn"), &cfg, true)?;
+        Ok(Layer { hc_attn, hc_ffn, mixer, moe, ple })
+    }
+
     fn hc(&mut self, prefix: &str, cfg: &Config, inject: bool) -> Result<Hc> {
         let down_name = if inject { format!("{prefix}_down_inject.weight") } else { format!("{prefix}_down.weight") };
         let hc = Hc { norm: self.vec_f32(&format!("{prefix}_norm.weight"))?, down: self.mat(&down_name)?, up: self.mat(&format!("{prefix}_up.weight"))?, has_inject: inject };
@@ -273,16 +348,22 @@ impl Loader<'_> {
     }
 }
 
+/// Attention layers with a cache: the trunk's, and the MTP head's when drafting.
+fn n_attn_loaded(cfg: &Config) -> usize {
+    let n = cfg.n_layer + usize::from(draft_n() > 0 && cfg.n_layer_mtp > 0);
+    cfg.is_recurrent[..n].iter().filter(|r| !**r).count()
+}
+
 /// KV cache bytes per context position (all sparse attention layers, keys and values).
 pub fn kv_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
-    let n_attn = cfg.is_recurrent.iter().filter(|r| !**r).count();
+    let n_attn = n_attn_loaded(cfg);
     n_attn * cfg.n_head_kv * (k.row_bytes() + v.row_bytes())
 }
 
 /// Device bytes per context position: the KV cache, the indexer's pooled keys and the block scores of a decode step
 /// and of a prefill chunk.
 pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
-    let n_attn = cfg.is_recurrent.iter().filter(|r| !**r).count();
+    let n_attn = n_attn_loaded(cfg);
     kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch())) / cfg.idx_block
 }
 
@@ -346,57 +427,24 @@ impl Engine {
         let hc_out = ld.hc("output_hc", &cfg, false)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
-            let p = |s: &str| format!("blk.{l}.{s}");
-            let mixer = if cfg.is_recurrent[l] {
-                Mixer::Delta {
-                    qkvz: ld.mat(&p("attn_qkv_gate.weight"))?,
-                    ba: ld.mat(&p("ssm_beta_alpha.weight"))?,
-                    conv: ld.vec_f32(&p("ssm_conv1d.weight"))?,
-                    dt_bias: ld.vec_f32(&p("ssm_dt.bias"))?,
-                    ssm_a: ld.vec_f32(&p("ssm_a"))?,
-                    norm: ld.vec_f32(&p("ssm_norm.weight"))?,
-                    out: ld.mat(&p("ssm_out.weight"))?,
-                }
-            } else {
-                Mixer::Attn {
-                    q: ld.mat(&p("attn_q.weight"))?,
-                    k: ld.mat(&p("attn_k.weight"))?,
-                    v: ld.mat(&p("attn_v.weight"))?,
-                    q_norm: ld.vec_f32(&p("attn_q_norm.weight"))?,
-                    k_norm: ld.vec_f32(&p("attn_k_norm.weight"))?,
-                    out: ld.mat(&p("attn_output.weight"))?,
-                    idx_k: ld.mat(&p("indexer.k_proj.weight"))?,
-                    idx_q: ld.mat(&p("indexer.q_proj.weight"))?,
-                    idx_k_norm: ld.vec_f32(&p("indexer.k_norm.weight"))?,
-                    idx_q_norm: ld.vec_f32(&p("indexer.q_norm.weight"))?,
-                }
-            };
-            let ple = match &cfg.ple {
-                Some(pc) if pc.layer == l => Some(PleW {
-                    key: ld.mat(&p("ple_key.weight"))?,
-                    value: ld.mat(&p("ple_value.weight"))?,
-                    norm_key: ld.vec_f32(&p("ple_norm_key.weight"))?,
-                    norm_query: ld.vec_f32(&p("ple_norm_query.weight"))?,
-                    norm_conv: ld.vec_f32(&p("ple_norm_conv.weight"))?,
-                    conv: ld.vec_f32(&p("ple_conv1d.weight"))?,
-                }),
-                _ => None,
-            };
-            let moe = Moe {
-                router: ld
-                    .stack(&[p("ffn_gate_inp.weight"), p("ffn_gate_inp_shexp.weight")], 1)?
-                    .filter(|m| m.fmt == codecs::F32)
-                    .context("router and shared-expert gate: expected F32 tensors of the same width")?,
-                gate_up: ld.gate_up(p("ffn_gate_exps.weight"), p("ffn_up_exps.weight"), cfg.n_expert)?,
-                down: ld.mat(&p("ffn_down_exps.weight"))?,
-                sh_gate_up: ld.gate_up(p("ffn_gate_shexp.weight"), p("ffn_up_shexp.weight"), 1)?,
-                sh_down: ld.mat(&p("ffn_down_shexp.weight"))?,
-            };
-            let hc_attn = ld.hc(&p("hc_attn"), &cfg, true)?;
-            let hc_ffn = ld.hc(&p("hc_ffn"), &cfg, true)?;
-            layers.push(Layer { hc_attn, hc_ffn, mixer, moe, ple });
-            eprint!("\rloading: layer {}/{} ({:.1} GB)", l + 1, cfg.n_layer, ld.bytes as f64 / 1e9);
+            layers.push(ld.layer(&cfg, l)?);
+            eprint!("
+loading: layer {}/{} ({:.1} GB)", l + 1, cfg.n_layer, ld.bytes as f64 / 1e9);
         }
+        // the MTP head (layer n_layer) only when drafting
+        let mtp = if draft_n() > 0 && cfg.n_layer_mtp > 0 {
+            let l = cfg.n_layer;
+            layers.push(ld.layer(&cfg, l)?);
+            let p = |s: &str| format!("blk.{l}.nextn.{s}");
+            let m = Mtp { eh_proj: ld.mat(&p("eh_proj.weight"))?, enorm: ld.vec_f32(&p("enorm.weight"))?, hnorm: ld.vec_f32(&p("hnorm.weight"))?, hc_head: ld.hc(&format!("blk.{l}.nextn.hc_head"), &cfg, false)? };
+            ensure!(m.eh_proj.k == 2 * cfg.n_embd && m.eh_proj.n == cfg.n_embd, "nextn.eh_proj: unexpected shape");
+            eprint!("
+loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
+            Some(m)
+        } else {
+            None
+        };
+
         eprintln!();
         let weight_bytes = ld.bytes;
         let weights = std::mem::take(&mut ld.bufs);
@@ -421,8 +469,8 @@ impl Engine {
 
         let (d, hcd) = (cfg.n_embd, cfg.hc_dim());
         let max_ctx = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv)? } else { max_ctx };
-        let mut states = Vec::with_capacity(cfg.n_layer);
-        for l in 0..cfg.n_layer {
+        let mut states = Vec::with_capacity(layers.len());
+        for l in 0..layers.len() {
             states.push(if cfg.is_recurrent[l] {
                 LayerState::Delta {
                     conv: f32buf(&gpu, (cfg.ssm_conv - 1) * cfg.ssm_conv_dim())?,
@@ -456,7 +504,7 @@ impl Engine {
             gate: f32buf(&gpu, hcd)?,
             x: f32buf(&gpu, d)?,
             y: f32buf(&gpu, d)?,
-            q8: Q8::new(&gpu, hcd.max((eu + 1) * cfg.n_ff_exp).max(cfg.n_head * cfg.head_dim))?,
+            q8: Q8::new(&gpu, hcd.max((eu + 1) * cfg.n_ff_exp).max(cfg.n_head * cfg.head_dim).max(if mtp.is_some() { 2 * hcd } else { 0 }))?,
             qkvz: f32buf(&gpu, qkvz_n)?,
             ba: f32buf(&gpu, 2 * cfg.ssm_v_heads)?,
             conv: f32buf(&gpu, cfg.ssm_conv_dim())?,
@@ -499,10 +547,13 @@ impl Engine {
             amax_i: gpu.alloc(AMAX_BLOCKS * 4)?,
             next: gpu.alloc(4)?,
             pen: gpu.alloc(generate::MAX_PENALIZED * 8)?,
+            mtp_in: f32buf(&gpu, if mtp.is_some() { 2 * hcd } else { 1 })?,
+            dlogits: f32buf(&gpu, if mtp.is_some() { n_vocab } else { 1 })?,
+            dnext: gpu.alloc(4)?,
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -1146,9 +1197,13 @@ impl Engine {
             self.tap(|| format!("hc_mixed-{l}"), s.x.ptr, d)?;
             self.tap(|| format!("hc_gate-{l}"), s.gate.ptr, hcd)?;
             // the MoE sum is left to the next mix when that one is fused (not across the engram, not while tracing)
-            let next_fused = match self.layers.get(l + 1) {
-                Some(n) => n.ple.is_none() && self.hc_fused(&n.hc_attn),
-                None => self.hc_fused(&self.hc_out),
+            let next_fused = if l + 1 < c.n_layer {
+                let n = &self.layers[l + 1];
+                n.ple.is_none() && self.hc_fused(&n.hc_attn)
+            } else if l + 1 == c.n_layer {
+                self.hc_fused(&self.hc_out)
+            } else {
+                self.mtp.as_ref().is_some_and(|m| self.hc_fused(&m.hc_head))
             };
             pend = if self.trace.is_some() { Pending::None } else if next_fused { Pending::Moe } else { Pending::Y };
             self.gpu.set_tag("moe/");
