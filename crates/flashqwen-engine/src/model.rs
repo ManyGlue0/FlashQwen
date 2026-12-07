@@ -66,6 +66,21 @@ struct Mtp {
     hc_head: Hc,
 }
 
+/// Speculative decoding counts since load (or the last `take`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecStats {
+    pub passes: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+}
+
+impl SpecStats {
+    /// The counts so far, cleared.
+    pub fn take(&mut self) -> SpecStats {
+        std::mem::take(self)
+    }
+}
+
 /// Draft tokens per speculative step (FLASHQWEN_DRAFT_N, 0 to 4; 0 leaves the MTP head unloaded).
 pub fn draft_n() -> usize {
     std::env::var("FLASHQWEN_DRAFT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(4)
@@ -188,6 +203,19 @@ pub struct Engine {
     /// the trunk's n_layer layers, then the MTP head's block when it is loaded
     layers: Vec<Layer>,
     mtp: Option<Mtp>,
+    /// with the MTP head: trunk residuals ([HC D] rows) for its rows; row 0 is the last processed token's between
+    /// passes
+    mtp_h: Option<DevBuf>,
+    /// the head's indexer key ring, kept across chained draft steps
+    mtp_ring: Option<DevBuf>,
+    /// the state before a speculative verify pass, for the rollback
+    vsnap: Option<generate::Snapshot>,
+    /// the recurrent state after each token of a verify pass (prefill.rs)
+    slots: Option<prefill::Slots>,
+    /// speculative decoding counts: verify passes, drafted tokens, accepted drafts
+    pub spec: SpecStats,
+    /// (timing) host time spent queuing verify passes
+    pub enqueue_ms: std::cell::Cell<f64>,
     engram: Option<Engram>,
     ple_state: Option<DevBuf>,
     /// RoPE frequencies theta_scale^p (p < n_rot / 2) as ggml computes them in f32
@@ -553,7 +581,19 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         };
         eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens, {} KV cache", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let rope_freq = gpu.upload_f32(&rope_freqs(cfg.rope_base, cfg.n_rot))?;
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
+        let mtp_h = match &mtp {
+            Some(_) => {
+                let b = f32buf(&gpu, (Self::ubatch().max(prefill::VERIFY_MAX) + 1) * hcd)?;
+                gpu.write(b.ptr, &vec![0u8; b.bytes])?;
+                Some(b)
+            }
+            None => None,
+        };
+        let mtp_ring = match &mtp {
+            Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
+            None => None,
+        };
+        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None })
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -567,6 +607,10 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         }
         if let Some(p) = &self.ple_state {
             zero(p)?;
+        }
+        if let Some(h) = &self.mtp_h {
+            // the head's row at position 0 has no residual before it
+            self.gpu.write(h.ptr, &vec![0u8; self.cfg.hc_dim() * 4])?;
         }
         self.tokens.clear();
         self.staged = None;
@@ -1086,19 +1130,9 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
             return self.forward_tail(pend);
         }
         if self.graphs.is_none() {
-            use flashqwen_cuda::cudarc::driver::sys;
-            let capture = |f: &dyn Fn() -> Result<()>| -> Result<flashqwen_cuda::cudarc::driver::CudaGraph> {
-                self.gpu.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
-                let r = f();
-                let g = self.gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
-                r.context("capturing the step")?;
-                let g = g.context("instantiating the step graph")?.context("empty step graph")?;
-                g.upload()?;
-                Ok(g)
-            };
             let pend = std::cell::Cell::new(Pending::None);
-            let head = capture(&|| self.forward_head().map(|p| pend.set(p)))?;
-            let tail = capture(&|| self.forward_tail(pend.get()))?;
+            let head = self.capture_graph(&|| self.forward_head().map(|p| pend.set(p)))?;
+            let tail = self.capture_graph(&|| self.forward_tail(pend.get()))?;
             self.graphs = Some([head, tail]);
         }
         let [head, tail] = self.graphs.as_ref().unwrap();
@@ -1106,6 +1140,18 @@ loading: MTP head ({:.1} GB)      ", ld.bytes as f64 / 1e9);
         self.ple_embed(pos)?;
         tail.launch().context("launching the step graph")?;
         Ok(())
+    }
+
+    /// The kernels `f` queues, captured as a CUDA graph (instantiated and uploaded).
+    pub(super) fn capture_graph(&self, f: &dyn Fn() -> Result<()>) -> Result<flashqwen_cuda::cudarc::driver::CudaGraph> {
+        use flashqwen_cuda::cudarc::driver::sys;
+        self.gpu.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let r = f();
+        let g = self.gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        r.context("capturing a graph")?;
+        let g = g.context("instantiating a graph")?.context("empty graph")?;
+        g.upload()?;
+        Ok(g)
     }
 
     /// The layer the engram (PLE) enters at, or the layer count without one: the step splits there.

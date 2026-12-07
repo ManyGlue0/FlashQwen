@@ -131,6 +131,53 @@ FQ_EXTERN void __launch_bounds__(256) fq_hc_norm_b(float* __restrict__ h, const 
     }
 }
 
+// fq_hc_norm_b for a few tokens, over more blocks: grid (D / 256, T), 256 threads (HC <= 8). Part 1: the pending
+// combine (as fq_hc_norm_b; h written back) and per stream the column slab's sum of squares to ssp[t][s][slab].
+FQ_EXTERN void __launch_bounds__(256) fq_hc_norm_s1(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+                                                    const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
+                                                    const float* __restrict__ logits, int ld, int n_expert, int n_used, float* __restrict__ ssp, int D,
+                                                    int HC) {
+    const int t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x, nb = gridDim.x;
+    float* ht = h + (size_t)t * HC * D;
+    const bool pend = y || ed;
+    float yj = 0.0f;
+    if (ed) {
+        const float sg = b_sigm(logits[(size_t)t * ld + n_expert]);
+        for (int e = 0; e < n_used; ++e) yj += wts[t * n_used + e] * ed[((size_t)t * n_used + e) * D + j];
+        yj += sg * sd[(size_t)t * D + j];
+    } else if (y) {
+        yj = y[(size_t)t * D + j];
+    }
+    for (int s = 0; s < HC; ++s) {
+        float x = ht[s * D + j];
+        if (pend) {
+            x += yj * 2.0f * b_sigm(inject[t * HC + s]);
+            ht[s * D + j] = x;
+        }
+        const float ss = block_sum(x * x);
+        if (threadIdx.x == 0) ssp[((size_t)t * HC + s) * nb + blockIdx.x] = ss;
+    }
+}
+
+// Part 2: per stream 1 / rms from the slabs' sums (to inv[t][s]) and xn = h inv nw quantized to q8_1 (xq / xd
+// [T][HC D]). Grid (D / 256, T), 256 threads.
+FQ_EXTERN void __launch_bounds__(256) fq_hc_norm_s2(const float* __restrict__ h, const float* __restrict__ ssp, const float* __restrict__ nw,
+                                                    int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ inv, int D, int HC, float eps) {
+    const int t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x, nb = gridDim.x;
+    for (int s = 0; s < HC; ++s) {
+        float r = 0.0f;
+        for (int k = 0; k < nb; ++k) r += ssp[((size_t)t * HC + s) * nb + k];
+        const float is = 1.0f / sqrtf(r / D + eps);
+        if (blockIdx.x == 0 && threadIdx.x == 0) inv[t * HC + s] = is;
+        const size_t i = ((size_t)t * HC + s) * D + j;
+        const float x = h[i] * is * nw[s * D + j];
+        const float amax = warp_max(fabsf(x));
+        const float d = amax / 127.0f;
+        xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(x / d);
+        if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
+    }
+}
+
 // lo = silu(li[:R] / HC) quantized to q8_1 (xq / xd [T][R]), inject = li[R:] / HC: grid T, R threads (R % 32 == 0,
 // R >= HC); li rows NR apart.
 FQ_EXTERN void fq_hc_lo_q_b(const float* __restrict__ li, int NR, int R, int HC, int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ inject) {
@@ -194,6 +241,19 @@ FQ_EXTERN void fq_conv_state(const float* __restrict__ in, int ld_in, float* __r
     }
 }
 
+// For a speculative rollback, before fq_conv_state: the state after each of the first ns tokens, slots [ns][hist][C].
+FQ_EXTERN void fq_conv_slots(const float* __restrict__ in, int ld_in, const float* __restrict__ state, float* __restrict__ slots, int C, int K, int dil,
+                             int ns) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    for (int t = 0; t < ns; ++t)
+        for (int j = 0; j < hist; ++j) {
+            const int src = t + 1 - hist + j;
+            slots[((size_t)t * hist + j) * C + c] = src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(hist + src) * C + c];
+        }
+}
+
 // The same in one thread per channel, token after token (reference for fq_conv_b + fq_conv_state).
 FQ_EXTERN void fq_conv_seq(const float* __restrict__ in, int ld_in, float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out,
                            int ld_out, int C, int K, int dil, int T) {
@@ -236,7 +296,7 @@ FQ_EXTERN void __launch_bounds__(128) fq_l2norm_qk_b(float* __restrict__ conv, i
 // half of the double buffers before the first.
 FQ_EXTERN void __launch_bounds__(128) fq_deltanet_seq(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
                                                       const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
-                                                      float* __restrict__ o, int nk, int nv, int T) {
+                                                      float* __restrict__ o, int nk, int nv, int T, float* __restrict__ slots, int ns) {
     constexpr int DH = 128;
     const int h = blockIdx.x, kh = h % nk, t = threadIdx.x, lane = t & 31, w = t >> 5, j = 32 * blockIdx.y + lane;
     __shared__ float qs[2][DH], ks[2][DH], red[2][4][32], red2[2][4][32];
@@ -276,6 +336,12 @@ FQ_EXTERN void __launch_bounds__(128) fq_deltanet_seq(const float* __restrict__ 
         red2[b][w][lane] = acc;
         __syncthreads();
         if (w == 0) o[(size_t)tk * nv * DH + h * DH + j] = red2[b][0][lane] + red2[b][1][lane] + red2[b][2][lane] + red2[b][3][lane];
+        if (tk < ns) {
+            // the state after this token, for a speculative rollback (slots [ns][nv][128][128])
+            float* St = slots + (size_t)tk * nv * DH * DH + (Sh - S);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) St[i * DH] = s[i];
+        }
     }
 #pragma unroll
     for (int i = 0; i < 32; ++i) Sh[i * DH] = s[i];
@@ -353,6 +419,15 @@ FQ_EXTERN void fq_idx_store_b(const float* __restrict__ kr, float* __restrict__ 
     const int y = blockIdx.x;
     if (y < T - bs) return;
     kraw[(size_t)((*posp + y) % bs) * hd + threadIdx.x] = kr[(size_t)y * hd + threadIdx.x];
+}
+
+// For a speculative rollback, before fq_idx_store_b: the ring after each of the first ns tokens, slots [ns][bs][hd].
+// Grid (ns, bs), hd threads.
+FQ_EXTERN void fq_ring_slots(const float* __restrict__ kr, const float* __restrict__ kraw, float* __restrict__ slots, const int* __restrict__ posp, int bs,
+                             int hd) {
+    const int t = blockIdx.x, k = blockIdx.y, i = threadIdx.x, p0 = *posp, p = p0 + t;
+    const int q = p - ((p - k) % bs + bs) % bs;  // the last position up to p in ring slot k
+    slots[((size_t)t * bs + k) * hd + i] = q >= p0 ? kr[(size_t)(q - p0) * hd + i] : kraw[(size_t)k * hd + i];
 }
 
 FQ_EXTERN void fq_idx_pool_b(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,

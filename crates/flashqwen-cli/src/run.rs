@@ -465,6 +465,44 @@ pub fn mtpcheck(args: &[String]) -> Result<()> {
     };
     ensure!(ids.len() + gen_n + n + 1 <= eng.max_ctx, "--prompt / --gen too large for the context");
     ensure!(eng.has_mtp(), "the model has no MTP head");
+    if args.iter().any(|a| a == "--spec") {
+        // speculative greedy decoding against plain greedy steps, same prompt (batched prefill both times)
+        let first = eng.prefill(&ids)?;
+        eng.spec.take();
+        let t1 = Instant::now();
+        let a = eng.decode_greedy(first, gen_n)?;
+        let t_spec = t1.elapsed().as_secs_f64();
+        let st = eng.spec.take();
+        if args.iter().any(|a| a == "--spec-only") {
+            println!("speculative ({n} drafts): {:.1} tok/s, {:.2} tokens per pass", a.len() as f64 / t_spec, a.len() as f64 / st.passes.max(1) as f64);
+            return Ok(());
+        }
+        eng.reset()?;
+        let mut next = eng.prefill(&ids)?;
+        let t2 = Instant::now();
+        let mut b = vec![next];
+        while b.len() < gen_n {
+            next = eng.step_greedy(next)?;
+            b.push(next);
+        }
+        let t_plain = t2.elapsed().as_secs_f64();
+        let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        println!(
+            "speculative ({n} drafts): {:.1} tok/s, {} passes, {:.2} tokens per pass, {:.1}% of drafts accepted | plain: {:.1} tok/s | speed-up {:.2}x",
+            a.len() as f64 / t_spec,
+            st.passes,
+            a.len() as f64 / st.passes.max(1) as f64,
+            100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
+            b.len() as f64 / t_plain,
+            t_plain / t_spec * a.len() as f64 / b.len() as f64
+        );
+        println!("outputs agree on the first {same} of {} tokens", a.len().min(b.len()));
+        if same < a.len().min(b.len()) {
+            println!("  speculative: {}", tok.decode(&a[same.saturating_sub(8)..(same + 12).min(a.len())], false).replace('\n', " "));
+            println!("  plain:       {}", tok.decode(&b[same.saturating_sub(8)..(same + 12).min(b.len())], false).replace('\n', " "));
+        }
+        return Ok(());
+    }
     let t0 = Instant::now();
     // the prompt: the head's cache filled at every position (its drafts unused)
     let mut next = 0;
@@ -510,6 +548,18 @@ pub fn mtpcheck(args: &[String]) -> Result<()> {
             100.0 * chain[j] as f64 / rounds as f64
         );
     }
+    // the speculative loop with one draft drafts only after each pass: replayed on the per-position hits
+    let (mut i, mut passes, mut acc) = (0, 0, 0);
+    while i + 1 < drafts.len() && i + 1 < out.len() {
+        passes += 1;
+        if drafts[i][0] == out[i + 1] {
+            acc += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    println!("replayed loop with 1 draft: {:.1}% accepted, {:.2} tokens per pass", 100.0 * acc as f64 / passes as f64, (passes + acc) as f64 / passes as f64);
     for k in 1..=n {
         let e: f64 = 1.0 + chain[..k].iter().map(|&c| c as f64 / rounds as f64).sum::<f64>();
         println!("verifying {k} draft(s): {e:.2} tokens per pass (greedy)");

@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 use flashqwen_cuda::Arg;
 
-use super::{AMAX_BLOCKS, Engine, Pending};
+use super::{AMAX_BLOCKS, Engine, LayerState, Pending, draft_n};
 use crate::ops;
 
 impl Engine {
@@ -16,7 +16,7 @@ impl Engine {
     /// One draft step of the head: the residual H in sc.h (the trunk's after a step, or the head's own after the
     /// previous draft step) with the token in sc.tok at the position in sc.pos. Leaves the head's residual in sc.h,
     /// the draft logits in sc.dlogits and their argmax in sc.dnext.
-    fn mtp_step(&self) -> Result<()> {
+    pub(super) fn mtp_step(&self) -> Result<()> {
         let m = self.mtp.as_ref().expect("the MTP head");
         let c = &self.cfg;
         let s = &self.sc;
@@ -53,6 +53,165 @@ impl Engine {
             self.mtp_step()?;
             cur = self.gpu.read::<i32>(self.sc.dnext.ptr, 1)?[0] as u32;
             out.push(cur);
+        }
+        Ok(out)
+    }
+
+    /// Whether generation goes through the speculative loop: the head loaded and the batched path available.
+    pub(super) fn spec_ok(&self) -> bool {
+        self.mtp.is_some() && draft_n() > 0 && self.batch_ok()
+    }
+
+    /// `n` drafts after the head's rows `toks` at positions q0.. (residuals in mtp_h rows 0..): the first from the
+    /// rows' pass, the others chained single steps on the head's own residual. The chained steps' indexer key ring
+    /// entries are put back afterwards (their positions get real rows later; the ring still holds keys of the
+    /// block being filled).
+    fn mtp_draft(&mut self, toks: &[u32], q0: usize, n: usize) -> Result<Vec<u32>> {
+        let mut d = vec![self.mtp_rows(toks, q0)?];
+        if n > 1 {
+            let LayerState::Attn { kraw, .. } = &self.states[self.cfg.n_layer] else { unreachable!() };
+            let (ring, save) = (kraw.ptr, self.mtp_ring.as_ref().unwrap());
+            self.gpu.copy(save.ptr, ring, save.bytes)?;
+            let p = q0 + toks.len();
+            for i in 1..n {
+                if p + i > self.max_ctx {
+                    break;
+                }
+                self.gpu.write(self.sc.tok.ptr, &(d[i - 1] as i32).to_le_bytes())?;
+                self.gpu.write(self.sc.pos.ptr, &((p + i - 1) as i32).to_le_bytes())?;
+                self.run_pass(super::prefill::Kind::MtpStep, 1, &|| self.mtp_step())?;
+                d.push(self.gpu.read::<i32>(self.sc.dnext.ptr, 1)?[0] as u32);
+            }
+            self.gpu.copy(ring, save.ptr, save.bytes)?;
+            self.staged = None;
+        }
+        Ok(d)
+    }
+
+    /// Greedy generation with MTP drafts after the first token `first` (already sampled, not yet run): each pass
+    /// runs the next token and its drafts through the trunk at once and keeps the drafts the trunk agrees with.
+    /// Tokens go to `out` and `on_token` as in `generate`; the processed tokens end with the one before the last
+    /// emitted.
+    pub(super) fn spec_greedy(&mut self, first: u32, max_new: usize, out: &mut Vec<u32>, on_token: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        let n = draft_n();
+        let hb = self.cfg.hc_dim() * 4;
+        out.push(first);
+        if !on_token(first) || out.len() >= max_new {
+            return Ok(());
+        }
+        let mut x = first;
+        let mut d = self.mtp_draft(&[x], self.tokens.len(), n)?;
+        // FLASHQWEN_SPEC_RERUN=1: roll back by snapshot and re-run instead of the verify pass's state slots
+        let check = std::env::var("FLASHQWEN_SPEC_CHECK").is_ok_and(|v| v == "1");
+        let rollback_by_rerun = check || std::env::var("FLASHQWEN_SPEC_RERUN").is_ok_and(|v| v == "1");
+        // FLASHQWEN_SPEC_TIMES=1: wall time of each part of a pass (synchronized), printed at the end
+        let timing = std::env::var("FLASHQWEN_SPEC_TIMES").is_ok_and(|v| v == "1");
+        let mut tm = [0.0f64; 4];
+        let mut mark = std::time::Instant::now();
+        let mut lap = |eng: &Engine, i: usize| -> Result<()> {
+            if timing {
+                eng.gpu.sync()?;
+                tm[i] += mark.elapsed().as_secs_f64() * 1e3;
+                mark = std::time::Instant::now();
+            }
+            Ok(())
+        };
+        loop {
+            let pos0 = self.tokens.len();
+            if pos0 + 1 >= self.max_ctx {
+                break;
+            }
+            // drafts that fit in the context and the tokens still wanted
+            d.truncate((self.max_ctx - pos0 - 1).min(max_new - out.len()));
+            let mut chunk = vec![x];
+            chunk.extend_from_slice(&d);
+            let mut snap = self.vsnap.take();
+            lap(self, 3)?;
+            if rollback_by_rerun {
+                self.save_state(&mut snap, false)?;
+            }
+            lap(self, 0)?;
+            let g = self.verify_greedy(&chunk)?;
+            lap(self, 1)?;
+            let k = d.iter().zip(&g).take_while(|(a, b)| a == b).count();
+            self.spec.passes += 1;
+            self.spec.drafted += d.len() as u64;
+            self.spec.accepted += k as u64;
+            // emit the accepted drafts and the trunk's token after them
+            let mut fed = 0;
+            let mut stop = false;
+            for i in 0..=k {
+                let t = if i < k { d[i] } else { g[k] };
+                out.push(t);
+                fed += 1;
+                if !on_token(t) || out.len() >= max_new {
+                    stop = true;
+                    break;
+                }
+            }
+            // the trunk has run the whole chunk: back to the state after the tokens kept (all but the last emitted)
+            if fed < chunk.len() {
+                if check {
+                    // (debug) the slots' state against the re-run's, per buffer: worst |a - b| / max |b|
+                    self.keep_verified(pos0, fed)?;
+                    let bufs = self.state_bufs(false);
+                    let a: Vec<Vec<f32>> = bufs.iter().map(|&(p, n)| self.gpu.read_f32(p, n / 4)).collect::<Result<_>>()?;
+                    self.load_state(snap.as_ref().unwrap())?;
+                    self.rerun(&chunk[..fed])?;
+                    let mut worst = (0.0f32, 0);
+                    for (i, (&(p, n), a)) in bufs.iter().zip(&a).enumerate().take(bufs.len() - 2) {
+                        let b = self.gpu.read_f32(p, n / 4)?;
+                        let m = b.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+                        let d = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs())) / m;
+                        if d > worst.0 {
+                            worst = (d, i);
+                        }
+                    }
+                    eprintln!("rollback to {fed} of {}: worst relative difference {:.2e} (buffer {})", chunk.len(), worst.0, worst.1);
+                } else if rollback_by_rerun {
+                    self.load_state(snap.as_ref().unwrap())?;
+                    self.rerun(&chunk[..fed])?;
+                } else {
+                    self.keep_verified(pos0, fed)?;
+                }
+            }
+            lap(self, 2)?;
+            self.vsnap = snap;
+            if stop || self.tokens.len() + 1 >= self.max_ctx {
+                // the last kept token's residual waits for the next pass (as after a prefill)
+                let h = self.mtp_h.as_ref().unwrap();
+                self.gpu.copy(h.ptr, h.at((fed - 1) * hb), hb)?;
+                break;
+            }
+            x = g[k];
+            let mut rows = d[..k].to_vec();
+            rows.push(x);
+            d = self.mtp_draft(&rows, pos0 + 1, n)?;
+            let h = self.mtp_h.as_ref().unwrap();
+            self.gpu.copy(h.ptr, h.at(k * hb), hb)?;
+        }
+        if timing {
+            let p = self.spec.passes.max(1) as f64;
+            eprintln!("per pass: snapshot {:.2} ms, verify {:.2} ms (queuing {:.2}), rollback {:.2} ms, drafts {:.2} ms", tm[0] / p, tm[1] / p, self.enqueue_ms.get() / p, tm[2] / p, tm[3] / p);
+        }
+        Ok(())
+    }
+
+    /// Greedy decoding after a prefill: up to `max_new` tokens from `first` (the prefill's greedy token), through
+    /// the speculative loop when the head is loaded. Returns the tokens.
+    pub fn decode_greedy(&mut self, first: u32, max_new: usize) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        if self.spec_ok() {
+            self.spec_greedy(first, max_new, &mut out, &mut |_| true)?;
+            return Ok(out);
+        }
+        let mut next = first;
+        while out.len() < max_new {
+            out.push(next);
+            if out.len() >= max_new || self.tokens.len() >= self.max_ctx {
+                break;
+            }
+            next = self.step_greedy(next)?;
         }
         Ok(out)
     }

@@ -70,6 +70,7 @@ __device__ __forceinline__ void mvqt_rows(const uint8_t* __restrict__ W, int N, 
                                           float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,
                                           const int* __restrict__ n_tiles) {
     __shared__ int sA[8], sO[8];
+    __shared__ float red[8][8];  // [warp][token row], TPR > 32
     int nr, expert = 0;
     if (tiles) {
         if ((int)blockIdx.y >= *n_tiles) return;
@@ -90,7 +91,7 @@ __device__ __forceinline__ void mvqt_rows(const uint8_t* __restrict__ W, int N, 
     const uint8_t* r = W + ((size_t)expert * N + min(row, N - 1)) * cdc::row_bytes(FM, K);
     const cdc::Tabs TB = cdc::global_tabs(FM);
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    // rows past N compute nothing but stay for the warp shuffles of row_sum
+    // rows past N compute nothing but stay for the reductions
     for (int g = row < N ? t : G; g < G; g += TPR) {
         const cdc::G32 q = cdc::g32t(FM, r, g, TB);
 #pragma unroll
@@ -104,16 +105,36 @@ __device__ __forceinline__ void mvqt_rows(const uint8_t* __restrict__ W, int N, 
             }
         }
     }
+    constexpr int WS = TPR < 32 ? TPR : 32;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        if (j < nr) {
-            const float v = row_sum<TPR>(acc[j]);
-            if (t == 0 && row < N) y[(size_t)sO[j] * ldy + row] = v;
+#pragma unroll
+        for (int o = WS / 2; o > 0; o >>= 1) acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], o);
+    }
+    if (TPR > 32) {
+        const int w = threadIdx.x >> 5;
+        if ((threadIdx.x & 31) == 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) red[w][j] = acc[j];
         }
+        __syncthreads();
+        if (t == 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float v = 0.0f;
+                for (int k = 0; k < TPR / 32; ++k) v += red[w + k][j];
+                acc[j] = v;
+            }
+        }
+    }
+    if (t == 0 && row < N) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < nr) y[(size_t)sO[j] * ldy + row] = acc[j];
     }
 }
 
-#define FQ_MVQT_KERNEL(FM)                                                                                                   FQ_EXTERN void __launch_bounds__(256)                                                                                        fq_mv_qt_##FM(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,                       float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,                       const int* __restrict__ n_tiles, int tpr) {                                                                 switch (tpr) {                                                                                                               case 8: mvqt_rows<FM, 8>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                                 case 16: mvqt_rows<FM, 16>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                               default: mvqt_rows<FM, 32>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                           }                                                                                                                    }
+#define FQ_MVQT_KERNEL(FM)                                                                                                   FQ_EXTERN void __launch_bounds__(256)                                                                                        fq_mv_qt_##FM(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,                       float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,                       const int* __restrict__ n_tiles, int tpr) {                                                                 switch (tpr) {                                                                                                               case 8: mvqt_rows<FM, 8>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                                 case 16: mvqt_rows<FM, 16>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                               case 64: mvqt_rows<FM, 64>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                               case 128: mvqt_rows<FM, 128>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                             default: mvqt_rows<FM, 32>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles); break;                           }                                                                                                                    }
 
 FQ_MVQ_KERNELS(2)
 FQ_MVQ_KERNELS(6)

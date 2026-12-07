@@ -244,7 +244,7 @@ pub fn mm_q(gpu: &Gpu, w: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, 
             None => (0, 1, 0, 0, 1),
         };
         let slots = if grp.is_some() { ty } else { 1 };
-        let tp = tpr(gpu, n, w.k, slots).min(32);
+        let tp = tpr(gpu, n, w.k, slots);
         return gpu.launch3(
             &format!("fq_mv_qt_{}", w.fmt),
             ((n * tp).div_ceil(256) as u32, ty as u32, 1),

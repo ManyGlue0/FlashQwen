@@ -7,6 +7,7 @@
 
 use anyhow::{Result, bail, ensure};
 use flashqwen_core::{Config, codecs};
+use flashqwen_cuda::cudarc::driver::CudaGraph;
 use flashqwen_cuda::{Arg, DevBuf, Gpu};
 
 use super::{AMAX_BLOCKS, Engine, GateUp, Hc, LayerState, Mixer, PleW, f32buf};
@@ -84,10 +85,42 @@ pub(super) struct Batch {
     ws: DevBuf,
     /// logits of every token of a chunk (validation), allocated on first use
     logits: Option<DevBuf>,
+    /// the MTP head's input rows ([cap][HC][2 D]; one float without the head)
+    xin: DevBuf,
+    /// a speculative verify pass: logits of its tokens (allocated on first use) and the greedy token after each
+    vlogits: Option<DevBuf>,
+    vnext: DevBuf,
+    /// a short pass (speculative decoding): attention always through the cell selection, whose launches do not
+    /// depend on the position, so the pass can be a CUDA graph
+    short: std::cell::Cell<bool>,
+    /// a verify pass: the recurrent state after each token also goes to the rollback slots
+    slotting: std::cell::Cell<bool>,
+    /// the CUDA graphs of the short passes by (kind, tokens): the part before the engram and the rest
+    graphs: std::cell::RefCell<std::collections::HashMap<(Kind, usize), (CudaGraph, Option<CudaGraph>)>>,
 }
 
+/// The recurrent state after each of the first `ns` tokens of a verify pass, so a speculative rollback is a copy:
+/// per trunk layer the DeltaNet state and conv slots, or the indexer key ring slots; the engram conv's.
+pub(super) struct Slots {
+    ns: usize,
+    layer: Vec<(DevBuf, Option<DevBuf>)>,
+    ple: Option<DevBuf>,
+}
+
+/// The short passes captured as graphs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum Kind {
+    Verify,
+    Rerun,
+    MtpRows,
+    MtpStep,
+}
+
+/// Most tokens of a speculative verify pass (the next token and up to 7 drafts).
+pub(super) const VERIFY_MAX: usize = 8;
+
 impl Batch {
-    fn new(gpu: &Gpu, c: &Config, max_ctx: usize, qkvz_n: usize, cap: usize) -> Result<Self> {
+    fn new(gpu: &Gpu, c: &Config, max_ctx: usize, qkvz_n: usize, cap: usize, mtp: bool) -> Result<Self> {
         let (d, hcd, eu, ff) = (c.n_embd, c.hc_dim(), c.n_expert_used, c.n_ff_exp);
         let b = |n: usize| f32buf(gpu, cap * n);
         let ld_score = max_ctx.div_ceil(c.idx_block);
@@ -106,7 +139,7 @@ impl Batch {
             inject: b(c.hc)?,
             gate: b(hcd)?,
             y: b(d)?,
-            q8: Q8::new(gpu, cap * hcd.max((eu + 1) * ff).max(c.n_head * c.head_dim).max(c.ssm_value_dim()))?,
+            q8: Q8::new(gpu, cap * hcd.max((eu + 1) * ff).max(c.n_head * c.head_dim).max(c.ssm_value_dim()).max(if mtp { 2 * hcd } else { 0 }))?,
             qkvz: b(qkvz_n)?,
             ba: b(2 * c.ssm_v_heads)?,
             conv: b(c.ssm_conv_dim())?,
@@ -144,6 +177,12 @@ impl Batch {
             pconv: b(hcd)?,
             ws: b(hcd)?,
             logits: None,
+            xin: if mtp { b(2 * hcd)? } else { f32buf(gpu, 1)? },
+            vlogits: None,
+            vnext: gpu.alloc(VERIFY_MAX * 4)?,
+            short: std::cell::Cell::new(false),
+            slotting: std::cell::Cell::new(false),
+            graphs: Default::default(),
         })
     }
 }
@@ -164,6 +203,8 @@ enum Out {
     None,
     Last,
     All,
+    /// a speculative verify pass: every token's logits and greedy next token (b.vlogits, b.vnext)
+    Verify,
 }
 
 fn grid(n: usize) -> (u32, u32) {
@@ -225,13 +266,39 @@ impl Engine {
         ensure!(toks.iter().all(|&t| (t as usize) < self.cfg.n_vocab), "token out of range");
         self.staged = None;
         // all logits: chunks of at most 64 tokens bound the logits buffer
-        let mut cap = if all { Self::ubatch().min(64) } else { Self::ubatch() }.min(toks.len().max(1));
+        let cap = if all { Self::ubatch().min(64) } else { Self::ubatch() }.min(toks.len().max(1));
+        let cap = self.ensure_batch(cap)?;
+        let mut logits = Vec::new();
+        let n = toks.len();
+        let mtp = self.mtp.is_some() && !all;
+        for (i, chunk) in toks.chunks(cap).enumerate() {
+            let pos0 = self.tokens.len();
+            self.tokens.extend_from_slice(chunk);
+            let last = (i + 1) * cap >= n;
+            let out = if all { Out::All } else if last { Out::Last } else { Out::None };
+            self.forward_batch(pos0, chunk, out, &mut logits, mtp)?;
+            if mtp {
+                // the head's rows of the chunk (same tokens and positions; residuals one row back, the previous
+                // chunk's last first), then the chunk's last residual waits for the next token
+                self.mtp_b(chunk.len(), false)?;
+                let (hin, hb) = (self.mtp_h.as_ref().unwrap(), self.cfg.hc_dim() * 4);
+                self.gpu.copy(hin.ptr, hin.at(chunk.len() * hb), hb)?;
+            }
+        }
+        Ok(logits)
+    }
+
+    /// Allocate the chunk scratch for `cap` tokens when the current one is smaller (halving while it does not
+    /// fit); returns the chunk size it takes.
+    fn ensure_batch(&mut self, cap: usize) -> Result<usize> {
+        let mut cap = cap;
+        let mtp = self.mtp.is_some();
         if self.batch.as_ref().is_none_or(|b| b.cap < cap) {
             self.batch = None;
             let qkvz_n = self.layers.iter().find_map(|l| if let Mixer::Delta { qkvz, .. } = &l.mixer { Some(qkvz.n) } else { None }).unwrap_or(0);
             // halve the chunk while its scratch does not fit in the free memory
             loop {
-                match Batch::new(&self.gpu, &self.cfg, self.max_ctx, qkvz_n, cap) {
+                match Batch::new(&self.gpu, &self.cfg, self.max_ctx, qkvz_n, cap, mtp) {
                     Ok(b) => break self.batch = Some(b),
                     Err(e) if cap > 16 => {
                         eprintln!("prefill: no room for {cap}-token chunks ({e:#}), trying {}", cap / 2);
@@ -241,59 +308,127 @@ impl Engine {
                 }
             }
         }
-        let cap = cap.min(self.batch.as_ref().unwrap().cap);
-        let mut logits = Vec::new();
-        let n = toks.len();
-        for (i, chunk) in toks.chunks(cap).enumerate() {
-            let pos0 = self.tokens.len();
-            self.tokens.extend_from_slice(chunk);
-            let last = (i + 1) * cap >= n;
-            let out = if all { Out::All } else if last { Out::Last } else { Out::None };
-            self.forward_batch(pos0, chunk, out, &mut logits)?;
-        }
-        Ok(logits)
+        Ok(cap.min(self.batch.as_ref().unwrap().cap))
     }
 
-    /// One chunk: tokens `toks` at positions pos0.. (already in self.tokens).
-    fn forward_batch(&mut self, pos0: usize, toks: &[u32], out: Out, logits: &mut Vec<f32>) -> Result<()> {
+    /// One chunk: tokens `toks` at positions pos0.. (already in self.tokens). `keep_h` (with the MTP head loaded):
+    /// every token's final residual to mtp_h, from row 1 (a prompt chunk; row 0 holds the residual before it) or
+    /// from row 0 (a verify pass).
+    fn forward_batch(&mut self, pos0: usize, toks: &[u32], out: Out, logits: &mut Vec<f32>, keep_h: bool) -> Result<()> {
+        self.forward_batch_k(pos0, toks, out, logits, keep_h, None)
+    }
+
+    /// forward_batch; `kind`: a short pass, through its CUDA graphs (captured on first use) unless running eagerly.
+    fn forward_batch_k(&mut self, pos0: usize, toks: &[u32], out: Out, logits: &mut Vec<f32>, keep_h: bool, kind: Option<Kind>) -> Result<()> {
         let t = toks.len();
+        if out == Out::Verify && self.batch.as_ref().unwrap().vlogits.is_none() {
+            let buf = f32buf(&self.gpu, VERIFY_MAX * self.cfg.n_vocab)?;
+            self.batch.as_mut().unwrap().vlogits = Some(buf);
+        }
         if out == Out::All && self.batch.as_ref().unwrap().logits.is_none() {
             let cap = self.batch.as_ref().unwrap().cap;
             let buf = f32buf(&self.gpu, cap * self.cfg.n_vocab)?;
             self.batch.as_mut().unwrap().logits = Some(buf);
         }
         let b = self.batch.as_ref().unwrap();
-        let c = &self.cfg;
-        let (d, hcd) = (c.n_embd, c.hc_dim());
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
         self.gpu.write(b.tok.ptr, flashqwen_cuda::as_bytes(&ids))?;
         self.gpu.write(b.pos.ptr, &(pos0 as i32).to_le_bytes())?;
         b.pos0.set(pos0);
+        b.short.set(kind.is_some());
+        let r = self.forward_batch_run(pos0, t, out, keep_h, kind);
+        b.short.set(false);
+        r?;
+        if out == Out::All {
+            let lg = b.logits.as_ref().unwrap();
+            logits.extend(self.gpu.read_f32(lg.ptr, t * self.cfg.n_vocab)?);
+        }
+        Ok(())
+    }
+
+    /// Whether short passes run as CUDA graphs (not when tracing, profiling or eager).
+    fn pass_graphs(&self) -> bool {
+        !(self.eager || self.trace.is_some() || self.gpu.profiling())
+    }
+
+    fn forward_batch_run(&self, pos0: usize, t: usize, out: Out, keep_h: bool, kind: Option<Kind>) -> Result<()> {
+        let b = self.batch.as_ref().unwrap();
+        let split = self.split_layer();
+        let engram = |eng: &Engine| -> Result<()> {
+            // the engram rows, gathered on the CPU while the GPU runs the layers before
+            if eng.cfg.ple.is_some() && split < eng.cfg.n_layer {
+                let mut e = Vec::with_capacity(t * eng.cfg.n_embd);
+                for p in pos0..pos0 + t {
+                    e.extend(eng.engram_rows(p)?);
+                }
+                eng.gpu.write(b.e.ptr, flashqwen_cuda::as_bytes(&e))?;
+            }
+            Ok(())
+        };
+        match kind.filter(|_| self.pass_graphs()) {
+            None => {
+                let pend = self.batch_head(t)?;
+                engram(self)?;
+                self.batch_tail(t, pend, out, keep_h)
+            }
+            Some(k) => {
+                if !b.graphs.borrow().contains_key(&(k, t)) {
+                    let pend = std::cell::Cell::new(Pend::None);
+                    let head = self.capture_graph(&|| self.batch_head(t).map(|p| pend.set(p)))?;
+                    let tail = self.capture_graph(&|| self.batch_tail(t, pend.get(), out, keep_h))?;
+                    b.graphs.borrow_mut().insert((k, t), (head, Some(tail)));
+                }
+                let g = b.graphs.borrow();
+                let (head, tail) = &g[&(k, t)];
+                head.launch()?;
+                engram(self)?;
+                tail.as_ref().unwrap().launch()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The chunk's embedding and layers before the engram's (tokens and position already in b.tok / b.pos).
+    fn batch_head(&self, t: usize) -> Result<Pend> {
+        let b = self.batch.as_ref().unwrap();
+        let c = &self.cfg;
+        let (d, hcd) = (c.n_embd, c.hc_dim());
         ops::gather_rows(&self.gpu, &self.embd, b.tok.ptr, t, b.x.ptr)?;
         self.launch("fq_hc_init_b", grid(t * hcd), 256, &[(&b.x).into(), (&b.h).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32), Arg::I32((t * hcd) as i32)])?;
-        let split = self.split_layer();
         let mut pend = Pend::None;
-        for l in 0..split {
+        for l in 0..self.split_layer() {
             pend = self.layer_b(b, l, t, pend)?;
         }
-        // the engram rows, gathered on the CPU while the GPU runs the layers before
-        if c.ple.is_some() && split < c.n_layer {
-            let mut e = Vec::with_capacity(t * d);
-            for p in pos0..pos0 + t {
-                e.extend(self.engram_rows(p)?);
-            }
-            self.gpu.write(b.e.ptr, flashqwen_cuda::as_bytes(&e))?;
-        }
-        for l in split..c.n_layer {
+        Ok(pend)
+    }
+
+    /// The rest of the chunk (the engram rows in b.e) and its outputs.
+    fn batch_tail(&self, t: usize, mut pend: Pend, out: Out, keep_h: bool) -> Result<()> {
+        let b = self.batch.as_ref().unwrap();
+        let c = &self.cfg;
+        let (d, hcd) = (c.n_embd, c.hc_dim());
+        for l in self.split_layer()..c.n_layer {
             pend = self.layer_b(b, l, t, pend)?;
         }
         let s = &self.sc;
+        let keep = keep_h && self.mtp.is_some();
         match out {
-            Out::None => {}
+            Out::None => {
+                if keep {
+                    // (for the pending combine of every token's streams)
+                    self.hc_mix_b(b, &self.hc_out, t, 0, t, pend)?;
+                }
+            }
             Out::Last => {
-                // the last token's streams only (the others are not needed past the chunk)
-                self.hc_mix_b(b, &self.hc_out, t, t - 1, 1, pend)?;
-                self.mv(&self.output, b.x.ptr, s.logits.ptr)?;
+                // the last token's streams only (the others are not needed past the chunk) unless they are kept
+                let x = if keep {
+                    self.hc_mix_b(b, &self.hc_out, t, 0, t, pend)?;
+                    b.x.at((t - 1) * d * 4)
+                } else {
+                    self.hc_mix_b(b, &self.hc_out, t, t - 1, 1, pend)?;
+                    b.x.ptr
+                };
+                self.mv(&self.output, x, s.logits.ptr)?;
                 self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.logits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
                 self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.next).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
             }
@@ -301,10 +436,108 @@ impl Engine {
                 self.hc_mix_b(b, &self.hc_out, t, 0, t, pend)?;
                 let lg = b.logits.as_ref().unwrap();
                 ops::mm_q(&self.gpu, &self.output, c.n_vocab, b.q8.xq.ptr, b.q8.xd.ptr, lg.ptr, c.n_vocab, t, None, Some(&b.ws))?;
-                logits.extend(self.gpu.read_f32(lg.ptr, t * c.n_vocab)?);
+            }
+            Out::Verify => {
+                self.hc_mix_b(b, &self.hc_out, t, 0, t, pend)?;
+                let lg = b.vlogits.as_ref().unwrap();
+                ops::mm_q(&self.gpu, &self.output, c.n_vocab, b.q8.xq.ptr, b.q8.xd.ptr, lg.ptr, c.n_vocab, t, None, Some(&b.ws))?;
+                for i in 0..t {
+                    let row = Arg::Ptr(lg.at(i * c.n_vocab * 4));
+                    self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[row, Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
+                    self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), Arg::Ptr(b.vnext.at(i * 4)), Arg::Ptr(0), Arg::Ptr(0)])?;
+                }
             }
         }
+        if keep {
+            let row0 = if out == Out::Verify { 0 } else { 1 };
+            let hb = hcd * 4;
+            self.gpu.copy(self.mtp_h.as_ref().unwrap().at(row0 * hb), b.h.ptr, t * hb)?;
+        }
         Ok(())
+    }
+
+    /// The MTP head over `t` rows: the tokens in b.tok at positions from b.pos, row i with the residual in mtp_h
+    /// row i (the trunk's for the position before). With `last` the draft after the last row: logits in
+    /// sc.dlogits, token in sc.dnext, and that row's head residual in sc.h (for chained draft steps).
+    pub(super) fn mtp_b(&self, t: usize, last: bool) -> Result<()> {
+        let m = self.mtp.as_ref().expect("the MTP head");
+        let b = self.batch.as_ref().unwrap();
+        let hin = self.mtp_h.as_ref().unwrap();
+        let (c, s) = (&self.cfg, &self.sc);
+        let (d, hcd) = (c.n_embd, c.hc_dim());
+        self.gpu.set_tag("mtp/");
+        ops::gather_rows(&self.gpu, &self.embd, b.tok.ptr, t, b.x.ptr)?;
+        self.launch("fq_mtp_in", (t as u32, 1), 1024, &[(&b.x).into(), hin.into(), Arg::Ptr(m.enorm), Arg::Ptr(m.hnorm), (&b.xin).into(), Arg::I32(d as i32), Arg::I32(c.hc as i32), Arg::F32(c.rms_eps)])?;
+        b.q8.quantize(&self.gpu, b.xin.ptr, t * 2 * hcd)?;
+        ops::mm_q(&self.gpu, &m.eh_proj, d, b.q8.xq.ptr, b.q8.xd.ptr, b.h.ptr, d, t * c.hc, None, Some(&b.ws))?;
+        let pend = self.layer_b(b, c.n_layer, t, Pend::None)?;
+        if last {
+            self.gpu.set_tag("mtp/");
+            self.hc_mix_b(b, &m.hc_head, t, t - 1, 1, pend)?;
+            self.mv(&self.output, b.x.ptr, s.dlogits.ptr)?;
+            self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(c.n_vocab as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
+            self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.dnext).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
+            self.gpu.copy(s.h.ptr, b.h.at((t - 1) * hcd * 4), hcd * 4)?;
+        }
+        self.gpu.set_tag("");
+        Ok(())
+    }
+
+    /// The head's rows `toks` at positions q0.. (residuals in mtp_h rows 0..): the draft after the last one.
+    pub(super) fn mtp_rows(&mut self, toks: &[u32], q0: usize) -> Result<u32> {
+        self.ensure_batch(toks.len())?;
+        let b = self.batch.as_ref().unwrap();
+        let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
+        self.gpu.write(b.tok.ptr, flashqwen_cuda::as_bytes(&ids))?;
+        self.gpu.write(b.pos.ptr, &(q0 as i32).to_le_bytes())?;
+        b.pos0.set(q0);
+        b.short.set(true);
+        let r = self.run_pass(Kind::MtpRows, toks.len(), &|| self.mtp_b(toks.len(), true));
+        b.short.set(false);
+        r?;
+        Ok(self.gpu.read::<i32>(self.sc.dnext.ptr, 1)?[0] as u32)
+    }
+
+    /// A short pass `f` of `t` tokens as one CUDA graph (captured on first use), or eagerly.
+    pub(super) fn run_pass(&self, k: Kind, t: usize, f: &dyn Fn() -> Result<()>) -> Result<()> {
+        if !self.pass_graphs() {
+            return f();
+        }
+        let b = self.batch.as_ref().unwrap();
+        if !b.graphs.borrow().contains_key(&(k, t)) {
+            let g = self.capture_graph(f)?;
+            b.graphs.borrow_mut().insert((k, t), (g, None));
+        }
+        b.graphs.borrow()[&(k, t)].0.launch()?;
+        Ok(())
+    }
+
+    /// A speculative verify pass: `toks` (the next token and the drafts) at the next positions; returns the greedy
+    /// token after each, and keeps every token's final residual in mtp_h rows 0...
+    pub(super) fn verify_greedy(&mut self, toks: &[u32]) -> Result<Vec<u32>> {
+        ensure!(toks.len() <= VERIFY_MAX && self.tokens.len() + toks.len() <= self.max_ctx, "verify pass too long");
+        self.ensure_batch(toks.len())?;
+        self.ensure_slots(toks.len().saturating_sub(1).max(1))?;
+        self.staged = None;
+        let pos0 = self.tokens.len();
+        self.tokens.extend_from_slice(toks);
+        let te = std::time::Instant::now();
+        self.batch.as_ref().unwrap().slotting.set(true);
+        let r = self.forward_batch_k(pos0, toks, Out::Verify, &mut Vec::new(), true, Some(Kind::Verify));
+        self.batch.as_ref().unwrap().slotting.set(false);
+        r?;
+        self.enqueue_ms.set(self.enqueue_ms.get() + te.elapsed().as_secs_f64() * 1e3);
+        let b = self.batch.as_ref().unwrap();
+        Ok(self.gpu.read::<i32>(b.vnext.ptr, toks.len())?.into_iter().map(|v| v as u32).collect())
+    }
+
+    /// Run `toks` at the next positions for their state only (after a rollback).
+    pub(super) fn rerun(&mut self, toks: &[u32]) -> Result<()> {
+        self.ensure_batch(toks.len())?;
+        self.staged = None;
+        let pos0 = self.tokens.len();
+        self.tokens.extend_from_slice(toks);
+        self.forward_batch_k(pos0, toks, Out::None, &mut Vec::new(), false, Some(Kind::Rerun))
     }
 
     /// Layer l of the chunk after the pending combine `pend`; returns the one pending after it (the MoE's, unsummed).
@@ -401,6 +634,37 @@ impl Engine {
             Pend::Moe => (0, f(&b.ed, eu * d)),
         };
         let lr = c.n_expert + 1;
+        if n * d / 256 < 2 * self.gpu.info.sm_count as usize {
+            // a few tokens: over the column slabs, in two kernels (the per-token kernel would run n blocks); the
+            // slabs' sums of squares go through the split-K scratch, free until the projections
+            let nb = (d / 256) as u32;
+            self.launch(
+                "fq_hc_norm_s1",
+                (nb, n as u32),
+                256,
+                &[
+                    Arg::Ptr(f(&b.h, hcn * d)),
+                    Arg::Ptr(y),
+                    Arg::Ptr(f(&b.inject, hcn)),
+                    Arg::Ptr(ed),
+                    Arg::Ptr(f(&b.wts, eu)),
+                    Arg::Ptr(b.ed.at((t * eu + r0) * d * 4)),
+                    Arg::Ptr(f(&b.router, lr)),
+                    Arg::I32(lr as i32),
+                    Arg::I32(c.n_expert as i32),
+                    Arg::I32(eu as i32),
+                    (&b.ws).into(),
+                    Arg::I32(d as i32),
+                    Arg::I32(hcn as i32),
+                ],
+            )?;
+            self.launch(
+                "fq_hc_norm_s2",
+                (nb, n as u32),
+                256,
+                &[Arg::Ptr(f(&b.h, hcn * d)), (&b.ws).into(), Arg::Ptr(hc.norm), (&b.q8.xq).into(), (&b.q8.xd).into(), (&b.inv).into(), Arg::I32(d as i32), Arg::I32(hcn as i32), Arg::F32(c.rms_eps)],
+            )?;
+        } else {
         self.launch(
             "fq_hc_norm_b",
             (n as u32, 1),
@@ -425,6 +689,7 @@ impl Engine {
                 Arg::F32(c.rms_eps),
             ],
         )?;
+        }
         let (xq, xd) = (b.q8.xq.ptr, b.q8.xd.ptr);
         ops::mm_q(&self.gpu, &hc.down, nr, xq, xd, b.li.ptr, nr, n, None, Some(&b.ws))?;
         let inj = if hc.has_inject { b.inject.ptr } else { 0 };
@@ -450,17 +715,86 @@ impl Engine {
         self.launch("fq_ple_gv_b", grid(n), 256, &[(&b.val).into(), (&b.pgate).into(), (&b.gv).into(), Arg::I32(d as i32), Arg::I32(hcn as i32), Arg::I32(n as i32)])?;
         self.rms_b(b.gv.ptr, w.norm_conv, b.u.ptr, t * hcn, hcn)?;
         let st = self.ple_state.as_ref().unwrap();
-        self.conv_b(b.u.ptr, hcd, st.ptr, w.conv, b.pconv.ptr, hcd, p.conv_kernel, p.ngram, t)?;
+        let (ps, ns) = match self.slots.as_ref().filter(|_| b.slotting.get() && t > 1) {
+            Some(sl) => (sl.ple.as_ref().map_or(0, |d| d.ptr), (t - 1).min(sl.ns)),
+            None => (0, 0),
+        };
+        self.conv_b(b.u.ptr, hcd, st.ptr, w.conv, b.pconv.ptr, hcd, p.conv_kernel, p.ngram, t, ps, ns)?;
         self.launch("fq_add2", grid(n), 256, &[(&b.h).into(), (&b.gv).into(), (&b.pconv).into(), Arg::I32(n as i32)])
     }
 
     /// The causal conv (kernel k, dilation dil) of `t` tokens over the first `c` values of the rows of `x` (rows ld_in
     /// apart) into y [t][c], then the state moved on.
     #[allow(clippy::too_many_arguments)]
-    fn conv_b(&self, x: u64, ld_in: usize, state: u64, w: u64, y: u64, c: usize, k: usize, dil: usize, t: usize) -> Result<()> {
+    /// The causal conv over the chunk and the state after it; `slots` (with `ns` > 0): also the states after its
+    /// first ns tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_b(&self, x: u64, ld_in: usize, state: u64, w: u64, y: u64, c: usize, k: usize, dil: usize, t: usize, slots: u64, ns: usize) -> Result<()> {
         let (ci, ki, di) = (Arg::I32(c as i32), Arg::I32(k as i32), Arg::I32(dil as i32));
         self.launch("fq_conv_b", (c.div_ceil(256) as u32, t as u32), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), Arg::Ptr(w), Arg::Ptr(y), ci, ci, ki, di])?;
+        if slots != 0 && ns > 0 {
+            self.launch("fq_conv_slots", grid(c), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), Arg::Ptr(slots), ci, ki, di, Arg::I32(ns as i32)])?;
+        }
         self.launch("fq_conv_state", grid(c), 256, &[Arg::Ptr(x), Arg::I32(ld_in as i32), Arg::Ptr(state), ci, ki, di, Arg::I32(t as i32)])
+    }
+
+    /// Layer l's rollback slots in a verify pass of t tokens: (state or ring slots, conv slots, how many), or no
+    /// slots (0, 0, 0).
+    fn layer_slots(&self, b: &Batch, l: usize, t: usize) -> (u64, u64, usize) {
+        match self.slots.as_ref().filter(|_| b.slotting.get() && t > 1 && l < self.cfg.n_layer) {
+            Some(sl) => {
+                let (a, c) = &sl.layer[l];
+                (a.ptr, c.as_ref().map_or(0, |c| c.ptr), (t - 1).min(sl.ns))
+            }
+            None => (0, 0, 0),
+        }
+    }
+
+    /// Allocate the rollback slots for verify passes of up to ns + 1 tokens.
+    fn ensure_slots(&mut self, ns: usize) -> Result<()> {
+        if self.slots.as_ref().is_some_and(|s| s.ns >= ns) {
+            return Ok(());
+        }
+        self.slots = None;
+        let mut layer = Vec::with_capacity(self.cfg.n_layer);
+        for st in &self.states[..self.cfg.n_layer] {
+            layer.push(match st {
+                LayerState::Delta { conv, s } => (self.gpu.alloc(ns * s.bytes)?, Some(self.gpu.alloc(ns * conv.bytes)?)),
+                LayerState::Attn { kraw, .. } => (self.gpu.alloc(ns * kraw.bytes)?, None),
+            });
+        }
+        let ple = match &self.ple_state {
+            Some(p) => Some(self.gpu.alloc(ns * p.bytes)?),
+            None => None,
+        };
+        self.slots = Some(Slots { ns, layer, ple });
+        // the verify graphs hold the old slots' addresses
+        if let Some(b) = &self.batch {
+            b.graphs.borrow_mut().clear();
+        }
+        Ok(())
+    }
+
+    /// After a verify pass: keep its first m tokens (m >= 1, at most the slots + 1), the state back to after them.
+    pub(super) fn keep_verified(&mut self, pos0: usize, m: usize) -> Result<()> {
+        let sl = self.slots.as_ref().expect("rollback slots");
+        ensure!(m >= 1 && m <= sl.ns, "rollback to {m} tokens with {} slots", sl.ns);
+        let k = m - 1;
+        for (st, (a, c)) in self.states[..self.cfg.n_layer].iter().zip(&sl.layer) {
+            match st {
+                LayerState::Delta { conv, s } => {
+                    self.gpu.copy(s.ptr, a.at(k * s.bytes), s.bytes)?;
+                    self.gpu.copy(conv.ptr, c.as_ref().unwrap().at(k * conv.bytes), conv.bytes)?;
+                }
+                LayerState::Attn { kraw, .. } => self.gpu.copy(kraw.ptr, a.at(k * kraw.bytes), kraw.bytes)?,
+            }
+        }
+        if let (Some(p), Some(ps)) = (&self.ple_state, &sl.ple) {
+            self.gpu.copy(p.ptr, ps.at(k * p.bytes), p.bytes)?;
+        }
+        self.tokens.truncate(pos0 + m);
+        self.staged = None;
+        Ok(())
     }
 
     fn deltanet_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {
@@ -469,7 +803,8 @@ impl Engine {
         let LayerState::Delta { conv: cst, s: sst } = &self.states[l] else { unreachable!() };
         let (cd, nk, nv) = (c.ssm_conv_dim(), c.ssm_k_heads, c.ssm_v_heads);
         self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(qkvz, b.qkvz.ptr, qkvz.n), (ba, b.ba.ptr, ba.n)], true)?;
-        self.conv_b(b.qkvz.ptr, qkvz.n, cst.ptr, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t)?;
+        let (ss, cs, ns) = self.layer_slots(b, l, t);
+        self.conv_b(b.qkvz.ptr, qkvz.n, cst.ptr, *conv, b.conv.ptr, cd, c.ssm_conv, 1, t, cs, ns)?;
         self.launch("fq_l2norm_qk_b", ((2 * nk) as u32, t as u32), 128, &[(&b.conv).into(), Arg::I32(cd as i32), Arg::I32(nk as i32), Arg::F32(c.rms_eps)])?;
         self.launch(
             "fq_deltanet_seq",
@@ -487,6 +822,8 @@ impl Engine {
                 Arg::I32(nk as i32),
                 Arg::I32(nv as i32),
                 Arg::I32(t as i32),
+                Arg::Ptr(ss),
+                Arg::I32(ns as i32),
             ],
         )?;
         self.launch(
@@ -510,13 +847,18 @@ impl Engine {
         // pool the indexer key blocks the chunk completes, then keep its last keys in the ring
         let a = [(&b.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
         self.gpu.launch3("fq_idx_pool_b", ((t / bs + 1) as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        let (rs, _, ns) = self.layer_slots(b, l, t);
+        if ns > 0 {
+            self.launch("fq_ring_slots", (ns as u32, bs as u32), hdi as u32, &[(&b.kr).into(), kraw.into(), Arg::Ptr(rs), pos, Arg::I32(bs as i32), Arg::I32(hdi as i32)])?;
+        }
         self.launch("fq_idx_store_b", (t as u32, 1), hdi as u32, &[(&b.kr).into(), kraw.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)])?;
         let (kf, vf) = (Arg::I32(self.kv.0.id()), Arg::I32(self.kv.1.id()));
         // Every token below the indexer's top-k attends to its whole prefix (fq_qsa_select): then no selection and
         // the tensor-core kernel (sm_80 on)
         let g = c.n_head / c.n_head_kv;
         let cells = b.pos0.get() + t;
-        let dense = cells / bs <= c.idx_top_k / bs
+        let dense = !b.short.get()
+            && cells / bs <= c.idx_top_k / bs
             && self.gpu.info.compute_capability.0 >= 8
             && hd == 256
             && [1, 2, 4, 8].contains(&g)

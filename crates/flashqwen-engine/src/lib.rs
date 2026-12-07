@@ -7,4 +7,4 @@ pub mod model;
 pub mod ops;
 pub mod selftest;
 
-pub use model::{Engine, Sampling};
+pub use model::{Engine, Sampling, SpecStats};

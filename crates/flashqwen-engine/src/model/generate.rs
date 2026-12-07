@@ -187,7 +187,7 @@ impl Snapshot {
 impl Engine {
     /// The device buffers a snapshot copies: everything besides the KV cache that depends on the tokens so far, and
     /// the logits and argmax of the last one.
-    fn state_bufs(&self) -> Vec<(u64, usize)> {
+    pub(super) fn state_bufs(&self, with_mtp: bool) -> Vec<(u64, usize)> {
         let mut v = Vec::new();
         for s in &self.states {
             match s {
@@ -200,7 +200,40 @@ impl Engine {
         }
         v.push((self.sc.logits.ptr, self.sc.logits.bytes));
         v.push((self.sc.next.ptr, self.sc.next.bytes));
+        if let Some(h) = self.mtp_h.as_ref().filter(|_| with_mtp) {
+            // the MTP head's pending residual
+            v.push((h.ptr, self.cfg.hc_dim() * 4));
+        }
         v
+    }
+
+    /// Copy the recurrent state into `slot` (allocated on first use); `with_mtp`: the MTP head's pending residual
+    /// too (not for a speculative rollback, which keeps the verify pass's residuals).
+    pub(super) fn save_state(&self, slot: &mut Option<Snapshot>, with_mtp: bool) -> Result<()> {
+        let want = self.state_bufs(with_mtp);
+        if slot.as_ref().is_none_or(|s| s.bufs.len() != want.len()) {
+            let mut bufs = Vec::with_capacity(want.len());
+            for &(src, bytes) in &want {
+                bufs.push((src, self.gpu.alloc(bytes)?));
+            }
+            *slot = Some(Snapshot { tokens: Vec::new(), bufs });
+        }
+        let snap = slot.as_mut().unwrap();
+        for (src, copy) in &snap.bufs {
+            self.gpu.copy(copy.ptr, *src, copy.bytes)?;
+        }
+        snap.tokens.clone_from(&self.tokens);
+        Ok(())
+    }
+
+    /// Back to the state in `snap` (tokens included).
+    pub(super) fn load_state(&mut self, snap: &Snapshot) -> Result<()> {
+        for (src, copy) in &snap.bufs {
+            self.gpu.copy(*src, copy.ptr, copy.bytes)?;
+        }
+        self.tokens.clone_from(&snap.tokens);
+        self.staged = None;
+        Ok(())
     }
 
     /// Sample the next token on the GPU from the logits left by the last step or prefill (they are changed), with
@@ -255,20 +288,10 @@ impl Engine {
 
     /// Keep the recurrent state after the current tokens (one snapshot; the buffers are allocated once).
     pub fn snapshot(&mut self) -> Result<()> {
-        let want = self.state_bufs();
-        if self.snap.as_ref().is_none_or(|s| s.bufs.len() != want.len()) {
-            let mut bufs = Vec::with_capacity(want.len());
-            for &(src, bytes) in &want {
-                bufs.push((src, self.gpu.alloc(bytes)?));
-            }
-            self.snap = Some(Snapshot { tokens: Vec::new(), bufs });
-        }
-        let snap = self.snap.as_mut().unwrap();
-        for (src, copy) in &snap.bufs {
-            self.gpu.copy(copy.ptr, *src, copy.bytes)?;
-        }
-        snap.tokens.clone_from(&self.tokens);
-        Ok(())
+        let mut slot = self.snap.take();
+        let r = self.save_state(&mut slot, true);
+        self.snap = slot;
+        r
     }
 
     /// Tokens of the snapshot (empty: none).
@@ -278,13 +301,10 @@ impl Engine {
 
     /// Go back to the snapshot: the tokens are its tokens, the state is the state after them.
     fn restore(&mut self) -> Result<()> {
-        let snap = self.snap.as_ref().expect("a snapshot");
-        for (src, copy) in &snap.bufs {
-            self.gpu.copy(*src, copy.ptr, copy.bytes)?;
-        }
-        self.tokens.clone_from(&snap.tokens);
-        self.staged = None;
-        Ok(())
+        let snap = self.snap.take().expect("a snapshot");
+        let r = self.load_state(&snap);
+        self.snap = Some(snap);
+        r
     }
 
     /// Bring the device state to the end of `prompt`, reusing what it holds (see the module notes); the logits of
@@ -352,6 +372,10 @@ impl Engine {
         } else {
             pick(self, None)?
         };
+        if greedy && self.spec_ok() {
+            self.spec_greedy(next, max_new, &mut out, on_token)?;
+            return Ok((out, reused));
+        }
         loop {
             out.push(next);
             if !on_token(next) || out.len() >= max_new || self.tokens.len() >= self.max_ctx {
