@@ -10,3 +10,4 @@ repository.workspace = true
 anyhow.workspace = true
 flashqwen-core = { path = "../flashqwen-core" }
 flashqwen-cuda = { path = "../flashqwen-cuda" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "pnm"] }

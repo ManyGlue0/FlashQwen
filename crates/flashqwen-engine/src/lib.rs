@@ -6,5 +6,6 @@ pub mod kv;
 pub mod model;
 pub mod ops;
 pub mod selftest;
+pub mod vision;
 
 pub use model::{Engine, Sampling, SpecStats};

@@ -591,3 +591,60 @@ pub fn mtpcheck(args: &[String]) -> Result<()> {
     println!("text: {}", tok.decode(&out[..out.len().min(80)], false).replace('\n', " "));
     Ok(())
 }
+
+/// `visioncheck <mmproj.gguf> <image> [--ref DIR] [--image-max-tokens N] [--image-min-tokens N]`: encode an image,
+/// print the timing and, with --ref (a refdump --mmproj dump), the error against llama.cpp's image embeddings.
+pub fn visioncheck(args: &[String]) -> Result<()> {
+    use flashqwen_engine::vision::{Vision, decode_image};
+    let gpu = flashqwen_cuda::Gpu::new(0)?;
+    let v = Vision::load(&gpu, &args[1], num_arg(args, "--image-min-tokens", 0)?, num_arg(args, "--image-max-tokens", 0)?)?;
+    let img = decode_image(&std::fs::read(&args[2]).with_context(|| format!("reading {}", args[2]))?)?;
+    let t0 = std::time::Instant::now();
+    let p = v.prepare(&img);
+    let t1 = std::time::Instant::now();
+    let (nx, ny) = p.grid();
+    println!("image {}x{} -> {}x{} ({} tokens, grid {nx} x {ny}); weights {:.0} MiB; preprocess {:.1} ms", img.w, img.h, p.w, p.h, p.n_tokens(), v.bytes as f64 / 1048576.0, (t1 - t0).as_secs_f64() * 1e3);
+    let mut out = Vec::new();
+    for i in 0..3 {
+        let t = std::time::Instant::now();
+        let e = v.encode(&gpu, &p)?;
+        out = gpu.read_f32(e.ptr, p.n_tokens() * v.p.out)?;
+        println!("encode {i}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    if let Some(dir) = args.iter().position(|a| a == "--ref").and_then(|i| args.get(i + 1)) {
+        let r = flashqwen_core::npy::read(std::path::Path::new(dir).join("img_embd.npy"))?;
+        if std::env::var_os("FLASHQWEN_VDUMP").is_some() {
+            std::fs::write(std::path::Path::new(dir).join("ours_img_embd.f32"), flashqwen_cuda::as_bytes(&out))?;
+        }
+        anyhow::ensure!(r.data.len() == out.len(), "reference has {} values ({:?}), FlashQwen {}", r.data.len(), r.shape, out.len());
+        let d = v.p.out;
+        let (mut se, mut sr, mut worst_cos, mut max_abs) = (0f64, 0f64, 1f64, 0f32);
+        for (a, b) in out.chunks(d).zip(r.data.chunks(d)) {
+            let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                se += ((x - y) as f64).powi(2);
+                sr += (y as f64).powi(2);
+                ab += x as f64 * y as f64;
+                aa += (x as f64).powi(2);
+                bb += (y as f64).powi(2);
+                max_abs = max_abs.max((x - y).abs());
+            }
+            worst_cos = worst_cos.min(ab / (aa.sqrt() * bb.sqrt()).max(1e-30));
+        }
+        println!("vs reference: relative rms error {:.2e}, worst token cosine {:.6}, max abs diff {max_abs:.3e}", (se / sr).sqrt(), worst_cos);
+        // the encoder's intermediate rows, where dumped: inp_pos_emb (before block 0), layer_out-L (after block L)
+        let mut stages = vec![("inp_pos_emb".to_string(), 0usize)];
+        stages.extend((0..v.p.n_layer).map(|l| (format!("layer_out-{l}"), l + 1)));
+        for (name, stop) in stages {
+            let Ok(r) = flashqwen_core::npy::read(std::path::Path::new(dir).join(format!("{name}.npy"))) else { continue };
+            let x = gpu.read_f32(v.encode_to(&gpu, &p, stop)?.ptr, r.data.len())?;
+            if std::env::var_os("FLASHQWEN_VDUMP").is_some() {
+                std::fs::write(std::path::Path::new(dir).join(format!("ours_{name}.f32")), flashqwen_cuda::as_bytes(&x))?;
+            }
+            let (se, sr) = x.iter().zip(&r.data).fold((0f64, 0f64), |(e, s), (&a, &b)| (e + ((a - b) as f64).powi(2), s + (b as f64).powi(2)));
+            let first = x.chunks(v.p.d).zip(r.data.chunks(v.p.d)).position(|(a, b)| a.iter().zip(b).any(|(p, q)| (p - q).abs() > 0.05 * q.abs().max(0.1)));
+            println!("  {name}: relative rms error {:.2e}, first row off by 5% {first:?}", (se / sr).sqrt());
+        }
+    }
+    Ok(())
+}
