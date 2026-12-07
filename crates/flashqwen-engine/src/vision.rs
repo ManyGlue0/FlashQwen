@@ -22,11 +22,20 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
+/// Patches per MLP chunk: the hidden activations take MLP_ROWS x ff_pad values at a time.
+const MLP_ROWS: usize = 1024;
+
+/// Largest image accepted, in pixels (before the resize).
+pub const MAX_IMAGE_PIXELS: u64 = 64 << 20;
+
 /// Decode an image file's bytes (PNG, JPEG, WebP, GIF, BMP, PNM); alpha is dropped.
 pub fn decode_image(bytes: &[u8]) -> Result<Image> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().context("reading the image")?;
+    let (w, h) = reader.into_dimensions().context("reading the image size")?;
+    ensure!(w > 0 && h > 0, "empty image");
+    ensure!(w as u64 * h as u64 <= MAX_IMAGE_PIXELS, "image of {w} x {h} pixels (at most {} megapixels)", MAX_IMAGE_PIXELS >> 20);
     let img = image::load_from_memory(bytes).context("decoding the image")?.to_rgb8();
     let (w, h) = img.dimensions();
-    ensure!(w > 0 && h > 0, "empty image");
     Ok(Image { w: w as usize, h: h as usize, rgb: img.into_raw() })
 }
 
@@ -76,15 +85,35 @@ pub struct VisionParams {
 }
 
 impl VisionParams {
+    /// Resize and normalize an image for the encoder (within the token bounds).
+    pub fn prepare(&self, img: &Image) -> Prepared {
+        let p = self;
+        let area = p.align() * p.align();
+        let (w, h) = target_size(img.w, img.h, p.align(), p.min_tokens * area, p.max_tokens * area);
+        let r = resize(img, w, h);
+        let mut pix = vec![0f32; 3 * w * h];
+        for (i, px) in r.rgb.chunks_exact(3).enumerate() {
+            for c in 0..3 {
+                pix[c * w * h + i] = (px[c] as f32 / 255.0 - p.mean[c]) / p.std[c];
+            }
+        }
+        Prepared { w, h, pix, hash: image_hash(img, w, h) }
+    }
+
     /// Pixels per merged token side (32).
     pub fn align(&self) -> usize {
         self.patch * self.merge
     }
 
-    /// Device bytes the encoder's scratch takes for an image of `n_tokens` merged tokens.
+    /// Device bytes the encoder's scratch takes at most for an image of `n_tokens` merged tokens: the largest of
+    /// its phases (patch embedding; the blocks, the MLP over chunks of MLP_ROWS patches; the merger).
     pub fn scratch_bytes(&self, n_tokens: usize) -> usize {
         let n = n_tokens * self.merge * self.merge;
-        4 * (n * (3 * self.patch * self.patch + 3 * self.d + 3 * self.d + self.ff_pad) + n_tokens * (self.merge * self.merge * self.d + self.out) + 3 * n * self.patch * self.patch)
+        let kp = 3 * self.patch * self.patch;
+        let embed = n * (2 * kp + self.d);
+        let blocks = n * 6 * self.d + MLP_ROWS.min(n) * self.ff_pad;
+        let merger = n * 3 * self.d + n_tokens * self.out;
+        4 * embed.max(blocks).max(merger)
     }
 }
 
@@ -351,17 +380,7 @@ impl Vision {
 
     /// Resize and normalize an image for the encoder (within the token bounds).
     pub fn prepare(&self, img: &Image) -> Prepared {
-        let p = &self.p;
-        let area = p.align() * p.align();
-        let (w, h) = target_size(img.w, img.h, p.align(), p.min_tokens * area, p.max_tokens * area);
-        let r = resize(img, w, h);
-        let mut pix = vec![0f32; 3 * w * h];
-        for (i, px) in r.rgb.chunks_exact(3).enumerate() {
-            for c in 0..3 {
-                pix[c * w * h + i] = (px[c] as f32 / 255.0 - p.mean[c]) / p.std[c];
-            }
-        }
-        Prepared { w, h, pix, hash: image_hash(img, w, h) }
+        self.p.prepare(img)
     }
 
     /// Encode a prepared image: [n_tokens][out] f32 on the device (queued on the GPU's stream).
@@ -387,10 +406,12 @@ impl Vision {
         let x = buf(n * d)?;
         ops::mm_f(gpu, &self.patch, patches.ptr, kp, x.ptr, d, n, None)?;
         launch("fq_vit_pos", (n as u32, 1), 256, &[(&x).into(), Arg::Ptr(self.patch_b), Arg::Ptr(self.pos), Arg::I32(p.side as i32), Arg::I32(hp as i32), Arg::I32(wp as i32), Arg::I32(d as i32)])?;
+        // (device frees are ordered on the stream: queued kernels finish with a buffer before it is reused)
+        drop((pix, patches));
         let hb = buf(n * d)?;
         let qkv = buf(n * 3 * d)?;
         let att = buf(n * d)?;
-        let up = buf(n * p.ff_pad)?;
+        let up = buf(MLP_ROWS.min(n) * p.ff_pad)?;
         let ln = |src: u64, w: u64, b: u64, dst: u64, rows_: usize, width: usize| {
             launch("fq_layernorm", (rows_ as u32, 1), 256, &[Arg::Ptr(src), Arg::Ptr(w), Arg::Ptr(b), Arg::Ptr(dst), Arg::I32(width as i32), Arg::F32(p.eps)])
         };
@@ -412,10 +433,14 @@ impl Vision {
             ops::mm_f(gpu, &l.o, att.ptr, d, hb.ptr, d, n, None)?;
             bias(hb.ptr, d, d, n, l.o_b, 0, x.ptr, x.ptr)?;
             ln(x.ptr, l.ln2_w, l.ln2_b, hb.ptr, n, d)?;
-            ops::mm_f(gpu, &l.up, hb.ptr, d, up.ptr, p.ff_pad, n, None)?;
-            bias(up.ptr, p.ff_pad, p.ff, n, l.up_b, 1, 0, up.ptr)?;
-            ops::mm_f(gpu, &l.down, up.ptr, p.ff_pad, hb.ptr, d, n, None)?;
-            bias(hb.ptr, d, d, n, l.down_b, 0, x.ptr, x.ptr)?;
+            // the MLP in chunks of patches (its output through att, free by now)
+            for r0 in (0..n).step_by(MLP_ROWS) {
+                let (c, o) = ((n - r0).min(MLP_ROWS), (r0 * d * 4) as u64);
+                ops::mm_f(gpu, &l.up, hb.ptr + o, d, up.ptr, p.ff_pad, c, None)?;
+                bias(up.ptr, p.ff_pad, p.ff, c, l.up_b, 1, 0, up.ptr)?;
+                ops::mm_f(gpu, &l.down, up.ptr, p.ff_pad, att.ptr + o, d, c, None)?;
+                bias(att.ptr + o, d, d, c, l.down_b, 0, x.ptr + o, x.ptr + o)?;
+            }
         }
         if stop == self.layers.len() {
             gpu.sync()?;
@@ -431,9 +456,27 @@ impl Vision {
         let out = buf(m * p.out)?;
         ops::mm_f(gpu, &self.mm2, t1.ptr, dm, out.ptr, p.out, m, None)?;
         bias(out.ptr, p.out, p.out, m, self.mm2_b, 0, 0, out.ptr)?;
-        // the temporaries are freed on return: let the queued kernels finish with them first
-        gpu.sync()?;
-        drop((pix, x, hb, t1));
+        drop((x, hb, t1));
         Ok(out)
     }
+}
+
+/// Expand a prompt's image placeholders: the k-th `image_token` becomes the k-th image's nx x ny tokens. Returns the
+/// tokens and each image's first token (for `Engine::set_images`).
+pub fn expand_images(ids: &[u32], image_token: u32, images: Vec<Prepared>) -> Result<(Vec<u32>, Vec<(usize, Prepared)>)> {
+    let n = ids.iter().filter(|&&t| t == image_token).count();
+    ensure!(n == images.len(), "the prompt has {n} image placeholders for {} images", images.len());
+    let mut out = Vec::with_capacity(ids.len() + images.iter().map(Prepared::n_tokens).sum::<usize>());
+    let mut placed = Vec::with_capacity(images.len());
+    let mut it = images.into_iter();
+    for &t in ids {
+        if t == image_token {
+            let img = it.next().unwrap();
+            placed.push((out.len(), img.clone()));
+            out.extend(std::iter::repeat_n(image_token, img.n_tokens()));
+        } else {
+            out.push(t);
+        }
+    }
+    Ok((out, placed))
 }

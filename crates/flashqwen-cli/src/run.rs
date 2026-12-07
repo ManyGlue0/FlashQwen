@@ -33,9 +33,22 @@ fn ctx_arg(args: &[String], default: usize) -> Result<usize> {
 pub fn generate(args: &[String]) -> Result<()> {
     let (path, prompt) = (&args[1], &args[2]);
     let max_new: usize = args.get(3).filter(|a| !a.starts_with("--")).map_or(Ok(64), |s| s.parse()).context("max_tokens: not a number")?;
-    let mut eng = Engine::load(path, ctx_arg(args, 4096)?)?;
+    // --mmproj FILE with --image FILE (repeatable): each <|image_pad|> of the prompt is the next image
+    let mmproj = args.iter().position(|a| a == "--mmproj").and_then(|i| args.get(i + 1));
+    let image_files: Vec<&String> = args.iter().enumerate().filter(|(_, a)| *a == "--image").filter_map(|(i, _)| args.get(i + 1)).collect();
+    ensure!(image_files.is_empty() || mmproj.is_some(), "--image needs --mmproj");
+    let mut eng = Engine::load_with(path, ctx_arg(args, 4096)?, mmproj.map(|m| (m.as_str(), 0, 0)))?;
     let tok = Tokenizer::from_gguf(eng.model.meta())?;
-    let ids = tok.encode(prompt, true)?;
+    let mut ids = tok.encode(prompt, true)?;
+    if let Some(v) = &eng.vision {
+        let mut prepared = Vec::new();
+        for f in &image_files {
+            prepared.push(v.prepare(&flashqwen_engine::vision::decode_image(&std::fs::read(f).with_context(|| format!("reading {f}"))?)?));
+        }
+        let (expanded, placed) = flashqwen_engine::vision::expand_images(&ids, eng.image_token(), prepared)?;
+        ids = expanded;
+        eng.set_images(placed);
+    }
     ensure!(!ids.is_empty(), "empty prompt");
     ensure!(ids.len() + max_new <= eng.max_ctx, "prompt + max_tokens exceed the context ({})", eng.max_ctx);
     let eos = eng.model.meta().u64("tokenizer.ggml.eos_token_id").ok().map(|v| v as u32);

@@ -31,7 +31,7 @@ fn serve(model: &str, flags: &[String]) -> Result<()> {
     }
     let valued = [
         "--ctx", "--host", "--port", "--api-key", "--model-id", "--temp", "--top-p", "--top-k", "--min-p", "--presence-penalty",
-        "--repeat-penalty", "--repeat-last-n", "--reasoning-budget",
+        "--repeat-penalty", "--repeat-last-n", "--reasoning-budget", "--mmproj", "--image-min-tokens", "--image-max-tokens",
     ];
     let switches = ["--no-loop-guard", "--cors", "--insecure-no-auth", "--silent"];
     let mut i = 0;
@@ -86,6 +86,9 @@ fn serve(model: &str, flags: &[String]) -> Result<()> {
         reasoning_budget: num(get("--reasoning-budget"), "--reasoning-budget")?,
         loop_guard: !has("--no-loop-guard"),
         log: !has("--silent"),
+        mmproj: get("--mmproj"),
+        image_min_tokens: num(get("--image-min-tokens"), "--image-min-tokens")?.unwrap_or(0),
+        image_max_tokens: num(get("--image-max-tokens"), "--image-max-tokens")?.unwrap_or(0),
     };
     flashqwen_server::serve(model, opts)
 }

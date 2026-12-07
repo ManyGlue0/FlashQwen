@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Json, Request, State};
@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use flashqwen_core::Tokenizer;
 use flashqwen_core::chat::{self, Event, ToolTypes};
+use flashqwen_engine::vision::{Prepared, VisionParams};
 use flashqwen_engine::{Engine, Sampling};
 use futures_util::{FutureExt, StreamExt};
 use serde_json::{Value, json};
@@ -54,6 +55,11 @@ pub struct Options {
     pub loop_guard: bool,
     /// print a line per finished request on the console (speed, cache reuse); off with --silent
     pub log: bool,
+    /// the image encoder (an mmproj GGUF), or None for text only
+    pub mmproj: Option<String>,
+    /// image token bounds (0: the encoder's defaults)
+    pub image_min_tokens: usize,
+    pub image_max_tokens: usize,
 }
 
 /// Sampling defaults given on the command line; unset ones come from the model (general.sampling.*) or `Defaults`.
@@ -122,6 +128,8 @@ struct Job {
     tool_types: ToolTypes,
     /// JSON schema the answer must follow (response_format), or None
     schema: Option<Value>,
+    /// the prompt's images: their first placeholder token and the image, ready for the encoder
+    images: Vec<(usize, Prepared)>,
     tx: mpsc::UnboundedSender<Out>,
 }
 
@@ -146,6 +154,9 @@ struct AppState {
     n_ctx: usize,
     /// no API key on a loopback address: serve only requests whose Host header names this machine
     local_only: bool,
+    /// the image encoder's preprocessing (None: no --mmproj) and the image placeholder token
+    vision: Option<VisionParams>,
+    image_token: u32,
 }
 
 /// Requests admitted at once: the one decoding and the queued ones.
@@ -253,13 +264,15 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
     // web page then cannot reach the server through a DNS name that resolves to 127.0.0.1 (DNS rebinding).
     let local_only = !has_key && loopback && !opts.insecure_no_auth;
     let (jobs_tx, jobs_rx) = std::sync::mpsc::sync_channel::<Job>(MAX_PENDING);
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(usize, Arc<Tokenizer>, Defaults)>>();
+    type Ready = (usize, Arc<Tokenizer>, Defaults, Option<VisionParams>, u32);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Ready>>();
+    let mmproj = opts.mmproj.clone().map(|p| (p, opts.image_min_tokens, opts.image_max_tokens));
     let model_path = model.to_string();
     let n_ctx_req = opts.n_ctx;
     let log = opts.log;
     let overrides = opts.defaults;
     let gpu_thread = std::thread::Builder::new().name("flashqwen-gpu".into()).spawn(move || {
-        let ready = Engine::load(&model_path, n_ctx_req).and_then(|eng| {
+        let ready = Engine::load_with(&model_path, n_ctx_req, mmproj.as_ref().map(|(p, lo, hi)| (p.as_str(), *lo, *hi))).and_then(|eng| {
             let tok = Arc::new(Tokenizer::from_gguf(eng.model.meta())?);
             let sp = Specials::new(&tok)?;
             let defaults = Defaults::resolve(eng.model.meta(), overrides);
@@ -267,7 +280,7 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
         });
         match ready {
             Ok((mut eng, tok, sp, defaults)) => {
-                let _ = ready_tx.send(Ok((eng.max_ctx, tok.clone(), defaults)));
+                let _ = ready_tx.send(Ok((eng.max_ctx, tok.clone(), defaults, eng.vision.as_ref().map(|v| v.p.clone()), eng.image_token())));
                 worker(&mut eng, &tok, sp, jobs_rx, log);
             }
             Err(e) => {
@@ -275,7 +288,7 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
             }
         }
     })?;
-    let (n_ctx, tok, defaults) = ready_rx.recv().context("GPU worker died")??;
+    let (n_ctx, tok, defaults, vision, image_token) = ready_rx.recv().context("GPU worker died")??;
     let state = Arc::new(AppState {
         tok,
         jobs: jobs_tx,
@@ -290,6 +303,8 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
         defaults,
         n_ctx,
         local_only,
+        vision,
+        image_token,
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -305,8 +320,13 @@ pub fn serve(model: &str, opts: Options) -> Result<()> {
         let addr = format!("{}:{}", opts.host, opts.port);
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
         println!(
-            "FlashQwen serving {} on http://{addr} (context {n_ctx}) - OpenAI API at /v1 | sampling defaults: temperature {}, top_p {}, top_k {}, min_p {}",
-            opts.model_id, defaults.temperature, defaults.top_p, defaults.top_k, defaults.min_p
+            "FlashQwen serving {} on http://{addr} (context {n_ctx}{}) - OpenAI API at /v1 | sampling defaults: temperature {}, top_p {}, top_k {}, min_p {}",
+            opts.model_id,
+            if opts.mmproj.is_some() { ", images" } else { "" },
+            defaults.temperature,
+            defaults.top_p,
+            defaults.top_k,
+            defaults.min_p
         );
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
@@ -808,7 +828,8 @@ impl Run {
     }
 }
 
-fn run_job(eng: &mut Engine, tok: &Tokenizer, sp: Specials, job: Job, constraint: Option<structured::Constrained>, log: bool) -> Result<()> {
+fn run_job(eng: &mut Engine, tok: &Tokenizer, sp: Specials, mut job: Job, constraint: Option<structured::Constrained>, log: bool) -> Result<()> {
+    let images = std::mem::take(&mut job.images);
     let mut run = Run::new(tok, sp, job, constraint, log)?;
     let n_ctx = eng.max_ctx;
     eng.spec.take();
@@ -829,6 +850,8 @@ fn run_job(eng: &mut Engine, tok: &Tokenizer, sp: Specials, job: Job, constraint
             let cell = std::cell::RefCell::new(&mut run);
             let mut cb = |t: u32| cell.borrow_mut().on_token(tok, t);
             let mut mask = || cell.borrow_mut().mask();
+            // every segment's prompt holds the images (reused from the cache after the first)
+            eng.set_images(images.clone());
             eng.generate(&prompt, remaining, &sampling, snapshot, &mut cb, if constrained { Some(&mut mask) } else { None })
         };
         let (out, cached) = r?;
@@ -946,6 +969,7 @@ struct Req {
     schema: Option<Value>,
     thinking: bool,
     tool_types: ToolTypes,
+    images: Vec<(usize, Prepared)>,
 }
 
 /// The template options of a chat request: `chat_template_kwargs` (enable_thinking, reasoning_effort,
@@ -969,16 +993,12 @@ pub fn render_request(body: &Value) -> Result<chat::Rendered> {
     let messages = body.get("messages").and_then(Value::as_array).ok_or_else(|| anyhow!("`messages` must be an array"))?;
     let tool_choice_none = body.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools = if tool_choice_none { None } else { body.get("tools").and_then(Value::as_array).map(|v| v.as_slice()) };
-    let r = chat::render(messages, tools, &template_options(body))?;
-    if !r.images.is_empty() {
-        anyhow::bail!("image input is not supported yet (the vision encoder is in progress)");
-    }
-    Ok(r)
+    chat::render(messages, tools, &template_options(body))
 }
 
 /// Prompt tokens of a request: the rendered chat (`raw` false) or a completion prompt (string or token ids), whether
 /// the generation starts in the reasoning, and the offered tools' parameter types.
-fn request_prompt(state: &AppState, body: &Value, raw: bool) -> Result<(Vec<u32>, bool, ToolTypes)> {
+fn request_prompt(state: &AppState, body: &Value, raw: bool) -> Result<(Vec<u32>, bool, ToolTypes, Vec<(usize, Prepared)>)> {
     if raw {
         let p = body.get("prompt").ok_or_else(|| anyhow!("`prompt` is required"))?;
         let p = match p {
@@ -993,13 +1013,44 @@ fn request_prompt(state: &AppState, body: &Value, raw: bool) -> Result<(Vec<u32>
                 .collect(),
             _ => Err(anyhow!("`prompt` must be a string or an array of token ids (one prompt per request)")),
         }?;
-        return Ok((ids, false, ToolTypes::new()));
+        ensure!(!ids.contains(&state.image_token) || state.image_token == 0, "image placeholder tokens in a completion prompt (send images through /v1/chat/completions)");
+        return Ok((ids, false, ToolTypes::new(), Vec::new()));
     }
     let rendered = render_request(body)?;
     let tools = if body.get("tool_choice").and_then(Value::as_str) == Some("none") { None } else { body.get("tools").and_then(Value::as_array) };
     // control-token strings inside message text stay plain text (only the template's own tokens are special)
     let ids = state.tok.encode_prompt(&rendered.text, &rendered.user)?;
-    Ok((ids, rendered.effort != "off", tools.map(|t| chat::tool_types(t)).unwrap_or_default()))
+    let (ids, images) = if rendered.images.is_empty() {
+        (ids, Vec::new())
+    } else {
+        let vp = state.vision.as_ref().ok_or_else(|| anyhow!("image input needs the server started with --mmproj"))?;
+        let mut prepared = Vec::with_capacity(rendered.images.len());
+        for (i, part) in rendered.images.iter().enumerate() {
+            let img = flashqwen_engine::vision::decode_image(&image_bytes(part)?).with_context(|| format!("image {}", i + 1))?;
+            prepared.push(vp.prepare(&img));
+        }
+        flashqwen_engine::vision::expand_images(&ids, state.image_token, prepared)?
+    };
+    Ok((ids, rendered.effort != "off", tools.map(|t| chat::tool_types(t)).unwrap_or_default(), images))
+}
+
+/// The bytes of an image content part: a base64 data URL in `image_url.url` (or `image_url`, `image`, `url` as a
+/// string). Remote URLs are refused: the server does not fetch anything.
+fn image_bytes(part: &Value) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let url = part
+        .get("image_url")
+        .and_then(|u| u.get("url").and_then(Value::as_str).or_else(|| u.as_str()))
+        .or_else(|| part.get("image").and_then(Value::as_str))
+        .or_else(|| part.get("url").and_then(Value::as_str))
+        .ok_or_else(|| anyhow!("an image content part without an image_url"))?;
+    let Some(rest) = url.strip_prefix("data:") else {
+        anyhow::bail!("images must be sent as base64 data: URLs (the server does not fetch remote images)");
+    };
+    let (meta, data) = rest.split_once(',').ok_or_else(|| anyhow!("malformed data: URL"))?;
+    ensure!(meta.ends_with(";base64"), "data: URLs must be base64-encoded");
+    let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(clean.as_bytes()).context("the image's base64 data")
 }
 
 fn request_reasoning_budget(body: &Value, raw: bool, default: Option<usize>) -> Result<Option<usize>> {
@@ -1047,7 +1098,7 @@ fn parse_request(state: &AppState, body: &Value, raw: bool) -> Result<Req> {
     let reasoning_budget = request_reasoning_budget(body, raw, state.opts.reasoning_budget)?;
     let stop = request_stop(body)?;
     let requested_max = request_max_tokens(body)?;
-    let (prompt, thinking, tool_types) = request_prompt(state, body, raw)?;
+    let (prompt, thinking, tool_types, images) = request_prompt(state, body, raw)?;
     if prompt.is_empty() {
         return Err(anyhow!("empty prompt"));
     }
@@ -1084,7 +1135,7 @@ fn parse_request(state: &AppState, body: &Value, raw: bool) -> Result<Req> {
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let schema = if raw { None } else { structured::requested_schema(body)? };
-    Ok(Req { prompt, max_new, reasoning_budget, sampling, stop, stream, include_usage, schema, thinking, tool_types })
+    Ok(Req { prompt, max_new, reasoning_budget, sampling, stop, stream, include_usage, schema, thinking, tool_types, images })
 }
 
 fn usage(prompt_tokens: usize, cached: usize, completion: usize) -> Value {
@@ -1241,6 +1292,7 @@ async fn start(state: Arc<AppState>, headers: HeaderMap, body: Body, raw: bool) 
         thinking: req.thinking,
         tool_types: req.tool_types,
         schema: req.schema,
+        images: req.images,
         tx,
     };
     if let Err(e) = state.jobs.try_send(job) {

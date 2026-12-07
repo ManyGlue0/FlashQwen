@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = "0.8.9"
+base64 = "0.22"
 flashqwen-core = { path = "../flashqwen-core" }
 flashqwen-engine = { path = "../flashqwen-engine" }
 futures-util = "0.3.34"

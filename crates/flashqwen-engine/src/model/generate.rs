@@ -322,8 +322,16 @@ impl Engine {
         ensure!(!prompt.is_empty(), "empty prompt");
         ensure!(prompt.len() <= self.max_ctx, "prompt is {} tokens; the context is {}", prompt.len(), self.max_ctx);
         let images = std::mem::take(&mut self.next_images);
-        let spans = self.image_spans(prompt, &images)?;
         let mut p = self.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        // no images given: the cache's images within the shared prefix stand (a prompt that extends one with images)
+        let spans = if images.is_empty() && !self.imgs.is_empty() {
+            let kept: Vec<super::ImgSpan> = self.imgs.iter().filter(|s| s.end() <= p).copied().collect();
+            let n = prompt.iter().filter(|&&t| t == self.image_token()).count();
+            ensure!(n == kept.iter().map(|s| s.nx * s.ny).sum::<usize>(), "the prompt has image placeholders without images (set_images)");
+            kept
+        } else {
+            self.image_spans(prompt, &images)?
+        };
         // an image of the cache that is not the prompt's (same placeholders, other pixels) ends the shared prefix
         for s in &self.imgs {
             if s.start < p && !spans.contains(s) {
