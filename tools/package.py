@@ -1,5 +1,5 @@
 """Package a release zip: flashqwen-<version>-<platform>/{flashqwen[.exe], hfget[.exe], README.md, LICENSE, NOTICE,
-docs/{MODEL,PERFORMANCE}.md}, plus a .sha256 file next to it (sha256sum format).
+docs/*.md}, plus a .sha256 file next to it (sha256sum format).
 
 Usage: python tools/package.py <target dir> <version> <platform> [out_dir]
   e.g. python tools/package.py target-allarch/release 0.1.0 windows-x64 dist
@@ -30,8 +30,9 @@ files = [
     (os.path.join(root, "README.md"), "README.md", 0o644),
     (os.path.join(root, "LICENSE"), "LICENSE", 0o644),
     (os.path.join(root, "NOTICE"), "NOTICE", 0o644),
-    (os.path.join(root, "docs", "MODEL.md"), "docs/MODEL.md", 0o644),
-    (os.path.join(root, "docs", "PERFORMANCE.md"), "docs/PERFORMANCE.md", 0o644),
+] + [
+    (os.path.join(root, "docs", d), f"docs/{d}", 0o644)
+    for d in ("SERVER.md", "PERFORMANCE.md", "DEVELOPMENT.md", "MODEL.md")
 ]
 missing = [src for src, _, _ in files if not os.path.isfile(src)]
 if missing:
