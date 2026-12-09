@@ -166,13 +166,13 @@ impl Gpu {
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | if mapped { sys::CU_MEMHOSTALLOC_DEVICEMAP } else { 0 };
         let mut p = std::ptr::null_mut();
         // retried: right after another process that pinned gigabytes exits, Windows can refuse for a moment while it
-        // takes those pages back (seen with the offloaded experts of back-to-back runs)
+        // takes those pages back (seen with the offloaded experts of back-to-back runs, for more than 3 s)
         let mut r = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(1), flags) };
-        for _ in 0..10 {
+        for _ in 0..30 {
             if r == sys::CUresult::CUDA_SUCCESS {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(500));
             r = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(1), flags) };
         }
         anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "pinning {} MiB of system RAM failed ({r:?})", bytes >> 20);

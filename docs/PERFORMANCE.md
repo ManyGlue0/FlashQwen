@@ -43,9 +43,9 @@ DDR4-3200, models on an NVMe SSD, `flashqwen bench --prompt 2048 --gen 128` agai
 | `UD-IQ1_S` | 9.8 GB | 11.5 GB | 0 / 0 | 2,243 / 110 | 4,991 / 199 |
 | `UD-IQ2_M` | 15.0 GB | 11.5 GB | 0 / 0 | 2,848 / 111 | 5,011 / 183 |
 | `UD-IQ4_XS` | 20.5 GB | 11.5 GB | 0 / 0 | 2,797 / 113 | 4,973 / 174 |
-| `UD-Q4_K_XL` | 24.7 GB | 11.5 GB | 6 / 8 | 1,054 / 75 | 4,455 / 90 |
-| `UD-Q5_K_M` | 27.1 GB | 15.4 GB | 9 / 12 | 658 / 61 | 4,075 / 72 |
-| `UD-Q6_K_XL` | 30.4 GB | 21.8 GB | 13 / 16 | 512 / 51 | 2,800 / 56 |
+| `UD-Q4_K_XL` | 24.7 GB | 11.5 GB | 5 / 8 | 1,054 / 75 | 4,455 / 96 |
+| `UD-Q5_K_M` | 27.1 GB | 15.4 GB | 8 / 12 | 658 / 61 | 4,075 / 79 |
+| `UD-Q6_K_XL` | 30.4 GB | 21.8 GB | 12 / 16 | 512 / 51 | 2,800 / 59 |
 
 Each engine keeps as few layers' experts on the CPU as it can fit with a 4K context. llama.cpp's prefill drops
 sharply once experts live in RAM; FlashQwen streams them to the GPU over PCIe for prompt chunks. Below 24 GB of
@@ -124,15 +124,15 @@ request may change after a few dozen tokens depending on whether it decoded alon
 
 `--offload` keeps the routed experts of some MoE layers in system RAM (pinned) and runs them on the CPU. With
 `FLASHQWEN_VRAM_LIMIT` capping the 3090's memory (`bench --ctx 32768 --prompt 8192`; Ryzen 9 5950X, dual-channel
-DDR4-3200):
+DDR4-3200; the desktop and other apps held 2.1 GB of VRAM, which the cap counts as on a real card of that size):
 
-| VRAM | layers on the CPU | prompt (8K) | decode |
-|--:|--:|--:|--:|
-| 24 GB | 0 | 3,490 tok/s | 164 tok/s |
-| 20 GB | 6 | 3,390 tok/s | 108 tok/s |
-| 18 GB | 11 | 3,310 tok/s | 82 tok/s |
-| 16 GB | 16 | 2,910 tok/s | 69 tok/s |
-| 14 GB | 21 | 2,400 tok/s | 59 tok/s |
+| VRAM | layers in RAM | on the CPU while decoding | prompt (8K) | decode |
+|--:|--:|--:|--:|--:|
+| 24 GB | 0 | 0 | 3,550 tok/s | 166 tok/s |
+| 20 GB | 8 | 7 | 3,530 tok/s | 96 tok/s |
+| 18 GB | 13 | 12 | 3,260 tok/s | 75 tok/s |
+| 16 GB | 18 | 17 | 2,760 tok/s | 63 tok/s |
+| 14 GB | 23 | 22 | 2,250 tok/s | 48 tok/s |
 
 Decode: an offloaded layer's 8 experts (IQ4_XS gate and up, Q4_K down: 13.6 MB) take ~410 us on 8 threads, about
 30 GB/s against the 40 GB/s of a plain parallel read of the same bytes; the GPU's export of x and the experts, the
@@ -149,6 +149,11 @@ copies run on a second stream, each as soon as the previous offloaded layer's ex
 overlap the layers in between; with up to ~10 offloaded layers they are almost free. Chunks of up to 56 tokens run
 the offloaded layers on the CPU instead (`FLASHQWEN_CPU_ROWS`): the crossover with 16 layers offloaded was ~56
 tokens (a 16-token prompt: 164 tok/s on the CPU, 58 with the copies).
+
+The staging buffer takes one offloaded layer's room in VRAM, so offloading n layers frees n - 1 layers' worth. It is
+not idle while decoding: between prompts it holds the last offloaded layer's experts (a prompt stages that layer
+last), and decode steps run that layer on the GPU from there. Only the other n - 1 run on the CPU (with 3 layers in
+RAM on the 3090: 122 -> 134 tok/s; at a 16 GB cap: 55 -> 63 tok/s).
 
 Quality: the CPU sums in another order than the GPU (same int8 products, same hidden quantization); against
 llama.cpp's logits on reference/dumps/astro_seq the decode path gives KL 9.6e-3 with 8 layers offloaded and 1.34e-2

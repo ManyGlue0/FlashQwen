@@ -7,6 +7,9 @@
 //! block, runs the routed experts on the CPU from a host function node (inside the step's CUDA graph) and copies
 //! their outputs back into the `ed` rows the sum reads. A longer chunk copies the layer's experts into the staging
 //! buffer and runs the regular batched path on them.
+//!
+//! Between prompts the staging buffer holds the last offloaded layer's experts (the `resident` layer): a prompt's
+//! last staged layer is that one, so decoding runs it on the GPU from there, and only the others on the CPU.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -21,6 +24,8 @@ use crate::ops::{self, Mat};
 
 pub(crate) struct Offload {
     pub on_cpu: Vec<bool>,
+    /// the last offloaded layer: its experts stay in the staging buffer between prompts and run on the GPU
+    resident: usize,
     /// per layer: the offloaded experts (the staging buffer's layout) and their bytes
     host: Vec<Option<HostBuf>>,
     staging: DevBuf,
@@ -52,11 +57,20 @@ impl Offload {
         let copy = gpu.ctx.new_stream()?;
         let ev = || gpu.ctx.new_event(Some(flashqwen_cuda::cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING));
         let (free, ready) = (ev()?, ev()?);
-        Ok(Offload { on_cpu, host, staging, staged: Cell::new(None), copy, free, ready, pending: Cell::new(None), more: Cell::new(false), moe, io, cbs: Default::default(), host_bytes })
+        let resident = on_cpu.iter().rposition(|&c| c).context("an offload plan without offloaded layers")?;
+        let h = host[resident].as_ref().context("the resident layer's experts")?;
+        ensure!(h.bytes <= staging.bytes, "layer {resident}'s experts do not fit the staging buffer");
+        gpu.write_from(&gpu.stream, staging.ptr, h.ptr, h.bytes)?;
+        Ok(Offload { on_cpu, resident, host, staging, staged: Cell::new(Some(resident)), copy, free, ready, pending: Cell::new(None), more: Cell::new(false), moe, io, cbs: Default::default(), host_bytes })
     }
 
     pub fn n_cpu(&self) -> usize {
         self.on_cpu.iter().filter(|&&c| c).count()
+    }
+
+    /// The layers whose experts decoding runs on the CPU (all offloaded ones but the resident).
+    pub fn n_cpu_decode(&self) -> usize {
+        self.n_cpu() - 1
     }
 
     /// e.g. "16 threads, AVX2"
@@ -71,8 +85,7 @@ impl Offload {
     }
 
     pub fn bench(&self, rows: usize, n_exp: usize, iters: usize) -> Option<f64> {
-        let l = self.on_cpu.iter().position(|&c| c)?;
-        Some(self.moe.bench(l, rows, n_exp, iters))
+        let l = self.on_cpu.iter().position(|&c| c)?;        Some(self.moe.bench(l, rows, n_exp, iters))
     }
 
     fn cb(&self, layer: usize, rows: usize) -> *mut std::ffi::c_void {
@@ -143,9 +156,15 @@ pub(super) fn expert_bytes(model: &flashqwen_core::Model, l: usize) -> usize {
 }
 
 impl Engine {
-    /// Whether layer l's routed experts run on the CPU.
+    /// Whether layer l's routed experts are offloaded (in system RAM).
     pub(super) fn on_cpu(&self, l: usize) -> bool {
         self.off.as_ref().is_some_and(|o| o.on_cpu.get(l).copied().unwrap_or(false))
+    }
+
+    /// Whether a decode step runs layer l's routed experts on the CPU: offloaded and not the resident layer, which
+    /// the staging buffer holds between prompts.
+    pub(super) fn on_cpu_decode(&self, l: usize) -> bool {
+        self.off.as_ref().is_some_and(|o| o.on_cpu.get(l).copied().unwrap_or(false) && l != o.resident)
     }
 
     /// Queue the CPU experts of layer l for `rows` rows: x (q8, rows `d` apart) and the experts ([rows][eu] i32) to
@@ -185,7 +204,8 @@ impl Engine {
     /// The batched MoE of an offloaded layer for `t` rows (after the router and fq_moe_route_b): on the CPU for a few
     /// rows (false when `t` is above `cpu_rows()`: then the experts were staged and the regular path runs).
     pub(super) fn moe_cpu_b(&self, b: &Batch, l: usize, t: usize) -> Result<bool> {
-        if t > cpu_moe::cpu_rows() {
+        // (the resident layer is staged after any pass: a short one leaves it there for decoding)
+        if t > cpu_moe::cpu_rows() || !self.on_cpu_decode(l) {
             self.stage(l)?;
             return Ok(false);
         }

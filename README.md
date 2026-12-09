@@ -68,9 +68,9 @@ folder name in place of `UD-IQ4_XS` in the commands above. Measured on the RTX 3
 | `UD-IQ1_S` | 21 GB | all on the GPU | 2,243 / 110 tok/s | **4,991 / 199 tok/s** |
 | `UD-IQ2_M` | 27 GB | all on the GPU | 2,848 / 111 tok/s | **5,011 / 183 tok/s** |
 | `UD-IQ4_XS` | 32 GB | all on the GPU | 2,797 / 113 tok/s | **4,973 / 174 tok/s** |
-| `UD-Q4_K_XL` | 36 GB | 6 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,455 / 90 tok/s** |
-| `UD-Q5_K_M` | 42 GB | 9 on the CPU | 658 / 61 tok/s | **4,075 / 72 tok/s** |
-| `UD-Q6_K_XL` | 52 GB | 13 on the CPU | 512 / 51 tok/s | **2,800 / 56 tok/s** |
+| `UD-Q4_K_XL` | 36 GB | 5 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,455 / 96 tok/s** |
+| `UD-Q5_K_M` | 42 GB | 8 on the CPU | 658 / 61 tok/s | **4,075 / 79 tok/s** |
+| `UD-Q6_K_XL` | 52 GB | 12 on the CPU | 512 / 51 tok/s | **2,800 / 59 tok/s** |
 
 The quants in between work too. Up to `UD-Q4_K_S` the model fits entirely on a 24 GB card. Bigger ones keep part
 of the experts in system RAM ([CPU offload](#smaller-gpus), automatic); llama.cpp was given as few CPU layers as
@@ -106,15 +106,15 @@ Only localhost can reach it by default. Any other `--host` needs `--api-key KEY`
 
 When the model doesn't fit in VRAM, FlashQwen keeps part of the experts in system RAM and runs them on the CPU.
 This happens automatically (`--offload auto`). Measured on the 3090 with its memory capped, a Ryzen 9 5950X and
-DDR4-3200:
+DDR4-3200, with the desktop and other apps holding 2 GB of VRAM:
 
 | VRAM | prompt (8K) | decode |
 |--:|--:|--:|
-| 24 GB | 3,490 tok/s | 164 tok/s |
-| 20 GB | 3,390 tok/s | 108 tok/s |
-| 18 GB | 3,310 tok/s | 82 tok/s |
-| 16 GB | 2,910 tok/s | 69 tok/s |
-| 14 GB | 2,400 tok/s | 59 tok/s |
+| 24 GB | 3,550 tok/s | 166 tok/s |
+| 20 GB | 3,530 tok/s | 96 tok/s |
+| 18 GB | 3,260 tok/s | 75 tok/s |
+| 16 GB | 2,760 tok/s | 63 tok/s |
+| 14 GB | 2,250 tok/s | 48 tok/s |
 
 The CPU part needs free RAM: a 14 GB card is about the limit on a 32 GB PC. Details are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md#cpu-offload).

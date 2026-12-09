@@ -844,7 +844,7 @@ impl Engine {
             None => None,
         };
         let streams = if n > 1 { format!(" x {n} streams") } else { String::new() };
-        let offl = off.as_ref().map_or(String::new(), |o| format!(" | {} of {} MoE layers on the CPU ({:.2} GB of experts in RAM, {})", o.n_cpu(), cfg.n_layer, o.host_bytes as f64 / 1e9, o.describe()));
+        let offl = off.as_ref().map_or(String::new(), |o| format!(" | {} of {} MoE layers on the CPU ({:.2} GB of experts in RAM, {})", o.n_cpu_decode(), cfg.n_layer, o.host_bytes as f64 / 1e9, o.describe()));
         eprintln!("loaded {:.2} GB of weights in {:.1} s | context {max_ctx} tokens{streams}, {} KV cache{offl}", weight_bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), kv::pair_name(kv.0, kv.1));
         let mut rope = rope_freqs(cfg.rope_base, cfg.n_rot, cfg.rope_sections)?;
         rope.resize(mrope_table_off(cfg.n_rot) + 3 * max_ctx, 0.0);
@@ -1389,7 +1389,7 @@ impl Engine {
             ],
         )?;
         let sd = s.ed.at(eu * d * 4);
-        if self.on_cpu(l) {
+        if self.on_cpu_decode(l) {
             self.moe_cpu_step(l)?;
         } else {
             self.moe_gpu_experts(m, sd)?;
