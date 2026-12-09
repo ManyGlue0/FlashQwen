@@ -46,7 +46,7 @@ Environment variables:
 |---|---|
 | `FLASHQWEN_UBATCH` | prefill chunk size (default 1024 tokens; halved automatically while its scratch does not fit) |
 | `FLASHQWEN_VRAM_LIMIT`, `FLASHQWEN_RAM_LIMIT` | pretend the GPU or the PC has this many GiB (to test CPU offload) |
-| `FLASHQWEN_CPU_THREADS` | CPU offload threads (default: the physical cores, at most 8) |
+| `FLASHQWEN_CPU_THREADS` | CPU offload threads (default: the physical cores, at most 16) |
 | `FLASHQWEN_CPU_ROWS` | prefill chunks up to this many tokens run offloaded layers on the CPU (default 56) |
 | `FLASHQWEN_CPU_DIAG` | print CPU offload phase times and the RAM's read speed |
 | `FLASHQWEN_NO_WARM` | do not read the engram table into RAM after load |

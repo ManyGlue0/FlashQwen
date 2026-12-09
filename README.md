@@ -59,11 +59,22 @@ flashqwen bench models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --p
 
 ## Supported models
 
-| model | quant | from |
-|---|---|---|
-| Qwen4-35B-A3B | `UD-IQ4_XS` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+**Qwen4-35B-A3B**, every Unsloth quant from `UD-IQ1_S` to `UD-Q6_K_XL`
+([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)). To use another quant, put its
+folder name in place of `UD-IQ4_XS` in the commands above. Measured on the RTX 3090 (prompt 2K / decode):
 
-More quants and Qwen models are on the way.
+| quant | download | on a 24 GB GPU | llama.cpp | **FlashQwen** |
+|---|--:|---|--:|--:|
+| `UD-IQ1_S` | 21 GB | all on the GPU | 2,243 / 110 tok/s | **4,991 / 199 tok/s** |
+| `UD-IQ2_M` | 27 GB | all on the GPU | 2,848 / 111 tok/s | **5,011 / 183 tok/s** |
+| `UD-IQ4_XS` | 32 GB | all on the GPU | 2,797 / 113 tok/s | **4,973 / 174 tok/s** |
+| `UD-Q4_K_XL` | 36 GB | 6 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,455 / 90 tok/s** |
+| `UD-Q5_K_M` | 42 GB | 9 on the CPU | 658 / 61 tok/s | **4,075 / 72 tok/s** |
+| `UD-Q6_K_XL` | 52 GB | 13 on the CPU | 512 / 51 tok/s | **2,800 / 56 tok/s** |
+
+The quants in between work too. Up to `UD-Q4_K_S` the model fits entirely on a 24 GB card. Bigger ones keep part
+of the experts in system RAM ([CPU offload](#smaller-gpus), automatic); llama.cpp was given as few CPU layers as
+it could fit (8, 12 and 16). `Q8_0`, `UD-Q8_K_XL` and `BF16` are not supported. More Qwen models are on the way.
 
 ## Requirements
 
@@ -71,7 +82,10 @@ More quants and Qwen models are on the way.
   B200). The whole model needs 24 GB. Smaller cards work with [CPU offload](#smaller-gpus).
 - **OS:** Windows 10/11, or Linux with glibc 2.34+ (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 or newer). On WSL2,
   keep the model on the Linux file system: files under /mnt/c load several times slower.
-- **RAM:** 32 GB. Part of the model (the 10.7 GB n-gram table) is read from system RAM.
+- **RAM:** 32 GB. Part of the model (the n-gram table: 11.5 GB up to `UD-Q4_K_XL`, 15.4 GB for Q5, 21.8 GB for Q6) is
+  read from system RAM.
+- **Disk:** keep the model on an SSD. Every token reads the n-gram table at random, and a hard disk makes decoding
+  many times slower until the table is cached in RAM.
 
 ## Server
 

@@ -31,6 +31,32 @@ Through `serve` without drafts (`--draft-n 0`), sampled decoding (temperature, t
 candidates, the draw), and only the token comes back. Sampling on the CPU from the logits read back
 (`FLASHQWEN_CPU_SAMPLING=1`, and always with structured output) gives 125 to 131 tok/s.
 
+## Quants
+
+Every Unsloth quant from `UD-IQ1_S` to `UD-Q6_K_XL` decodes with the same kernels: each weight format has its own
+GPU decoder (codecs.cuh) and AVX2 dot product for the CPU offload path (cpu_moe.rs). Measured on the RTX 3090, 5950X,
+DDR4-3200, models on an NVMe SSD, `flashqwen bench --prompt 2048 --gen 128` against `llama-bench -fa 1 -ctk q8_0
+-ctv q8_0 -p 2048 -n 128` (b13083):
+
+| quant | GPU weights | n-gram table | CPU layers (FQ / llama.cpp) | llama.cpp pp / tg | FlashQwen pp / tg |
+|---|--:|--:|--:|--:|--:|
+| `UD-IQ1_S` | 9.8 GB | 11.5 GB | 0 / 0 | 2,243 / 110 | 4,991 / 199 |
+| `UD-IQ2_M` | 15.0 GB | 11.5 GB | 0 / 0 | 2,848 / 111 | 5,011 / 183 |
+| `UD-IQ4_XS` | 20.5 GB | 11.5 GB | 0 / 0 | 2,797 / 113 | 4,973 / 174 |
+| `UD-Q4_K_XL` | 24.7 GB | 11.5 GB | 6 / 8 | 1,054 / 75 | 4,455 / 90 |
+| `UD-Q5_K_M` | 27.1 GB | 15.4 GB | 9 / 12 | 658 / 61 | 4,075 / 72 |
+| `UD-Q6_K_XL` | 30.4 GB | 21.8 GB | 13 / 16 | 512 / 51 | 2,800 / 56 |
+
+Each engine keeps as few layers' experts on the CPU as it can fit with a 4K context. llama.cpp's prefill drops
+sharply once experts live in RAM; FlashQwen streams them to the GPU over PCIe for prompt chunks. Below 24 GB of
+GPU weights decode tracks the bytes read per token; above, the CPU's share dominates (Q6_K: ~750 us per offloaded
+layer, 16 threads).
+
+All of these match llama.cpp's logits within the spread of equivalent summation orders (168-token prompt, top-1
+agreement 156-165/168, KL mean 5e-3 to 1.8e-2, single-token and batched paths). The n-gram table stays in system RAM
+and is read at random, a few rows per token: from a hard disk instead of the page cache it costs 10-135 ms per token.
+When free RAM cannot hold it next to the offloaded experts, FlashQwen warns and loads anyway.
+
 ## Speculative decoding (MTP)
 
 The MTP head drafts tokens (`--draft-n N`, default 2 for `serve` and `generate`); one batched pass of the trunk
@@ -111,9 +137,9 @@ DDR4-3200):
 Decode: an offloaded layer's 8 experts (IQ4_XS gate and up, Q4_K down: 13.6 MB) take ~410 us on 8 threads, about
 30 GB/s against the 40 GB/s of a plain parallel read of the same bytes; the GPU's export of x and the experts, the
 host node and the copy back add ~100 us. Each layer's dot products run in two phases (gate | up and the hidden
-vector, then down), with the IQ4_XS and Q4_K rows decoded a super-block at a time (2.6x and 1.8x faster than
-decoding each group of 32 on its own). The work stops scaling at 8 threads on this 16-core CPU: 16 threads were
-no faster even with the data in cache, and pinning threads to cores made decoding 7x slower (the CUDA driver's
+vector, then down), with the IQ4_XS, Q4_K, Q5_K and Q6_K rows decoded a super-block at a time (2.6x, 1.8x, 1.7x and 1.6x faster
+than decoding each group of 32 on its own). The default is one thread per physical core, at most 16: on this
+16-core CPU 16 threads beat 8 by 4-7% per offloaded layer. Pinning threads to cores made decoding 7x slower (the CUDA driver's
 callback thread then competes with them). Software prefetching did not help. `bench` prints the CPU's share
 (`CPU experts: ... ms per token`); `FLASHQWEN_CPU_DIAG=1` adds the phase times and the RAM's plain read speed.
 

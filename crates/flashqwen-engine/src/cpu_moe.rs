@@ -369,6 +369,75 @@ mod avx2 {
         hsum(_mm256_add_ps(acc[0], acc[1])) - moff
     }
 
+    /// Q5_K a super-block at a time: Q4_K's layout plus a 5th bit per value from the 32 qh bytes (bit j for group j),
+    /// loaded once per super-block; the values stay unsigned (0..31).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_q5k(row: *const u8, k: usize, a: &Acts) -> f32 {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let one8 = _mm256_set1_epi8(1);
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); 2];
+        let mut moff = 0f32;
+        for sb in 0..k / 256 {
+            let b = row.add(sb * 176);
+            let (d, dmin) = (f16(b), f16(b.add(2)));
+            let sc = std::slice::from_raw_parts(b.add(4), 12);
+            let qh = _mm256_loadu_si256(b.add(16) as *const __m256i);
+            for jp in 0..4 {
+                let qs = _mm256_loadu_si256(b.add(48 + 32 * jp) as *const __m256i);
+                for h in 0..2 {
+                    let j = 2 * jp + h;
+                    let g = 8 * sb + j;
+                    let (s6, m6) = if j < 4 { (sc[j] & 63, sc[j + 4] & 63) } else { ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4), (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)) };
+                    let lo = if h == 0 { _mm256_and_si256(qs, m4) } else { _mm256_and_si256(_mm256_srli_epi16(qs, 4), m4) };
+                    let hi = _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(j as i32)), one8);
+                    let q = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 4));
+                    let x = _mm256_loadu_si256(a.q.as_ptr().add(32 * g) as *const __m256i);
+                    let p = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), ones);
+                    let xs = a.s16[2 * g];
+                    acc[h] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * s6 as f32 * xs), acc[h]);
+                    moff += dmin * m6 as f32 * xs * (a.sum16[2 * g] + a.sum16[2 * g + 1]) as f32;
+                }
+            }
+        }
+        hsum(_mm256_add_ps(acc[0], acc[1])) - moff
+    }
+
+    /// Q6_K a half super-block (128 values) at a time: three 32-byte loads (two of ql, one of qh) give its 4 groups.
+    /// The values stay unsigned (0..63, no sign juggling); the -32 goes through the activations' per-16 sums. A scale
+    /// per 16: the low 128-bit lane of a group's products holds its first 16 values.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_q6k(row: *const u8, k: usize, a: &Acts) -> f32 {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m2 = _mm256_set1_epi8(3);
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); 2];
+        let mut off = 0f32;
+        for sb in 0..k / 256 {
+            let b = row.add(sb * 210);
+            let d = f16(b.add(208));
+            let scs = b.add(192) as *const i8;
+            for h in 0..2 {
+                let ql0 = _mm256_loadu_si256(b.add(64 * h) as *const __m256i);
+                let ql1 = _mm256_loadu_si256(b.add(64 * h + 32) as *const __m256i);
+                let qh = _mm256_loadu_si256(b.add(128 + 32 * h) as *const __m256i);
+                for jj in 0..4 {
+                    let g = 8 * sb + 4 * h + jj;
+                    let ql = if jj & 1 == 0 { ql0 } else { ql1 };
+                    let lo = if jj < 2 { _mm256_and_si256(ql, m4) } else { _mm256_and_si256(_mm256_srli_epi16(ql, 4), m4) };
+                    let hi = _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(2 * jj as i32)), m2);
+                    let q = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 4));
+                    let x = _mm256_loadu_si256(a.q.as_ptr().add(32 * g) as *const __m256i);
+                    let p = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), ones);
+                    let (s0, s1) = (d * *scs.add(8 * h + 2 * jj) as f32 * a.s16[2 * g], d * *scs.add(8 * h + 2 * jj + 1) as f32 * a.s16[2 * g + 1]);
+                    acc[jj & 1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0)), acc[jj & 1]);
+                    off += 32.0 * (s0 * a.sum16[2 * g] as f32 + s1 * a.sum16[2 * g + 1] as f32);
+                }
+            }
+        }
+        hsum(_mm256_add_ps(acc[0], acc[1])) - off
+    }
+
     /// Per group, the int8 dot of the decoded values with the activations (|q| x sign-adjusted x), scales per 16,
     /// offsets through the per-16 activation sums.
     #[target_feature(enable = "avx2,fma,f16c")]
@@ -377,6 +446,8 @@ mod avx2 {
             match w.fmt {
                 IQ4_XS => return dot_iq4xs(row, w.k, a),
                 Q4_K => return dot_q4k(row, w.k, a),
+                Q5_K => return dot_q5k(row, w.k, a),
+                Q6_K => return dot_q6k(row, w.k, a),
                 _ => {}
             }
         }
@@ -494,12 +565,12 @@ impl Drop for Pool {
     }
 }
 
-/// Default worker count: the physical cores (half the logical CPUs on SMT machines), at most 8; the work is bound by
-/// memory bandwidth, which 8 cores of a dual-channel desktop saturate (more ran slower on a 16-core Ryzen).
+/// Default worker count: the physical cores (half the logical CPUs on SMT machines), at most 16. On a 16-core Ryzen
+/// with dual-channel DDR4, 16 threads beat 8 by 4-7% per offloaded layer (IQ4_XS, Q4_K, Q5_K, Q6_K experts).
 /// FLASHQWEN_CPU_THREADS sets it.
 pub fn threads() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    std::env::var("FLASHQWEN_CPU_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or((logical / 2).clamp(1, 8))
+    std::env::var("FLASHQWEN_CPU_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or((logical / 2).clamp(1, 16))
 }
 
 /// The CPU expert executor: the offloaded layers (None for the others), the pool and the exchange block.
@@ -790,7 +861,7 @@ mod bench_dot {
     #[ignore]
     fn dot_speed() {
         #[cfg(target_arch = "x86_64")]
-        for fmt in [codecs::IQ4_XS, codecs::Q4_K] {
+        for fmt in [codecs::IQ4_XS, codecs::Q4_K, codecs::Q5_K, codecs::Q6_K, codecs::Q8_0R] {
             let k = 2048;
             let x: Vec<i8> = (0..k).map(|i| ((i * 37) % 255) as i8).map(|v| v.max(-127)).collect();
             let xs = vec![0.01f32; k / 32];
