@@ -231,11 +231,12 @@ __device__ __forceinline__ G32 g32_iq2_s(const uint8_t* row, int g, const Tabs& 
     const uint8_t* b = row + (size_t)(g >> 3) * 82;
     const int j = g & 7;
     const uint32_t qh = ld8(b + 66 + j);
+    const uint32_t qs = ldu32(b + 2 + 4 * j), sg = ldu32(b + 34 + 4 * j);
     G32 r;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t idx = ld8(b + 2 + 4 * j + l) | ((qh << (8 - 2 * l)) & 0x300);
-        grid8(T.g8[idx], ld8(b + 34 + 4 * j + l), r.q[2 * l], r.q[2 * l + 1]);
+        const uint32_t idx = ((qs >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300);
+        grid8(T.g8[idx], sg >> (8 * l), r.q[2 * l], r.q[2 * l + 1]);
     }
     const float d = h2f(ld16(b));
     const uint32_t sc = ld8(b + 74 + j);
@@ -250,12 +251,14 @@ __device__ __forceinline__ G32 g32_iq3_xxs(const uint8_t* row, int g, const Tabs
     const uint8_t* b = row + (size_t)(g >> 3) * 98;
     const int j = g & 7;
     const uint32_t aux = ldu32(b + 66 + 4 * j);
+    const uint32_t q0 = ldu32(b + 2 + 8 * j), q1 = ldu32(b + 6 + 8 * j);
     G32 r;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t s = ksign((aux >> (7 * l)) & 127);
-        r.q[2 * l] = signw(T.g4[ld8(b + 2 + 8 * j + 2 * l)], s);
-        r.q[2 * l + 1] = signw(T.g4[ld8(b + 3 + 8 * j + 2 * l)], s >> 4);
+        const uint32_t qw = l < 2 ? q0 : q1, sh = 16 * (l & 1);
+        r.q[2 * l] = signw(T.g4[(qw >> sh) & 255], s);
+        r.q[2 * l + 1] = signw(T.g4[(qw >> (sh + 8)) & 255], s >> 4);
     }
     r.s0 = r.s1 = h2f(ld16(b)) * (0.5f + (float)(aux >> 28)) * 0.5f;
     r.m = 0.0f;
@@ -267,12 +270,14 @@ __device__ __forceinline__ G32 g32_iq3_s(const uint8_t* row, int g, const Tabs& 
     const uint8_t* b = row + (size_t)(g >> 3) * 110;
     const int j = g & 7;
     const uint32_t qh = ld8(b + 66 + j);
+    const uint32_t q0 = ldu32(b + 2 + 8 * j), q1 = ldu32(b + 6 + 8 * j), sg = ldu32(b + 74 + 4 * j);
     G32 r;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t i1 = ld8(b + 2 + 8 * j + 2 * l) | ((qh << (8 - 2 * l)) & 256);
-        const uint32_t i2 = ld8(b + 3 + 8 * j + 2 * l) | ((qh << (7 - 2 * l)) & 256);
-        const uint32_t s = ld8(b + 74 + 4 * j + l);
+        const uint32_t qw = l < 2 ? q0 : q1, sh = 16 * (l & 1);
+        const uint32_t i1 = ((qw >> sh) & 255) | ((qh << (8 - 2 * l)) & 256);
+        const uint32_t i2 = ((qw >> (sh + 8)) & 255) | ((qh << (7 - 2 * l)) & 256);
+        const uint32_t s = (sg >> (8 * l)) & 255;
         r.q[2 * l] = signw(T.g4[i1], s);
         r.q[2 * l + 1] = signw(T.g4[i2], s >> 4);
     }
@@ -287,11 +292,11 @@ __device__ __forceinline__ G32 g32_iq3_s(const uint8_t* row, int g, const Tabs& 
 __device__ __forceinline__ G32 g32_iq1_s(const uint8_t* row, int g, const Tabs& T) {
     const uint8_t* b = row + (size_t)(g >> 3) * 50;
     const int j = g & 7;
-    const uint32_t qh = ld16(b + 34 + 2 * j);
+    const uint32_t qh = ld16(b + 34 + 2 * j), qs = ldu32(b + 2 + 4 * j);
     G32 r;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint64_t gv = T.g8[ld8(b + 2 + 4 * j + l) | (((qh >> (3 * l)) & 7) << 8)];
+        const uint64_t gv = T.g8[((qs >> (8 * l)) & 255) | (((qh >> (3 * l)) & 7) << 8)];
         r.q[2 * l] = (int)(uint32_t)gv;
         r.q[2 * l + 1] = (int)(uint32_t)(gv >> 32);
     }
@@ -389,12 +394,12 @@ __device__ __forceinline__ G32 g32_iq1_m(const uint8_t* row, int g, const Tabs& 
     const int j = g & 7;
     const uint32_t s0 = ld16(b + 48), s1 = ld16(b + 50), s2 = ld16(b + 52), s3 = ld16(b + 54);
     const float d = h2f((uint16_t)((s0 >> 12) | ((s1 >> 8) & 0x00f0) | ((s2 >> 4) & 0x0f00) | (s3 & 0xf000)));
-    const uint32_t qh = ld8(b + 32 + 2 * j) | (ld8(b + 33 + 2 * j) << 8);
+    const uint32_t qh = ld16(b + 32 + 2 * j), qs = ldu32(b + 4 * j);
     G32 r;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t h = qh >> (4 * l);
-        const uint64_t gv = T.g8[ld8(b + 4 * j + l) | ((h & 7) << 8)];
+        const uint64_t gv = T.g8[((qs >> (8 * l)) & 255) | ((h & 7) << 8)];
         const uint32_t dl = (h & 8) ? 0xFFFFFFFFu : 0x01010101u;
         r.q[2 * l] = (int)__vadd4(((uint32_t)gv << 3) & 0xF8F8F8F8u, dl);
         r.q[2 * l + 1] = (int)__vadd4(((uint32_t)(gv >> 32) << 3) & 0xF8F8F8F8u, dl);
