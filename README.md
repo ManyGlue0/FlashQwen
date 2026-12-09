@@ -5,6 +5,8 @@ and image input.
 
 > FlashQwen is an independent project, not affiliated with or endorsed by the Qwen team or Alibaba Cloud.
 
+![FlashQwen answering a coding question through its OpenAI-compatible server at 209 tok/s](docs/screenshot.png)
+
 ## At a glance
 
 RTX 3090 (24 GB), Qwen4-35B-A3B `UD-IQ4_XS`, Windows 11:
@@ -15,7 +17,7 @@ RTX 3090 (24 GB), Qwen4-35B-A3B `UD-IQ4_XS`, Windows 11:
 | Prompt processing, 2K / 8K tokens | 2,661 / 2,830 tok/s | **4,887 / 3,641 tok/s** |
 | Decode at 128K tokens of context | 81 tok/s | **150 tok/s** |
 | Decode at 256K tokens of context | 68 tok/s | **126 tok/s** |
-| With MTP speculative decoding | | **185–205 tok/s** |
+| With MTP speculative decoding | | **190–210 tok/s** |
 | 4 parallel requests | | **358 tok/s** in total |
 
 Both engines were measured on the same PC and in the same session: llama.cpp's official CUDA build with
@@ -32,7 +34,8 @@ The model itself supports up to 1M.
 driver (R570 or newer). The zip has GPU code for every supported generation. You can also
 [build it from source](#build-from-source).
 
-**2. Get the model.** The zip includes `hfget`, a fast resumable downloader:
+**2. Get the model.** Open a terminal in the unzipped folder. The zip includes `hfget`, a fast resumable
+downloader (`.\hfget.exe` on Windows, `./hfget` on Linux):
 
 ```sh
 hfget unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF16.gguf --dir models
@@ -41,7 +44,7 @@ hfget unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF16.gguf --dir models
 That is 20.5 GB of weights for the GPU, an 11.5 GB file that stays in system RAM, and the image encoder
 (`mmproj-BF16.gguf`, optional).
 
-**3. Run it.** Open a terminal in the unzipped folder (`.\flashqwen.exe` on Windows, `./flashqwen` on Linux):
+**3. Run it.** In the same folder (`.\flashqwen.exe` on Windows, `./flashqwen` on Linux):
 
 ```sh
 # OpenAI-compatible server at http://127.0.0.1:8080/v1: point any OpenAI client or chat UI at it
@@ -124,6 +127,16 @@ The build compiles the kernels for the GPUs in your machine only (about a minute
   CPU offload, KV cache formats
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): building, testing, validating against llama.cpp, how it is fast
 - [docs/MODEL.md](docs/MODEL.md): the Qwen4-35B-A3B forward pass
+
+## Credits
+
+- [InklingEngine](https://github.com/ManyGlue0/InklingEngine) (MIT): FlashQwen started from its GGUF reader, CUDA
+  runtime layer, build script and other host and kernel code.
+- [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the correctness reference FlashQwen's logits are
+  checked against, the GGUF format and quantization layouts, and the IQ codebook tables.
+- [Qwen](https://huggingface.co/Qwen) for the model, and [Unsloth](https://huggingface.co/unsloth) for the GGUF
+  quantizations.
+- [llguidance](https://github.com/guidance-ai/llguidance) (MIT) for structured output.
 
 ## License
 
