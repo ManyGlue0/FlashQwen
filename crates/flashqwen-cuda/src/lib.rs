@@ -165,27 +165,36 @@ impl Gpu {
         self.ctx.bind_to_thread()?;
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | if mapped { sys::CU_MEMHOSTALLOC_DEVICEMAP } else { 0 };
         let mut p = std::ptr::null_mut();
-        // retried: right after another process that pinned gigabytes exits, Windows can refuse for a moment while it
-        // takes those pages back (seen with the offloaded experts of back-to-back runs, for more than 3 s)
         let mut r = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(1), flags) };
-        for _ in 0..30 {
-            if r == sys::CUresult::CUDA_SUCCESS {
-                break;
+        let mut layout = None;
+        if r != sys::CUresult::CUDA_SUCCESS {
+            // On Windows cuMemHostAlloc fails now and then with CUDA_ERROR_ALREADY_MAPPED (seen in a few loads of 30 with
+            // gigabytes of offloaded experts) and keeps failing on retries. Pinning memory of our own still works.
+            let first = r;
+            let l = std::alloc::Layout::from_size_align(bytes.max(1).next_multiple_of(1 << 16), 1 << 16)?;
+            let q = unsafe { std::alloc::alloc_zeroed(l) };
+            anyhow::ensure!(!q.is_null(), "allocating {} MiB of system RAM failed", bytes >> 20);
+            let rflags = sys::CU_MEMHOSTREGISTER_PORTABLE | if mapped { sys::CU_MEMHOSTREGISTER_DEVICEMAP } else { 0 };
+            r = unsafe { sys::cuMemHostRegister_v2(q as *mut std::ffi::c_void, l.size(), rflags) };
+            if r != sys::CUresult::CUDA_SUCCESS {
+                unsafe { std::alloc::dealloc(q, l) };
+                anyhow::bail!("pinning {} MiB of system RAM failed ({first:?}, then {r:?})", bytes >> 20);
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            r = unsafe { sys::cuMemHostAlloc(&mut p, bytes.max(1), flags) };
+            p = q as *mut std::ffi::c_void;
+            layout = Some(l);
         }
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "pinning {} MiB of system RAM failed ({r:?})", bytes >> 20);
         let mut dev = 0;
         if mapped {
             let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, p, 0) };
             if r != sys::CUresult::CUDA_SUCCESS {
-                unsafe { sys::cuMemFreeHost(p) };
+                drop(HostBuf { ptr: p as *mut u8, dev: 0, bytes, layout, _ctx: self.ctx.clone() });
                 anyhow::bail!("mapping pinned memory for the GPU failed ({r:?})");
             }
         }
-        unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
-        Ok(HostBuf { ptr: p as *mut u8, dev, bytes, _ctx: self.ctx.clone() })
+        if layout.is_none() {
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
+        }
+        Ok(HostBuf { ptr: p as *mut u8, dev, bytes, layout, _ctx: self.ctx.clone() })
     }
 
     /// Queue a call of `f(data)` on the CPU after the work before it (a host node when capturing a graph). `f` must not
@@ -313,6 +322,8 @@ pub struct HostBuf {
     /// the device address of mapped memory (0 when not mapped)
     pub dev: u64,
     pub bytes: usize,
+    /// memory of our own registered with the driver (else from cuMemHostAlloc)
+    layout: Option<std::alloc::Layout>,
     /// (freed before the context)
     _ctx: Arc<CudaContext>,
 }
@@ -322,10 +333,19 @@ unsafe impl Sync for HostBuf {}
 
 impl Drop for HostBuf {
     fn drop(&mut self) {
-        unsafe { cudarc::driver::sys::cuMemFreeHost(self.ptr as *mut std::ffi::c_void) };
+        use cudarc::driver::sys;
+        match self.layout {
+            None => unsafe { sys::cuMemFreeHost(self.ptr as *mut std::ffi::c_void) },
+            Some(l) => unsafe {
+                sys::cuMemHostUnregister(self.ptr as *mut std::ffi::c_void);
+                std::alloc::dealloc(self.ptr, l);
+                sys::CUresult::CUDA_SUCCESS
+            },
+        };
     }
 }
 
 pub fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
+
