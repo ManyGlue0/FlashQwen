@@ -117,9 +117,9 @@ FlashQwen's binaries include the following Rust crates. Their license texts foll
   rustversion 1.0.23  (MIT OR Apache-2.0)
   ryu 1.0.23  (Apache-2.0 OR BSL-1.0)
   scopeguard 1.2.0  (MIT OR Apache-2.0)
-  serde 1.0.229  (MIT OR Apache-2.0)
-  serde_core 1.0.229  (MIT OR Apache-2.0)
-  serde_derive 1.0.229  (MIT OR Apache-2.0)
+  serde 1.0.230  (MIT OR Apache-2.0)
+  serde_core 1.0.230  (MIT OR Apache-2.0)
+  serde_derive 1.0.230  (MIT OR Apache-2.0)
   serde_json 1.0.154  (MIT OR Apache-2.0)
   serde_path_to_error 0.1.20  (MIT OR Apache-2.0)
   serde_urlencoded 0.7.1  (MIT/Apache-2.0)
@@ -20784,7 +20784,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ----------------------------------------------------------------------------------------------------
-serde 1.0.229  (MIT OR Apache-2.0)
+serde 1.0.230  (MIT OR Apache-2.0)
 https://github.com/serde-rs/serde
 
 --- LICENSE-APACHE
@@ -20993,7 +20993,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ----------------------------------------------------------------------------------------------------
-serde_core 1.0.229  (MIT OR Apache-2.0)
+serde_core 1.0.230  (MIT OR Apache-2.0)
 https://github.com/serde-rs/serde
 
 --- LICENSE-APACHE
@@ -21202,7 +21202,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ----------------------------------------------------------------------------------------------------
-serde_derive 1.0.229  (MIT OR Apache-2.0)
+serde_derive 1.0.230  (MIT OR Apache-2.0)
 https://github.com/serde-rs/serde
 
 --- LICENSE-APACHE
