@@ -146,9 +146,20 @@ __device__ __forceinline__ G32 g32_q6_k(const uint8_t* row, int g) {
     const uint8_t* qh = b + 128 + 32 * h;
     const int nsh = 4 * (jj >> 1), hsh = 2 * jj;
     G32 r;
+    // ql and qh share the block's alignment (0 or 2 mod 4): 9 aligned words each, funnel-shifted into place
+    const unsigned int ash = (unsigned int)(reinterpret_cast<uintptr_t>(b) & 3) * 8;
+    const unsigned int* wl = reinterpret_cast<const unsigned int*>(reinterpret_cast<uintptr_t>(ql) & ~uintptr_t(3));
+    const unsigned int* wh = reinterpret_cast<const unsigned int*>(reinterpret_cast<uintptr_t>(qh) & ~uintptr_t(3));
+    uint32_t L[9], H[9];
+#pragma unroll
+    for (int w = 0; w < 9; ++w) {
+        L[w] = wl[w];
+        H[w] = wh[w];
+    }
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
-        const uint32_t v = ((ldu32(ql + 4 * w) >> nsh) & 0x0F0F0F0F) | (((ldu32(qh + 4 * w) >> hsh) & 0x03030303) << 4);
+        const uint32_t lw = __funnelshift_r(L[w], L[w + 1], ash), hw = __funnelshift_r(H[w], H[w + 1], ash);
+        const uint32_t v = ((lw >> nsh) & 0x0F0F0F0F) | (((hw >> hsh) & 0x03030303) << 4);
         r.q[w] = (int)__vsub4(v, 0x20202020u);
     }
     const float d = h2f(ld16(b + 208));

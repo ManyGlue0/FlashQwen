@@ -753,8 +753,9 @@ impl Engine {
         // parallel streams: the context (given or auto) divided between them, each with its own states
         ensure!(n == 1 || mtp.is_none(), "speculative decoding (--draft-n) does not combine with --parallel yet: pass --draft-n 0");
         let total = if max_ctx == 0 { auto_ctx(&gpu, &cfg, kv, vision.is_some(), (n - 1) * 2 * stream_state_bytes(&cfg), n)? } else { max_ctx };
-        // (a multiple of the indexer block per stream: the streams' pooled keys follow each other)
-        let max_ctx = if n == 1 { total } else { total / n / 256 * 256 };
+        // (a multiple of the indexer block per stream: the streams' pooled keys follow each other; a lone stream
+        // takes at least one block, so a short validate or test run is not refused)
+        let max_ctx = if n == 1 { total.max(256) } else { total / n / 256 * 256 };
         ensure!(max_ctx >= 256, "--ctx {total} leaves less than 256 positions per stream for --parallel {n}");
         let mut states = Vec::with_capacity(layers.len());
         for l in 0..layers.len() {
@@ -1140,7 +1141,9 @@ impl Engine {
         if self.engram.is_none() {
             return Ok(());
         }
+        let t = std::time::Instant::now();
         let e = self.engram_rows(pos)?;
+        self.engram_ms.set(self.engram_ms.get() + t.elapsed().as_secs_f64() * 1e3);
         self.gpu.write(self.sc.e.ptr, flashqwen_cuda::as_bytes(&e))
     }
 

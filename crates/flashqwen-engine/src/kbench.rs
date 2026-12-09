@@ -41,7 +41,25 @@ fn lcg_bytes(n: usize, mut s: u64) -> Vec<u8> {
     v
 }
 
+/// Every quantized weight format the GPU decodes (`kbench formats` / `kbench mm formats`: the expert shapes in each).
+const ALL_FORMATS: [u32; 19] = [
+    codecs::IQ1_S, codecs::IQ1_M, codecs::Q2_0, codecs::IQ2_XXS, codecs::IQ2_XS, codecs::IQ2_S, codecs::IQ3_XXS, codecs::IQ3_S, codecs::Q3_K,
+    codecs::IQ4_XS, codecs::IQ4_NL, codecs::Q4_0, codecs::Q4_K, codecs::MXFP4, codecs::Q5_0, codecs::Q5_1, codecs::Q5_K, codecs::Q6_K, Q8_0,
+];
+
 pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
+    if filter == Some("formats") {
+        let cases: Vec<Case> = ALL_FORMATS
+            .iter()
+            .flat_map(|&fmt| {
+                [
+                    Case { label: "expert gate+up", fmt, n: 1024, k: 2048, slots: 8, per_token: 40 },
+                    Case { label: "expert down", fmt, n: 2048, k: 512, slots: 8, per_token: 40 },
+                ]
+            })
+            .collect();
+        return run_cases(gpu, &cases, None);
+    }
     let cases = [
         Case { label: "expert gate+up", fmt: IQ4_XS, n: 1024, k: 2048, slots: 8, per_token: 40 },
         Case { label: "expert down", fmt: Q4_K, n: 2048, k: 512, slots: 8, per_token: 40 },
@@ -53,10 +71,14 @@ pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         Case { label: "shared down", fmt: Q8_0, n: 2048, k: 512, slots: 0, per_token: 40 },
         Case { label: "output", fmt: Q6_K, n: 248320, k: 2048, slots: 0, per_token: 1 },
     ];
+    run_cases(gpu, &cases, filter)
+}
+
+fn run_cases(gpu: &Gpu, cases: &[Case], filter: Option<&str>) -> Result<Vec<String>> {
     let bw = 885e9;
     let mut lines = vec![format!("{:<16} {:>7} {:>7} {:>6} {:>5} {:>9} {:>8} {:>7} {:>10}", "case", "format", "N", "K", "tpr", "us/call", "GB/s", "of peak", "us/token")];
     let mut tot = (0f64, 0f64);
-    for c in &cases {
+    for c in cases {
         if filter.is_some_and(|f| !c.label.contains(f)) {
             continue;
         }
@@ -127,7 +149,7 @@ pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
 /// formats and shapes, a chunk of 512 tokens: time per call and the effective multiply-add rate.
 pub fn mm_run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
     // (label, format, rows (per expert), K, experts: 0 dense)
-    let cases: [(&str, u32, usize, usize, usize); 7] = [
+    let mut cases: Vec<(&str, u32, usize, usize, usize)> = vec![
         ("delta qkvz", Q5_K, 12288, 2048, 0),
         ("attn q", Q8_0, 8192, 2048, 0),
         ("delta out", Q8_0, 2048, 4096, 0),
@@ -136,6 +158,13 @@ pub fn mm_run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         ("expert gate+up", IQ4_XS, 1024, 2048, 256),
         ("expert down", Q4_K, 2048, 512, 256),
     ];
+    let formats = filter == Some("formats");
+    let filter = if formats {
+        cases = ALL_FORMATS.iter().flat_map(|&f| [("expert gate+up", f, 1024, 2048, 256), ("expert down", f, 2048, 512, 256)]).collect();
+        None
+    } else {
+        filter
+    };
     let t = 512usize;
     let eu = 8usize;
     let mut lines = vec![format!("{:<16} {:>7} {:>7} {:>6} {:>9} {:>8}", "case", "format", "N", "K", "us/call", "TMAC/s")];
@@ -197,6 +226,9 @@ pub fn mm_run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         lines.push(format!("{label:<16} {name:>7} {n:>7} {k:>6} {us:>9.1} {:>8.1}", macs / us / 1e6));
     }
     // float weights (fq_mm_f): (label, format 0 F32 / 30 BF16, rows, K)
+    if formats {
+        return Ok(lines);
+    }
     let fcases: [(&str, u32, usize, usize); 3] = [("router", 0, 257, 2048), ("idx q", 30, 512, 2048), ("ple", 30, 8192, 2048)];
     for &(label, fmt, n, k) in &fcases {
         if filter.is_some_and(|f| !label.contains(f)) {

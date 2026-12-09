@@ -101,27 +101,39 @@ pub fn plan(expert_bytes: &[usize], other: usize, free: usize, ctx_note: &str) -
     Ok(p)
 }
 
-/// The RAM check: the offloaded experts and the engram table (read from RAM every token) plus a margin must fit in
-/// the free system RAM.
+/// The RAM check. The offloaded experts sit in pinned memory, so they and a margin must fit in the free system RAM
+/// (else refused). The engram table is read from the page cache at a few rows per token: when it does not fit as
+/// well, the load goes on with a warning, as evicted rows then come from the disk (slower decode, more so on a hard
+/// disk).
 pub fn check_ram(p: &Plan, engram: usize) -> Result<()> {
     if p.n_cpu() == 0 {
         return Ok(());
     }
-    let need = p.host_bytes + engram + RAM_MARGIN;
+    let need = p.host_bytes + RAM_MARGIN;
     let cap = std::env::var("FLASHQWEN_RAM_LIMIT").ok().and_then(|v| v.trim().parse::<f64>().ok()).map(|g| (g * GIB) as usize);
     match free_ram().map(|f| cap.map_or(f, |c| f.min(c))) {
-        Some(free) => ensure!(
-            free >= need,
-            "not enough free system RAM to keep {} MoE layers on the CPU: {:.1} GiB free, {:.1} GiB needed ({:.1} GiB of experts, \
-             {:.1} GiB of engram table, {:.0} GiB of headroom). Close other applications, or use a smaller --ctx or --kv q4 so \
-             fewer layers need offloading.",
-            p.n_cpu(),
-            free as f64 / GIB,
-            need as f64 / GIB,
-            p.host_bytes as f64 / GIB,
-            engram as f64 / GIB,
-            RAM_MARGIN as f64 / GIB
-        ),
+        Some(free) => {
+            ensure!(
+                free >= need,
+                "not enough free system RAM to keep {} MoE layers on the CPU: {:.1} GiB free, {:.1} GiB needed ({:.1} GiB of experts, \
+                 {:.0} GiB of headroom). Close other applications, or use a smaller --ctx or --kv q4 so fewer layers need offloading.",
+                p.n_cpu(),
+                free as f64 / GIB,
+                need as f64 / GIB,
+                p.host_bytes as f64 / GIB,
+                RAM_MARGIN as f64 / GIB
+            );
+            if free < need + engram {
+                eprintln!(
+                    "warning: {:.1} GiB of free system RAM holds the {:.1} GiB of offloaded experts but not all of the {:.1} GiB engram \
+                     table as well: rows the system evicts are read from the disk again, which slows decoding. Closing other \
+                     applications, a smaller --ctx or --kv q4 helps.",
+                    free as f64 / GIB,
+                    p.host_bytes as f64 / GIB,
+                    engram as f64 / GIB
+                );
+            }
+        }
         None => eprintln!("warning: could not read the free system RAM; keeping {:.1} GiB of experts in it unchecked", p.host_bytes as f64 / GIB),
     }
     Ok(())

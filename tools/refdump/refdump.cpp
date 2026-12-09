@@ -1,7 +1,7 @@
 // refdump: run the reference llama.cpp on a prompt and dump named intermediate tensors as .npy files.
 // (Adapted from InklingEngine's tools/refdump for Qwen4: the engram table stays in system RAM.)
 //
-//   refdump -m model.gguf -o outdir [-p "text" | -f prompt.txt] [-r regex] [-c n_ctx] [--kv f16|f32|q8_0] [--special] [--every S] [--seq]
+//   refdump -m model.gguf -o outdir [-p "text" | -f prompt.txt] [-r regex] [-c n_ctx] [--kv f16|f32|q8_0] [--special] [--every S] [--seq] [--cpu-exps REGEX]
 //
 // Writes:
 //   outdir/tokens.npy           int32 [n_tokens]
@@ -264,6 +264,7 @@ int main(int argc, char ** argv) {
     bool seq = false;  // decode the prompt one token per llama_decode (the single-token path: mmvq, recurrent delta net)
     std::string lora, toks_file, mmproj, image, vregex = "^$";
     int img_min = 0, img_max = 0;
+    std::string cpu_exps;  // --cpu-exps REGEX: expert tensors matching it stay in system RAM (quants past the VRAM)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -289,6 +290,7 @@ int main(int argc, char ** argv) {
         else if (a == "--vregex") vregex = next();
         else if (a == "--image-min-tokens") img_min = std::stoi(next());
         else if (a == "--image-max-tokens") img_max = std::stoi(next());
+        else if (a == "--cpu-exps") cpu_exps = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (model.empty()) {
@@ -301,11 +303,12 @@ int main(int argc, char ** argv) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
     // the 11.5 GB engram (per_layer_token_embd) stays in system RAM, as Unsloth runs it: a few rows per token
-    static const llama_model_tensor_buft_override overrides[] = {
-        {"per_layer_token_embd", ggml_backend_cpu_buffer_type()},
-        {nullptr, nullptr},
-    };
-    mp.tensor_buft_overrides = overrides;
+    // (--cpu-exps: also the routed experts of the layers it matches, e.g. "blk\.(1[0-9]|2[0-9])\.ffn_.*_exps")
+    static std::vector<llama_model_tensor_buft_override> overrides;
+    overrides.push_back({"per_layer_token_embd", ggml_backend_cpu_buffer_type()});
+    if (!cpu_exps.empty()) overrides.push_back({cpu_exps.c_str(), ggml_backend_cpu_buffer_type()});
+    overrides.push_back({nullptr, nullptr});
+    mp.tensor_buft_overrides = overrides.data();
     llama_model * mdl = llama_model_load_from_file(model.c_str(), mp);
     if (!mdl) { fprintf(stderr, "failed to load model\n"); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(mdl);

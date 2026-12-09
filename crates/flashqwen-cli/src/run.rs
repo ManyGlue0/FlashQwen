@@ -135,6 +135,7 @@ pub fn bench(args: &[String]) -> Result<()> {
     let mut next = eng.prefill(&ids)?;
     let t_pre = t0.elapsed().as_secs_f64();
     let cpu0 = eng.offload_cpu_time();
+    let eg0 = eng.engram_ms.get();
     let t1 = Instant::now();
     // per window of 32 tokens too: the median and best windows are steadier figures than the mean (the GPU also
     // drives the display)
@@ -157,6 +158,9 @@ pub fn bench(args: &[String]) -> Result<()> {
         t_gen * 1e3 / gen_n as f64,
         gen_n as f64 / t_gen
     );
+    // the engram rows come from the page cache (system RAM) once the background read of the table is through; read
+    // from the disk before that (a slow disk shows here, not in the GPU's time)
+    println!("  engram rows: {:.2} ms per token", (eng.engram_ms.get() - eg0) / gen_n.max(1) as f64);
     if let (Some((c0, m0)), Some((c1, m1))) = (cpu0, eng.offload_cpu_time()) {
         let calls = (c1 - c0).max(1);
         println!(
