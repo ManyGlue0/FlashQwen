@@ -1,6 +1,6 @@
 # refdump: dumps the reference llama.cpp's logits and intermediate tensors for a prompt, the oracle FlashQwen's
 # `validate` compares against. It links an existing llama.cpp build (Qwen4 needs ggml-org/llama.cpp#33626 or later):
-#   cmake -S tools/refdump -B reference/refdump -DLLAMA_CPP_DIR=E:/GitProjects/llama.cpp
+#   cmake -S tools/refdump -B reference/refdump -DLLAMA_CPP_DIR=<path to a llama.cpp checkout>
 #   cmake --build reference/refdump --config Release
 # and runs with that build's bin/Release (llama.dll, ggml*.dll) on PATH.
 cmake_minimum_required(VERSION 3.21)

@@ -125,28 +125,14 @@ fn parse_args() -> Result<Opts> {
     ensure!(chunk >= 1 << 20, "--chunk: at least 1M");
     let repo = pos.remove(0);
     ensure!(repo.split('/').count() == 2, "expected a repository as owner/name, got `{repo}`");
-    let dir = dir.unwrap_or_else(|| default_dir(&repo));
+    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     Ok(Opts { repo, patterns: pos, dir, connections, chunk, rev, verify })
 }
 
 const USAGE: &str = "usage: hfget <owner/repo> <path-or-folder>... [--dir D] [--connections N] [--chunk 64M] [--rev main] [--no-verify]\n\
   e.g. hfget unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF16.gguf\n\
-  default --dir: D:\\.lmstudio\\models\\<owner>\\<name> (or ~/.lmstudio/models/..., else the current folder)\n\
+  default --dir: the current folder (files keep the repository's folders, e.g. UD-IQ4_XS/...)\n\
   HF_TOKEN (or the hf CLI's saved token) is sent to huggingface.co only, never to the CDN";
-
-/// LM Studio's model folder layout when one exists, else the current folder.
-fn default_dir(repo: &str) -> PathBuf {
-    let mut roots = vec![PathBuf::from("D:/.lmstudio/models")];
-    if let Some(h) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        roots.push(Path::new(&h).join(".lmstudio").join("models"));
-    }
-    for r in roots {
-        if r.is_dir() {
-            return repo.split('/').fold(r, |p, s| p.join(s));
-        }
-    }
-    PathBuf::from(".")
-}
 
 fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim().to_ascii_uppercase();
