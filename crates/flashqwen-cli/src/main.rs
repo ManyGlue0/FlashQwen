@@ -1,3 +1,4 @@
+mod help;
 mod run;
 
 use std::collections::BTreeMap;
@@ -136,6 +137,19 @@ fn main() -> Result<()> {
             args.push(a);
         }
     }
+    // help: the overview with no command, `help [command]`, or `<command> --help`
+    let is_help = |a: &str| a == "--help" || a == "-h";
+    match args.first().map(String::as_str) {
+        None | Some("help" | "--help" | "-h") => {
+            print!("{}", args.get(1).and_then(|c| help::command_page(c)).unwrap_or_else(help::main_page));
+            return Ok(());
+        }
+        Some(cmd) if args[1..].iter().any(|a| is_help(a)) => {
+            print!("{}", help::command_page(cmd).unwrap_or_else(help::main_page));
+            return Ok(());
+        }
+        _ => {}
+    }
     // serve and generate draft two tokens a pass with the MTP head unless --draft-n says otherwise (0: off); parallel
     // streams decode without drafts
     let parallel = std::env::var("FLASHQWEN_PARALLEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) > 1;
@@ -184,55 +198,19 @@ fn main() -> Result<()> {
             print!("{}", flashqwen_server::render_request(&body)?.text);
             Ok(())
         }
-        Some(cmd @ ("generate" | "bench" | "serve" | "validate" | "pcheck" | "kvcheck" | "mtpcheck" | "parcheck")) => {
-            bail!("`{cmd}`: missing arguments (see the usage below or the README)")
+        Some(cmd @ ("generate" | "bench" | "serve")) => {
+            let usage = help::command_page(cmd).and_then(|p| p.lines().next().map(str::to_owned)).unwrap_or_default();
+            bail!("`{cmd}` needs more arguments.\n{usage}\nRun `flashqwen {cmd} --help` for its options.")
+        }
+        Some(cmd @ ("validate" | "pcheck" | "kvcheck" | "mtpcheck" | "parcheck" | "visioncheck" | "inspect" | "tokenize" | "codectest" | "render")) => {
+            bail!("`{cmd}` needs more arguments. Run `flashqwen help dev` for its usage.")
         }
         Some("--version" | "-V" | "version") => {
             println!("flashqwen {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => bail!(
-            "FlashQwen {} - Qwen4-35B-A3B inference on NVIDIA GPUs\n\n\
-             usage:\n\
-             \x20 flashqwen serve <model.gguf> [--ctx N|auto] [--host H] [--port P] [--api-key KEY] [--model-id NAME]\n\
-             \x20               [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P] [--repeat-penalty R]\n\
-             \x20               [--repeat-last-n N] [--reasoning-budget N] [--no-loop-guard] [--cors] [--insecure-no-auth] [--silent]\n\
-             \x20               [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]]\n\
-             \x20   OpenAI-compatible API at /v1 (chat/completions, completions, models; /health). --ctx defaults to auto\n\
-             \x20   (the longest context that fits); sampling defaults to the model's recommendation. A line per finished\n\
-             \x20   request is printed (--silent turns it off). An address other machines can reach (--host 0.0.0.0) needs\n\
-             \x20   --api-key KEY (or FLASHQWEN_API_KEY), or --insecure-no-auth to serve without one. --mmproj loads the\n\
-             \x20   image encoder: chat messages then take images as base64 data: URLs (8 to 2116 tokens an image by\n\
-             \x20   default; the token flags change the bounds)\n\
-             \x20 flashqwen render <request.json>   (the prompt serve renders for a chat request body)\n\
-             \x20 flashqwen generate <model.gguf> <prompt> [max_tokens] [--ctx N] [--mmproj FILE --image FILE...]   (greedy;\n\
-             \x20   special tokens parsed; each <|image_pad|> of the prompt takes the next --image)\n\
-             \x20 flashqwen visioncheck <mmproj.gguf> <image> [--ref DIR] [--model M]   (encoder timing; against a refdump\n\
-             \x20   --mmproj dump: the embeddings, and with --model the text logits after the image)\n\
-             \x20 flashqwen validate <model.gguf> <refdump-dir> [--ctx N] [--show NAME] [--no-trace] [--batch]   (logits and\n\
-             \x20   traced tensors against a tools/refdump dump; --show prints the per-position error of tensors named\n\
-             \x20   NAME*; --batch runs the tokens through the batched prefill)\n\
-             \x20 flashqwen bench <model.gguf> [--ctx N] [--prompt N] [--gen N] [--profile]   (prefill speed over an\n\
-             \x20   N-token prompt, then decode speed; --profile times every kernel of a few decode steps)\n\
-             \x20 flashqwen pcheck <model.gguf> [--prompt N] [--gen N]   (batched prefill against token-by-token steps)\n\
-             \x20 a split model is opened from any of its parts (e.g. ...-00001-of-00002.gguf); every part must\n\
-             \x20 be in the same folder\n\
-             \x20 commands that load the model take --kv K or K:V (KV cache of the sparse attention layers: f16, q8,\n\
-             \x20 q6 or q4; default q8), --k K and --v V (keys / values alone), and --draft-n N: tokens the MTP head\n\
-             \x20 drafts per pass for speculative decoding, 0 to 4 (serve and generate default to 2; 0 turns it off and\n\
-             \x20 leaves the head's 0.6 GB to the context)\n\
-             \x20 --parallel N (1 to 8): N streams with the context divided between them (--ctx 131072 --parallel 2 gives\n\
-             \x20 each 65536 tokens); serve then decodes up to N requests at once in one batched pass (no MTP drafts)\n\
-             \x20 flashqwen parcheck <model.gguf> --parallel N [--gen G]   (parallel decode against single streams; speed)\n\
-             \x20 --offload auto|off|all|N: MoE layers whose experts stay in system RAM and run on the CPU when the model\n\
-             \x20 and context do not fit in VRAM (auto, the default: only as many as needed; MTP drafts then turn off)\n\
-             \x20 flashqwen inspect <model.gguf> [--all] [--part] | tokenize <model.gguf> <file> [--special]\n\
-             \x20 flashqwen codectest <model.gguf> [--part]   (GPU weight decoders against the CPU ones)\n\
-             \x20 flashqwen vraminfo | smoke | selftest | kbench [CASE] | kbench mm [CASE] | --version   (kbench:\n\
-             \x20   matvec kernel timings; kbench mm: the batched prefill matmuls)\n\
-             \x20 inspect --all prints long metadata arrays in full; --part reads one file of a split model alone",
-            env!("CARGO_PKG_VERSION")
-        ),
+        Some(cmd) => bail!("unknown command `{cmd}`. Run `flashqwen --help` to see the commands."),
+        None => unreachable!("handled by the help above"),
     }
 }
 
