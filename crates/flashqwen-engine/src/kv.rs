@@ -77,7 +77,7 @@ impl KvType {
         Ok((k, v))
     }
 
-    pub const DEFAULT: KvType = KvType::Q8;
+    pub const DEFAULT: KvType = KvType::Q6;
 }
 
 /// "q8" or "q8:q6".

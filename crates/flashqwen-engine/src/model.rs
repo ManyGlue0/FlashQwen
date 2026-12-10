@@ -91,8 +91,11 @@ pub fn draft_n() -> usize {
     std::env::var("FLASHQWEN_DRAFT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(4)
 }
 
-/// Set when the load offloads MoE layers: speculative decoding is off then (whatever FLASHQWEN_DRAFT_N says).
+/// Set when the load turns speculative decoding off to make room (whatever FLASHQWEN_DRAFT_N says).
 static DRAFTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when the load chose 512-token prefill chunks to make room (half the chunk scratch).
+static SMALL_CHUNKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The context `--ctx auto` plans the offload for: when the model and this much context do not fit, MoE layers
 /// move to the CPU until they do (and the context then takes the rest).
@@ -510,11 +513,14 @@ pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
     kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch())) / cfg.idx_block
 }
 
-/// VRAM left free by `auto_ctx` for everything that does not grow with the context: the decode and prefill scratch
-/// (736 MiB for a full 1024-token chunk), the CUDA graphs, the prompt cache snapshot and the allocator's slack. On
-/// Windows an allocation past the VRAM does not fail: it pages memory out to the host and decoding slows by a fifth,
-/// so this must hold the peak (1 GiB was 64 MiB short after a long prompt).
-const AUTO_CTX_RESERVE: usize = 5 << 28;
+/// VRAM left free for everything that does not grow with the context: the decode and prefill scratch (736 MiB for
+/// a full 1024-token chunk), the CUDA graphs, the prompt cache snapshot and the allocator's slack. On Windows an
+/// allocation past the VRAM does not fail: it pages memory out to the host and decoding slows by a fifth, so this
+/// must hold the peak (1.25 GiB with 1024-token chunks; 1 GiB was 64 MiB short after a long prompt).
+fn ctx_reserve() -> usize {
+    const CHUNK_SCRATCH_PER_TOKEN: usize = 736 << 10;
+    (5 << 28) - 1024 * CHUNK_SCRATCH_PER_TOKEN + Engine::ubatch().max(64) * CHUNK_SCRATCH_PER_TOKEN
+}
 /// More with the image encoder: its output rows stay through the prefill, beside the chunk scratch.
 const AUTO_CTX_RESERVE_VISION: usize = 128 << 20;
 
@@ -536,7 +542,7 @@ fn stream_state_bytes(cfg: &Config) -> usize {
 
 /// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
 fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), vision: bool, extra: usize, streams: usize) -> Result<usize> {
-    let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + extra;
+    let reserve = ctx_reserve() + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + extra;
     let room = crate::offload::effective_free_vram(gpu.free_vram()?, gpu.info.total_mem)?.saturating_sub(reserve);
     let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length * streams) / 4096 * 4096;
     ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + reserve) >> 20);
@@ -640,13 +646,42 @@ impl Engine {
                 .map(|t| t.n_bytes + ops::PAD)
                 .sum();
             let ctx = if max_ctx > 0 { max_ctx } else { MIN_AUTO_CTX.min(cfg.context_length) * n };
-            let reserve = AUTO_CTX_RESERVE + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + (n - 1) * 2 * stream_state_bytes(cfg);
+            let reserve = ctx_reserve() + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + (n - 1) * 2 * stream_state_bytes(cfg);
             let other = other_w + ctx * ctx_bytes_per_token(cfg, kv.0, kv.1) + reserve;
             crate::offload::plan(&eb, other, free, &format!("for a {ctx}-token context"))
         };
+        use std::sync::atomic::Ordering::Relaxed;
         let mut p = make()?;
-        if p.n_cpu() > 0 && draft_n() > 0 {
-            DRAFTS_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        if p.n_cpu() > 0 && crate::offload::mode(cfg.n_layer)?.is_none() {
+            // Offloading costs decode speed: first try to make room on the GPU with 512-token prompt chunks (half
+            // the chunk scratch, ~8% slower prefill), then without the MTP head, then both.
+            let drafting = draft_n() > 0;
+            let small_ok = Self::ubatch_env().is_none();
+            let tries = [(false, true), (true, false), (true, true)];
+            let fit = tries.into_iter().filter(|&(off, small)| (drafting || !off) && (small_ok || !small)).find_map(|(off, small)| {
+                DRAFTS_OFF.store(off, Relaxed);
+                SMALL_CHUNKS.store(small, Relaxed);
+                make().ok().filter(|q| q.n_cpu() == 0).map(|q| (q, off, small))
+            });
+            match fit {
+                Some((q, off, small)) => {
+                    p = q;
+                    let what = match (off, small) {
+                        (false, _) => "512-token prompt chunks",
+                        (true, false) => "speculative decoding off (the MTP head takes 0.6 GB)",
+                        (true, true) => "speculative decoding off and 512-token prompt chunks",
+                    };
+                    eprintln!("note: {what}, so the whole model fits on the GPU");
+                }
+                None => {
+                    SMALL_CHUNKS.store(false, Relaxed);
+                    DRAFTS_OFF.store(drafting, Relaxed);
+                    p = make()?;
+                }
+            }
+        }
+        if p.n_cpu() > 0 && DRAFTS_OFF.load(Relaxed) | (draft_n() > 0) {
+            DRAFTS_OFF.store(true, Relaxed);
             p = make()?;
             eprintln!("note: speculative decoding is off while MoE layers run on the CPU (the MTP head's memory goes to the model)");
         }

@@ -134,6 +134,12 @@ DDR4-3200; the desktop and other apps held 2.1 GB of VRAM, which the cap counts 
 | 16 GB | 18 | 17 | 2,760 tok/s | 63 tok/s |
 | 14 GB | 23 | 22 | 2,250 tok/s | 48 tok/s |
 
+Offloading is the last resort of `--offload auto`. When the model and the requested context are a little too big,
+the load first halves the prefill chunk (512 tokens: 368 MiB less scratch, ~8% slower prefill), then drops the MTP
+head (0.6 GB, speculative decoding off), then both, and offloads only if none of these fits. On the 3090 with the
+desktop holding 2 GB, `--ctx 200000` with the q6 cache was 175 MiB short: it used to put 2 layers in RAM (134 tok/s)
+and now runs entirely on the GPU with 512-token chunks (167 tok/s).
+
 Decode: an offloaded layer's 8 experts (IQ4_XS gate and up, Q4_K down: 13.6 MB) take ~410 us on 8 threads, about
 30 GB/s against the 40 GB/s of a plain parallel read of the same bytes; the GPU's export of x and the experts, the
 host node and the copy back add ~100 us. Each layer's dot products run in two phases (gate | up and the hidden

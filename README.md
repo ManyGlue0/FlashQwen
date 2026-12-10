@@ -24,7 +24,7 @@ Both engines were measured on the same PC and in the same session: llama.cpp's o
 `llama-bench -fa 1`, and `flashqwen bench` with MTP off. The KV cache is q8 in both, except FlashQwen at 256K,
 which uses q6 to stay entirely on the GPU. q6 measures as good as f16 ([details](docs/PERFORMANCE.md)).
 
-Context on one 24 GB card: 200K tokens with the default q8 KV cache, 256K with `--kv q6` and 340K with `--kv q4`.
+Context on one 24 GB card: 256K tokens with the default q6 KV cache, 200K with `--kv q8` and 340K with `--kv q4`.
 The model itself supports up to 1M.
 
 ## Quick start

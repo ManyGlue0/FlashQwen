@@ -223,9 +223,17 @@ fn grid(n: usize) -> (u32, u32) {
 }
 
 impl Engine {
-    /// Tokens per prefill chunk: FLASHQWEN_UBATCH (default 1024; less when the scratch does not fit).
+    /// Tokens per prefill chunk: FLASHQWEN_UBATCH, else 1024 (512 when the load chose smaller chunks to keep the
+    /// model on the GPU; less when the scratch does not fit).
     pub(crate) fn ubatch() -> usize {
-        std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(1024)
+        Self::ubatch_env().unwrap_or_else(|| match super::SMALL_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) {
+            true => 512,
+            false => 1024,
+        })
+    }
+
+    pub(super) fn ubatch_env() -> Option<usize> {
+        std::env::var("FLASHQWEN_UBATCH").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0)
     }
 
     /// Whether the batched path covers this model's shapes and formats (otherwise prefill steps token by token).

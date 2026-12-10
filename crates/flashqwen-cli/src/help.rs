@@ -35,7 +35,7 @@ More help:
 const MEMORY: &str = "\
 Memory:
   --ctx N|auto         context length in tokens
-  --kv TYPE            KV cache format: f16, q8 (default), q6 or q4; smaller fits more context
+  --kv TYPE            KV cache format: f16, q8, q6 (default) or q4; smaller fits more context
   --offload MODE       auto (default), off, all or a number of layers: experts kept in system
                        RAM and run on the CPU when the model does not fit in VRAM
 ";

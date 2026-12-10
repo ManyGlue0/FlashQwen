@@ -12,7 +12,7 @@ flashqwen serve <model.gguf> [--ctx N|auto] [--host H] [--port P] [--api-key KEY
 Every command that loads the model takes these:
 
 - `--ctx N` or `--ctx auto`: `auto` takes the longest context that fits in the free VRAM.
-- `--kv f16|q8|q6|q4`: the KV cache format of the attention layers (default q8). `--kv K:V` sets keys and values
+- `--kv f16|q8|q6|q4`: the KV cache format of the attention layers (default q6). `--kv K:V` sets keys and values
   apart, and `--k K` or `--v V` sets one of them. q8 and q6 measure as good as f16, and q4 adds 0.3% perplexity
   ([PERFORMANCE.md](PERFORMANCE.md#kv-cache-formats)).
 - `--offload auto|off|all|N`: how many MoE layers keep their experts in system RAM when the model and context do
