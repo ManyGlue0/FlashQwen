@@ -47,6 +47,11 @@ impl Engine {
     /// previous draft step) with the token in sc.tok at the position in sc.pos. Leaves the head's residual in sc.h,
     /// the draft logits in sc.dlogits and their argmax in sc.dnext.
     pub(super) fn mtp_step(&self) -> Result<()> {
+        self.mtp_step_at(0, false)
+    }
+
+    /// mtp_step with the draft in dnext[i]; with `chain` also in sc.tok and sc.pos advanced: the next step's input.
+    fn mtp_step_at(&self, i: usize, chain: bool) -> Result<()> {
         let m = self.mtp.as_ref().expect("the MTP head");
         let c = &self.cfg;
         let s = &self.sc;
@@ -62,9 +67,67 @@ impl Engine {
         self.hc_mix(&m.hc_head, pend)?;
         self.mv(&self.draft_out(), s.x.ptr, s.dlogits.ptr)?;
         self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(self.draft_out().n as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
-        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.dnext).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
+        let (tok, pos) = if chain { (s.tok.ptr, s.pos.ptr) } else { (0, 0) };
+        self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), Arg::Ptr(s.dnext.at(i * 4)), Arg::Ptr(tok), Arg::Ptr(pos)])?;
         self.gpu.set_tag("");
         Ok(())
+    }
+
+    /// The whole draft of a speculative pass as one graph, with no stop on the CPU: the head's rows `rows` at
+    /// positions q0.. (as mtp_draft), `n` drafts chained on the GPU, then the next verify pass's tokens (the last
+    /// row, then the drafts) put in b.tok, and the head residual of the last row to mtp_h row 0. Then the first part
+    /// of that verify pass is queued behind, at the last row's position, and the drafts are read here once the GPU
+    /// has them; verify_tail finishes the pass.
+    fn draft_chain(&mut self, rows: &[u32], q0: usize, n: usize) -> Result<Vec<u32>> {
+        let t = rows.len();
+        self.ensure_batch(t.max(n + 1))?;
+        self.ensure_slots(n.max(1))?;
+        self.staged = None;
+        let b = self.batch.as_ref().unwrap();
+        let ids: Vec<i32> = rows.iter().map(|&x| x as i32).collect();
+        self.gpu.write(b.tok.ptr, flashqwen_cuda::as_bytes(&ids))?;
+        self.gpu.write(b.pos.ptr, &(q0 as i32).to_le_bytes())?;
+        b.pos0.set(q0);
+        let (hptr, hdev) = (self.sc.drafts_host.ptr as *mut i32, self.sc.drafts_host.dev);
+        // (no draft of the previous pass is still to land: its graph has finished)
+        unsafe { std::ptr::write_volatile(hptr.add(15), 0) };
+        let key = t | (self.draft_out().n << 8) | (n << 4);
+        let hb = self.cfg.hc_dim() * 4;
+        let pass = || -> Result<()> {
+            let (s, b) = (&self.sc, self.batch.as_ref().unwrap());
+            self.mtp_b_chain(t, true, true)?;
+            // the chained steps at positions q0 + t ..
+            self.launch("fq_add_i32", (1, 1), 32, &[(&b.pos).into(), Arg::I32(t as i32), (&s.pos).into()])?;
+            let LayerState::Attn { kraw, .. } = &self.states[self.cfg.n_layer] else { unreachable!() };
+            let (ring, save) = (kraw.ptr, self.mtp_ring.as_ref().unwrap());
+            if n > 1 {
+                self.gpu.copy(save.ptr, ring, save.bytes)?;
+                for i in 1..n {
+                    self.mtp_step_at(i, true)?;
+                }
+                self.gpu.copy(ring, save.ptr, save.bytes)?;
+            }
+            self.launch("fq_spec_toks", (1, 1), 32, &[(&b.tok).into(), Arg::I32(t as i32), (&s.dnext).into(), Arg::I32(n as i32), Arg::Ptr(hdev)])?;
+            let h = self.mtp_h.as_ref().unwrap();
+            self.gpu.copy(h.ptr, h.at((t - 1) * hb), hb)
+        };
+        b.short.set(true);
+        let r = self.run_pass(super::prefill::Kind::Draft, key, &pass);
+        self.batch.as_ref().unwrap().short.set(false);
+        r?;
+        // the verify pass's first part, while the drafts land
+        self.verify_head(q0 + t - 1, n + 1)?;
+        let flag = unsafe { hptr.add(15) as *const i32 };
+        let t0 = std::time::Instant::now();
+        while unsafe { std::ptr::read_volatile(flag) } == 0 {
+            std::hint::spin_loop();
+            if t0.elapsed().as_secs() >= 10 {
+                // (a fault in the graph: the sync reports it)
+                self.gpu.sync()?;
+                ensure!(unsafe { std::ptr::read_volatile(flag) } != 0, "the drafts never landed");
+            }
+        }
+        Ok((0..n).map(|i| unsafe { std::ptr::read_volatile(hptr.add(i)) } as u32).collect())
     }
 
     /// `n` greedy draft tokens after a token step (single steps only for now: the trunk's residual of the last
@@ -157,10 +220,16 @@ impl Engine {
             share = high_share(share, t);
         }
         self.draft_small.set(share < DRAFT_VOCAB_MISS);
-        let mut d = self.mtp_draft(&[x], self.tokens.len(), n)?;
         // FLASHQWEN_SPEC_RERUN=1: roll back by snapshot and re-run instead of the verify pass's state slots
         let check = std::env::var("FLASHQWEN_SPEC_CHECK").is_ok_and(|v| v == "1");
         let rollback_by_rerun = check || std::env::var("FLASHQWEN_SPEC_RERUN").is_ok_and(|v| v == "1");
+        // the drafts chained on the GPU and the verify pass queued behind them (draft_chain), when the pass takes all
+        // n drafts (room in the context and in max_new) (FLASHQWEN_SPEC_HOST=1: drafts step by step)
+        let chain_ok = !rollback_by_rerun && self.verify_split_ok() && !std::env::var("FLASHQWEN_SPEC_HOST").is_ok_and(|v| v == "1");
+        let chain_fits = |eng: &Engine, p: usize, emitted: usize| chain_ok && p + n + 1 <= eng.max_ctx && n <= max_new.saturating_sub(emitted);
+        // the verify pass's first part already queued by draft_chain
+        let mut queued = chain_fits(self, self.tokens.len(), out.len());
+        let mut d = if queued { self.draft_chain(&[x], self.tokens.len(), n)? } else { self.mtp_draft(&[x], self.tokens.len(), n)? };
         // FLASHQWEN_SPEC_TIMES=1: wall time of each part of a pass (synchronized), printed at the end
         let timing = std::env::var("FLASHQWEN_SPEC_TIMES").is_ok_and(|v| v == "1");
         let mut tm = [0.0f64; 4];
@@ -190,9 +259,13 @@ impl Engine {
             lap(self, 0)?;
             let (k, after) = match samp {
                 None => {
-                    let g = self.verify_greedy(&chunk)?;
+                    let g = if std::mem::take(&mut queued) { self.verify_tail(&chunk)? } else { self.verify_greedy(&chunk)? };
                     let k = d.iter().zip(&g).take_while(|(a, b)| a == b).count();
                     (k, g[k])
+                }
+                Some(s) if std::mem::take(&mut queued) => {
+                    self.verify_tail_launch(&chunk)?;
+                    self.sample_verified(pos0, &chunk, s)?
                 }
                 Some(s) => self.verify_sampled(&chunk, s)?,
             };
@@ -251,9 +324,14 @@ impl Engine {
             x = after;
             let mut rows = d[..k].to_vec();
             rows.push(x);
-            d = self.mtp_draft(&rows, pos0 + 1, n)?;
-            let h = self.mtp_h.as_ref().unwrap();
-            self.gpu.copy(h.ptr, h.at(k * hb), hb)?;
+            queued = chain_fits(self, self.tokens.len(), out.len());
+            if queued {
+                d = self.draft_chain(&rows, pos0 + 1, n)?;
+            } else {
+                d = self.mtp_draft(&rows, pos0 + 1, n)?;
+                let h = self.mtp_h.as_ref().unwrap();
+                self.gpu.copy(h.ptr, h.at(k * hb), hb)?;
+            }
         }
         if timing {
             let p = self.spec.passes.max(1) as f64;

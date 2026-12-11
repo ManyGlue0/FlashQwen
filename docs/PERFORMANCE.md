@@ -108,7 +108,11 @@ A verify pass of 3 tokens takes about 9.5 ms against 5.85 ms for a single step. 
 - Rollback without a re-run: the verify pass writes the recurrent state (DeltaNet state and convs, the PLE conv,
   the indexer key ring) after each of its first tokens to slots, and a rejected draft copies the slot back (one
   graph of copies, ~0.1 ms).
-- The engram rows of the next pass's tokens are gathered on the CPU while the GPU drafts.
+- The drafts are one graph: the head's rows, then its chained steps, each step's token and position passed on the
+  GPU; the graph writes the next verify pass's tokens itself, and the first part of that pass (up to the engram
+  layer) is queued right behind it. The CPU waits only for the drafts, in host-mapped memory, to gather their
+  engram rows while that part runs. Before, each draft step was a round trip through the CPU, and the GPU idled
+  ~4% of the decode; now ~1.7%.
 - The drafts choose from the first 100,000 vocabulary rows while under 3% of the recent tokens fall outside them
   (English, code: ~0.6 ms less per pass), from all 248K otherwise (Chinese). With 65,536 rows English prose kept
   switching back to the whole vocabulary (191 tok/s on a 1,200-token essay; 203 with 100,000).

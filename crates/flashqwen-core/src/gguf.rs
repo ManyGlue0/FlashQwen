@@ -424,6 +424,13 @@ impl Gguf {
         self.warmer.lock().unwrap().push((stop, h));
     }
 
+    /// Block until the background reads started by `warm` are through (for benchmarks: a cold table skews them).
+    pub fn wait_warm(&self) {
+        for (_, h) in self.warmer.lock().unwrap().drain(..) {
+            let _ = h.join();
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.kv.get(key)
     }

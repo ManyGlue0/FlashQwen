@@ -476,6 +476,26 @@ FQ_EXTERN void fq_put_i32(const int* __restrict__ src, int* __restrict__ dst) {
     if (threadIdx.x == 0) *(volatile int*)dst = src[0];
 }
 
+// dst[0] = src[0] + add (a position for the next pass, from the one in device memory).
+FQ_EXTERN void fq_add_i32(const int* __restrict__ src, int add, int* __restrict__ dst) {
+    if (threadIdx.x == 0) dst[0] = src[0] + add;
+}
+
+// After the drafts of a speculative pass: the verify pass's tokens tok[0..n] = {tok[t - 1], drafts[0..n)} (the head's
+// last row is the next token), and the drafts to host-mapped memory, host[0..n), then host[15] = 1 for the waiting CPU.
+FQ_EXTERN void fq_spec_toks(int* __restrict__ tok, int t, const int* __restrict__ drafts, int n, int* __restrict__ host) {
+    if (threadIdx.x == 0) {
+        tok[0] = tok[t - 1];
+        for (int i = 0; i < n; i++) {
+            const int d = drafts[i];
+            tok[1 + i] = d;
+            ((volatile int*)host)[i] = d;
+        }
+        __threadfence_system();
+        ((volatile int*)host)[15] = 1;
+    }
+}
+
 // ---- sampling ------------------------------------------------------------------------------------------------
 
 // One block of 1024 threads samples the next token from x[0..n) (changed in place), with the rules of the CPU

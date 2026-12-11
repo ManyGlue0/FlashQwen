@@ -199,6 +199,8 @@ struct Scratch {
     done: DevBuf,
     /// host-mapped landing slot of the next token (Engine::read_next)
     next_host: flashqwen_cuda::HostBuf,
+    /// host-mapped landing slot of a speculative pass's drafts: [0..n) then a done flag at [15] (fq_spec_toks)
+    drafts_host: flashqwen_cuda::HostBuf,
     /// gate | up of each routed slot, then of the shared expert ([n_used + 1][2 ff])
     eg: DevBuf,
     ed: DevBuf,
@@ -227,7 +229,7 @@ struct Scratch {
     next: DevBuf,
     /// the sampler's penalized tokens: (token, count) pairs
     pen: DevBuf,
-    /// the MTP head's input rows ([HC][2 D]), draft logits and token
+    /// the MTP head's input rows ([HC][2 D]), draft logits and token (a chain of draft steps: draft i at dnext[i])
     mtp_in: DevBuf,
     dlogits: DevBuf,
     dnext: DevBuf,
@@ -780,6 +782,12 @@ impl Engine {
                 // from the disk (FLASHQWEN_NO_WARM=1 leaves it to the OS cache)
                 if !std::env::var("FLASHQWEN_NO_WARM").is_ok_and(|v| v == "1") {
                     model.warm(&t);
+                    // FLASHQWEN_WAIT_WARM=1: wait for it (benchmarks: rows read from the disk skew the timings)
+                    if std::env::var("FLASHQWEN_WAIT_WARM").is_ok_and(|v| v == "1") {
+                        let t0 = std::time::Instant::now();
+                        model.wait_warm();
+                        eprintln!("engram table read in {:.1} s", t0.elapsed().as_secs_f64());
+                    }
                 }
                 Some(Engram { t, scale })
             }
@@ -853,6 +861,7 @@ impl Engine {
             wts: f32buf(&gpu, eu)?,
             done: gpu.alloc(4)?,
             next_host: gpu.alloc_host(64, true)?,
+            drafts_host: gpu.alloc_host(64, true)?,
             eg: f32buf(&gpu, (eu + 1) * 2 * cfg.n_ff_exp)?,
             ed: f32buf(&gpu, (eu + 1) * d)?,
             e: f32buf(&gpu, d)?,
@@ -875,7 +884,7 @@ impl Engine {
             pen: gpu.alloc(generate::MAX_PENALIZED * 8)?,
             mtp_in: f32buf(&gpu, if mtp.is_some() { 2 * hcd } else { 1 })?,
             dlogits: f32buf(&gpu, if mtp.is_some() { n_vocab } else { 1 })?,
-            dnext: gpu.alloc(4)?,
+            dnext: gpu.alloc(64)?,
         };
         let off = match staging {
             Some(st) => Some(off::Offload::new(&gpu, &cfg, plan.on_cpu.clone(), host_bufs, cpu_layers, st)?),

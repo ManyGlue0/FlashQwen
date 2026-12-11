@@ -105,6 +105,11 @@ impl Model {
         self.shards[s].warm(t)
     }
 
+    /// Block until every shard's background reads are through (Gguf::wait_warm).
+    pub fn wait_warm(&self) {
+        self.shards.iter().for_each(|s| s.wait_warm());
+    }
+
     pub fn release(&self, t: &TensorInfo) {
         let (s, _) = self.index[&t.name];
         self.shards[s].release(t)

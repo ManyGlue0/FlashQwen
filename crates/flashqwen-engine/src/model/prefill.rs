@@ -33,9 +33,9 @@ const ATTN_NS: usize = 8;
 /// Device scratch for a chunk of up to `cap` tokens (row t of each buffer is token t).
 pub(super) struct Batch {
     cap: usize,
-    tok: DevBuf,
+    pub(super) tok: DevBuf,
     /// position of the chunk's first token (the kernels add the token's row), and on the host
-    pos: DevBuf,
+    pub(super) pos: DevBuf,
     pub(crate) pos0: std::cell::Cell<usize>,
     x: DevBuf,
     h: DevBuf,
@@ -119,6 +119,8 @@ pub(super) enum Kind {
     Rerun,
     MtpRows,
     MtpStep,
+    /// the drafts of a speculative pass after the head's rows, chained on the GPU (Engine::draft_chain)
+    Draft,
     /// a rollback's copies (by the tokens kept)
     Keep,
     /// a decode step of parallel streams (par.rs), by rows
@@ -311,7 +313,7 @@ impl Engine {
 
     /// Allocate the chunk scratch for `cap` tokens when the current one is smaller (halving while it does not
     /// fit); returns the chunk size it takes.
-    fn ensure_batch(&mut self, cap: usize) -> Result<usize> {
+    pub(super) fn ensure_batch(&mut self, cap: usize) -> Result<usize> {
         let mut cap = cap;
         let mtp = self.mtp.is_some();
         if self.batch.as_ref().is_none_or(|b| b.cap < cap) {
@@ -404,12 +406,7 @@ impl Engine {
                 self.batch_tail(t, pend, out, keep_h)
             }
             Some(k) => {
-                if !b.graphs.borrow().contains_key(&(k, t)) {
-                    let pend = std::cell::Cell::new(Pend::None);
-                    let head = self.capture_graph(&|| self.batch_head(t).map(|p| pend.set(p)))?;
-                    let tail = self.capture_graph(&|| self.batch_tail(t, pend.get(), out, keep_h))?;
-                    b.graphs.borrow_mut().insert((k, t), (head, Some(tail)));
-                }
+                self.capture_split(k, t, out, keep_h)?;
                 let g = b.graphs.borrow();
                 let (head, tail) = &g[&(k, t)];
                 head.launch()?;
@@ -418,6 +415,74 @@ impl Engine {
                 Ok(())
             }
         }
+    }
+
+    /// The graphs of a short pass of kind `k`, `t` tokens: the part before the engram and the rest (captured on
+    /// first use).
+    fn capture_split(&self, k: Kind, t: usize, out: Out, keep_h: bool) -> Result<()> {
+        let b = self.batch.as_ref().unwrap();
+        if !b.graphs.borrow().contains_key(&(k, t)) {
+            let pend = std::cell::Cell::new(Pend::None);
+            let head = self.capture_graph(&|| self.batch_head(t).map(|p| pend.set(p)))?;
+            let tail = self.capture_graph(&|| self.batch_tail(t, pend.get(), out, keep_h))?;
+            b.graphs.borrow_mut().insert((k, t), (head, Some(tail)));
+        }
+        Ok(())
+    }
+
+    /// Whether a verify pass can be queued in two parts around the CPU's engram rows (verify_head / verify_tail):
+    /// through graphs.
+    pub(super) fn verify_split_ok(&self) -> bool {
+        self.pass_graphs()
+    }
+
+    /// Queue the first part of the greedy verify pass of `t` tokens at pos0 whose tokens are in b.tok already
+    /// (written by the drafts' graph): rollback slots and batch as for verify_greedy.
+    pub(super) fn verify_head(&mut self, pos0: usize, t: usize) -> Result<()> {
+        ensure!(t <= VERIFY_MAX && pos0 + t <= self.max_ctx, "verify pass too long");
+        self.ensure_batch(t)?;
+        self.ensure_slots(t.saturating_sub(1).max(1))?;
+        self.staged = None;
+        if self.batch.as_ref().unwrap().vlogits.is_none() {
+            let buf = f32buf(&self.gpu, VERIFY_MAX * self.cfg.n_vocab)?;
+            self.batch.as_mut().unwrap().vlogits = Some(buf);
+        }
+        let b = self.batch.as_ref().unwrap();
+        self.gpu.write(b.pos.ptr, &(pos0 as i32).to_le_bytes())?;
+        b.pos0.set(pos0);
+        b.short.set(true);
+        b.slotting.set(true);
+        let r = self.capture_split(Kind::Verify, t, Out::Verify, true).and_then(|_| Ok(b.graphs.borrow()[&(Kind::Verify, t)].0.launch()?));
+        b.short.set(false);
+        b.slotting.set(false);
+        r
+    }
+
+    /// The rest of the verify pass after verify_head, once its tokens `toks` are known here (they go to
+    /// self.tokens): the engram rows, then the layers after them. Returns the greedy token after each.
+    pub(super) fn verify_tail(&mut self, toks: &[u32]) -> Result<Vec<u32>> {
+        self.verify_tail_launch(toks)?;
+        let b = self.batch.as_ref().unwrap();
+        Ok(self.gpu.read::<i32>(b.vnext.ptr, toks.len())?.into_iter().map(|v| v as u32).collect())
+    }
+
+    /// verify_tail without waiting for the pass.
+    pub(super) fn verify_tail_launch(&mut self, toks: &[u32]) -> Result<()> {
+        let t = toks.len();
+        let pos0 = self.tokens.len();
+        self.tokens.extend_from_slice(toks);
+        let b = self.batch.as_ref().unwrap();
+        if self.cfg.ple.is_some() && self.split_layer() < self.cfg.n_layer {
+            let te = std::time::Instant::now();
+            let mut e = Vec::with_capacity(t * self.cfg.n_embd);
+            for p in pos0..pos0 + t {
+                e.extend(self.engram_rows(p)?);
+            }
+            self.engram_ms.set(self.engram_ms.get() + te.elapsed().as_secs_f64() * 1e3);
+            self.gpu.write(b.e.ptr, flashqwen_cuda::as_bytes(&e))?;
+        }
+        b.graphs.borrow()[&(Kind::Verify, t)].1.as_ref().unwrap().launch()?;
+        Ok(())
     }
 
     /// The chunk's embedding and layers before the engram's (tokens and position already in b.tok / b.pos).
@@ -493,6 +558,11 @@ impl Engine {
     /// row i (the trunk's for the position before). With `last` the draft after the last row: logits in
     /// sc.dlogits, token in sc.dnext, and that row's head residual in sc.h (for chained draft steps).
     pub(super) fn mtp_b(&self, t: usize, last: bool) -> Result<()> {
+        self.mtp_b_chain(t, last, false)
+    }
+
+    /// mtp_b; with `chain` the draft also goes to sc.tok, the input of a chained draft step.
+    pub(super) fn mtp_b_chain(&self, t: usize, last: bool, chain: bool) -> Result<()> {
         let m = self.mtp.as_ref().expect("the MTP head");
         let b = self.batch.as_ref().unwrap();
         let hin = self.mtp_h.as_ref().unwrap();
@@ -510,7 +580,8 @@ impl Engine {
             self.hc_mix_b(b, &m.hc_head, t, t - 1, 1, pend)?;
             self.mv(&self.draft_out(), b.x.ptr, s.dlogits.ptr)?;
             self.launch("fq_argmax_part", (AMAX_BLOCKS as u32, 1), 256, &[(&s.dlogits).into(), Arg::I32(self.draft_out().n as i32), (&s.amax_v).into(), (&s.amax_i).into()])?;
-            self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.dnext).into(), Arg::Ptr(0), Arg::Ptr(0)])?;
+            let tok = if chain { s.tok.ptr } else { 0 };
+            self.launch("fq_argmax_final", (1, 1), 128, &[(&s.amax_v).into(), (&s.amax_i).into(), Arg::I32(AMAX_BLOCKS as i32), (&s.dnext).into(), Arg::Ptr(tok), Arg::Ptr(0)])?;
             self.gpu.copy(s.h.ptr, b.h.at((t - 1) * hcd * 4), hcd * 4)?;
         }
         self.gpu.set_tag("");
@@ -569,7 +640,6 @@ impl Engine {
     /// taken with its probability under them, the first one not taken is replaced by a draw without it, and after
     /// all of them the next token is drawn. Returns the drafts taken and the token after them.
     pub(super) fn verify_sampled(&mut self, toks: &[u32], s: &super::generate::Sampling) -> Result<(usize, u32)> {
-        use super::generate::MAX_PENALIZED;
         let t = toks.len();
         ensure!(t <= VERIFY_MAX && self.tokens.len() + t <= self.max_ctx, "verify pass too long");
         self.ensure_batch(t)?;
@@ -583,6 +653,13 @@ impl Engine {
         self.batch.as_ref().unwrap().slotting.set(false);
         r?;
         self.enqueue_ms.set(self.enqueue_ms.get() + te.elapsed().as_secs_f64() * 1e3);
+        self.sample_verified(pos0, toks, s)
+    }
+
+    /// The sampling half of verify_sampled, after the verify pass of `toks` at pos0 has been queued.
+    pub(super) fn sample_verified(&mut self, pos0: usize, toks: &[u32], s: &super::generate::Sampling) -> Result<(usize, u32)> {
+        use super::generate::MAX_PENALIZED;
+        let t = toks.len();
         let pld = 2 * MAX_PENALIZED;
         if self.batch.as_ref().unwrap().vsamp.is_none() {
             let buf = self.gpu.alloc((4 * VERIFY_MAX + VERIFY_MAX * pld) * 4)?;
@@ -951,7 +1028,7 @@ impl Engine {
     }
 
     /// Allocate the rollback slots for verify passes of up to ns + 1 tokens.
-    fn ensure_slots(&mut self, ns: usize) -> Result<()> {
+    pub(super) fn ensure_slots(&mut self, ns: usize) -> Result<()> {
         if self.slots.as_ref().is_some_and(|s| s.ns >= ns) {
             return Ok(());
         }

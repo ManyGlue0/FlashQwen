@@ -50,6 +50,9 @@ Environment variables:
 | `FLASHQWEN_CPU_ROWS` | prefill chunks up to this many tokens run offloaded layers on the CPU (default 56) |
 | `FLASHQWEN_CPU_DIAG` | print CPU offload phase times and the RAM's read speed |
 | `FLASHQWEN_NO_WARM` | do not read the engram table into RAM after load |
+| `FLASHQWEN_WAIT_WARM` | wait for that read before running (benchmarks: rows read from the disk skew the first ~2,000 tokens) |
+| `FLASHQWEN_SPEC_TIMES` | print where a speculative pass's time goes (syncs between the parts, so slower overall) |
+| `FLASHQWEN_SPEC_HOST` | run the draft steps one by one from the CPU, as before the chained drafts (A/B) |
 | `FLASHQWEN_FORCE_CC` | run as if the GPU had this compute capability (e.g. `75`) |
 
 ## Validating against llama.cpp
