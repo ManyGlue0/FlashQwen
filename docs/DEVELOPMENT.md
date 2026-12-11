@@ -34,6 +34,7 @@ flashqwen tokenize <model> prompt.txt
 flashqwen codectest <model>                                               # GPU weight decoders vs CPU
 flashqwen selftest                                                        # forward-pass kernels vs CPU
 flashqwen kbench [CASE] | kbench mm [CASE]                                # matvec and batched matmul kernel timings
+flashqwen kbench hc                                                       # hyper-connection mix kernels (A/B: _x variants)
 flashqwen visioncheck mmproj-BF16.gguf <image> [--ref DIR] [--model M]   # image encoder timing, vs llama.cpp
 ```
 

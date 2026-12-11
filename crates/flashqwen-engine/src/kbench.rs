@@ -48,6 +48,9 @@ const ALL_FORMATS: [u32; 19] = [
 ];
 
 pub fn run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
+    if filter == Some("hc") {
+        return hc_run(gpu);
+    }
     if filter == Some("formats") {
         let cases: Vec<Case> = ALL_FORMATS
             .iter()
@@ -255,6 +258,170 @@ pub fn mm_run(gpu: &Gpu, filter: Option<&str>) -> Result<Vec<String>> {
         }
         let name = if fmt == 0 { "F32" } else { "BF16" };
         lines.push(format!("{label:<16} {name:>7} {n:>7} {k:>6} {us:>9.1} {:>8.1}", (n * k * t) as f64 / us / 1e6));
+    }
+    Ok(lines)
+}
+
+/// `flashqwen kbench hc`: the fused hyper-connection mix kernels (kernels/hc.cu) in the model's shapes (4 streams of
+/// 2048, rank 256, down Q8_0R, up Q6_K) on synthetic weights: one layer's two mixes (after the MoE, with its sum
+/// pending, and after the mixer) and each kernel alone. Kernels named with an `_x` suffix (fq_hc_norm_x,
+/// fq_hc_down_x_108, fq_hc_mix2_x_14), when present, are timed in the same rounds for A/B work.
+pub fn hc_run(gpu: &Gpu) -> Result<Vec<String>> {
+    const D: usize = 2048;
+    const HC: usize = 4;
+    const R: usize = 256;
+    const NR: usize = R + HC;
+    const NB: usize = D / 256;
+    const USED: usize = 8;
+    let (down_rb, up_rb) = (codecs::row_bytes(Q8_0, HC * D), codecs::row_bytes(Q6_K, R));
+    let set = down_rb * NR + up_rb * HC * D;
+    let copies = (128usize << 20).div_ceil(set).clamp(1, 64);
+    let mut downs = Vec::new();
+    let mut ups = Vec::new();
+    for i in 0..copies {
+        downs.push(ops::upload_padded(gpu, &lcg_bytes(down_rb * NR, 0x51 + i as u64))?);
+        ups.push(ops::upload_padded(gpu, &lcg_bytes(up_rb * HC * D, 0x7a + i as u64))?);
+    }
+    let f = |n: usize, k: usize| gpu.upload_f32(&(0..n).map(|i| (((i * k) % 1000) as f32 / 500.0 - 1.0) * 0.1).collect::<Vec<_>>());
+    let h = f(HC * D, 7919)?;
+    let y = f(D, 104729)?;
+    let inject = f(HC, 31)?;
+    let nw = gpu.upload_f32(&vec![1.0f32; HC * D])?;
+    let ed = f((USED + 1) * D, 613)?;
+    let wts = gpu.upload_f32(&vec![0.125f32; USED])?;
+    let router = f(257, 17)?;
+    let xq = gpu.alloc(HC * D)?;
+    let xd = gpu.alloc(HC * D / 32 * 4)?;
+    let ssp = gpu.alloc(HC * NB * 4)?;
+    let lo = gpu.alloc(R * 4)?;
+    let inj = gpu.alloc(HC * 4)?;
+    let gate = gpu.alloc(HC * D * 4)?;
+    let x = gpu.alloc(D * 4)?;
+    let tpr = 64usize;
+    use flashqwen_cuda::Arg;
+    let norm = |name: &str, moe: bool| -> Result<()> {
+        let (yp, ep, wp, sp, gp) = if moe { (0, ed.ptr, wts.ptr, ed.at(USED * D * 4), router.at(256 * 4)) } else { (y.ptr, 0, 0, 0, 0) };
+        gpu.launch(
+            name,
+            (HC as u32, NB as u32),
+            256,
+            &[
+                Arg::Ptr(h.ptr),
+                Arg::Ptr(yp),
+                Arg::Ptr(inject.ptr),
+                Arg::Ptr(ep),
+                Arg::Ptr(wp),
+                Arg::Ptr(sp),
+                Arg::Ptr(gp),
+                Arg::I32(USED as i32),
+                Arg::Ptr(nw.ptr),
+                Arg::Ptr(xq.ptr),
+                Arg::Ptr(xd.ptr),
+                Arg::Ptr(ssp.ptr),
+                Arg::I32(D as i32),
+            ],
+        )
+    };
+    let down = |name: &str, w: u64| -> Result<()> {
+        gpu.launch(
+            name,
+            ((NR * tpr).div_ceil(256) as u32, 1),
+            256,
+            &[
+                Arg::Ptr(xq.ptr),
+                Arg::Ptr(xd.ptr),
+                Arg::Ptr(w),
+                Arg::I32(NR as i32),
+                Arg::I32(D as i32),
+                Arg::I32(R as i32),
+                Arg::I32(HC as i32),
+                Arg::Ptr(lo.ptr),
+                Arg::Ptr(inj.ptr),
+                Arg::I32(tpr as i32),
+                Arg::Ptr(ssp.ptr),
+                Arg::I32(NB as i32),
+                Arg::F32(1e-6),
+            ],
+        )
+    };
+    let mix2 = |name: &str, w: u64| -> Result<()> {
+        gpu.launch(
+            name,
+            ((D / (32 / HC)) as u32, 1),
+            256,
+            &[
+                Arg::Ptr(lo.ptr),
+                Arg::Ptr(w),
+                Arg::Ptr(h.ptr),
+                Arg::Ptr(nw.ptr),
+                Arg::Ptr(ssp.ptr),
+                Arg::I32(NB as i32),
+                Arg::F32(1e-6),
+                Arg::Ptr(gate.ptr),
+                Arg::Ptr(x.ptr),
+                Arg::I32(HC as i32),
+                Arg::I32(D as i32),
+            ],
+        )
+    };
+    let has = |n: &str| gpu.func(n).is_ok();
+    // (label, norm, down, mix2)
+    let mut variants = vec![("base", "fq_hc_norm", "fq_hc_down_108", "fq_hc_mix2_14")];
+    if has("fq_hc_norm_x") || has("fq_hc_down_x_108") || has("fq_hc_mix2_x_14") {
+        variants.push((
+            "x",
+            if has("fq_hc_norm_x") { "fq_hc_norm_x" } else { "fq_hc_norm" },
+            if has("fq_hc_down_x_108") { "fq_hc_down_x_108" } else { "fq_hc_down_108" },
+            if has("fq_hc_mix2_x_14") { "fq_hc_mix2_x_14" } else { "fq_hc_mix2_14" },
+        ));
+    }
+    let reps = copies * 32usize.div_ceil(copies);
+    // what each graph runs per rep: 0 the layer's two mixes, 1 norm, 2 down, 3 mix2
+    let graph = |v: &(&str, &str, &str, &str), part: usize| -> Result<flashqwen_cuda::cudarc::driver::CudaGraph> {
+        gpu.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let mut r = Ok(());
+        for i in 0..reps {
+            let (wd, wu) = (downs[i % copies].ptr, ups[i % copies].ptr);
+            r = r.and_then(|_| match part {
+                0 => {
+                    norm(v.1, true)?;
+                    down(v.2, wd)?;
+                    mix2(v.3, wu)?;
+                    norm(v.1, false)?;
+                    down(v.2, downs[(i + 1) % copies].ptr)?;
+                    mix2(v.3, ups[(i + 1) % copies].ptr)
+                }
+                1 => norm(v.1, i % 2 == 0),
+                2 => down(v.2, wd),
+                _ => mix2(v.3, wu),
+            });
+        }
+        let g = gpu.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        r?;
+        Ok(g?.context("empty graph")?)
+    };
+    let mut graphs = Vec::new();
+    for v in &variants {
+        graphs.push((0..4).map(|p| graph(v, p)).collect::<Result<Vec<_>>>()?);
+    }
+    let mut best = vec![[f64::MAX; 4]; variants.len()];
+    for _round in 0..9 {
+        for (vi, gs) in graphs.iter().enumerate() {
+            for (p, g) in gs.iter().enumerate() {
+                g.launch()?;
+                let e0 = gpu.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                g.launch()?;
+                g.launch()?;
+                let e1 = gpu.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                let per = if p == 0 { 2 * reps } else { reps };
+                best[vi][p] = best[vi][p].min(e0.elapsed_ms(&e1)? as f64 * 1e3 / (2 * per) as f64);
+            }
+        }
+    }
+    let ideal = (down_rb * NR + up_rb * HC * D) as f64 / 885e9 * 1e6;
+    let mut lines = vec![format!("{:<6} {:>10} {:>8} {:>8} {:>8}   (us; one mix at 885 GB/s: {ideal:.2})", "", "mix", "norm", "down", "mix2")];
+    for (v, b) in variants.iter().zip(&best) {
+        lines.push(format!("{:<6} {:>10.2} {:>8.2} {:>8.2} {:>8.2}", v.0, b[0], b[1], b[2], b[3]));
     }
     Ok(lines)
 }

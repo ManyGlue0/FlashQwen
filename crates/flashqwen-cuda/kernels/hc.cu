@@ -73,18 +73,18 @@ template <int FM, int TPR>
 __device__ __forceinline__ void hc_down(const int8_t* __restrict__ xq, const float* __restrict__ xd, const uint8_t* __restrict__ W, int NR, int D, int R,
                                         int HC, float* __restrict__ lo, float* __restrict__ inject, const float* __restrict__ ssp, int NB, float eps) {
     __shared__ float inv[8];
-    if (threadIdx.x < HC) inv[threadIdx.x] = hc_inv(ssp, threadIdx.x, NB, D, eps);
-    __syncthreads();
     const int tr = threadIdx.x % TPR, row = blockIdx.x * (256 / TPR) + threadIdx.x / TPR, gps = D / 32;
+    const bool fast = row < NR && gps == TPR && HC <= 4;
     float acc = 0.0f;
-    if (row < NR && gps == TPR && HC <= 4) {
-        // one group per stream and thread (the usual shape): every stream's weights and activations loaded at
-        // once, then the dots (a loop over the streams waits for one round trip to memory per stream)
+    // one group per stream and thread (the usual shape): every stream's weights and activations loaded at once,
+    // before the norm's 1 / rms is read and shared, then the dots (a loop over the streams waits for one round
+    // trip to memory per stream)
+    cdc::G32 q[4];
+    int4 u[4], b[4];
+    float sc[4];
+    if (fast) {
         const uint8_t* r = W + (size_t)row * cdc::row_bytes(FM, HC * D);
         const cdc::Tabs T = cdc::global_tabs(FM);
-        cdc::G32 q[4];
-        int4 u[4], b[4];
-        float sc[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             if (s < HC) {
@@ -95,6 +95,10 @@ __device__ __forceinline__ void hc_down(const int8_t* __restrict__ xq, const flo
                 sc[s] = xd[g];
             }
         }
+    }
+    if (threadIdx.x < HC) inv[threadIdx.x] = hc_inv(ssp, threadIdx.x, NB, D, eps);
+    __syncthreads();
+    if (fast) {
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             if (s < HC) {
