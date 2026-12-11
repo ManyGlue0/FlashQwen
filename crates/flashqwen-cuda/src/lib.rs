@@ -75,9 +75,9 @@ pub struct Gpu {
     prof: std::sync::Mutex<Option<Vec<(String, CudaEvent, CudaEvent)>>>,
     /// Section name prefixed to kernel names in the profile.
     tag: std::sync::Mutex<&'static str>,
-    /// Pinned landing buffer for small reads (READ_PINNED bytes, allocated on first use): a copy into pageable
-    /// memory waits for the host to stage it (~30 us of an idle GPU after a decode step), one into pinned memory runs
-    /// right behind the kernels.
+    /// Host-mapped pinned landing buffer for small reads (READ_PINNED bytes, allocated on first use): fq_copy
+    /// writes into it right behind the kernels (a copy into pageable memory waits for the host to stage it, ~30 us
+    /// of an idle GPU after a decode step, and a copy-engine copy starts late on Windows).
     readback: std::sync::Mutex<Option<HostBuf>>,
 }
 
@@ -257,11 +257,17 @@ impl Gpu {
         if bytes <= READ_PINNED {
             let mut rb = self.readback.lock().unwrap();
             if rb.is_none() {
-                *rb = Some(self.alloc_host(READ_PINNED, false)?);
+                *rb = Some(self.alloc_host(READ_PINNED, true)?);
             }
             let h = rb.as_ref().unwrap();
-            unsafe {
-                cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.ptr as *mut std::ffi::c_void, src, bytes, self.stream.cu_stream()).result()?;
+            // a kernel writes the bytes into the host-mapped buffer: no copy-engine transfer to wait for
+            if std::env::var_os("FLASHQWEN_DTOH_ENGINE").is_none() {
+                let blocks = bytes.div_ceil(16 * 256).clamp(1, 64) as u32;
+                self.launch("fq_copy", (blocks, 1), 256, &[Arg::Ptr(src), Arg::Ptr(h.dev), Arg::I64(bytes as i64)])?;
+            } else {
+                unsafe {
+                    cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.ptr as *mut std::ffi::c_void, src, bytes, self.stream.cu_stream()).result()?;
+                }
             }
             self.stream.synchronize()?;
             unsafe { std::ptr::copy_nonoverlapping(h.ptr, out.as_mut_ptr() as *mut u8, bytes) };

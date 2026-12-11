@@ -373,6 +373,19 @@ fn sum_parts(gpu: &Gpu, s: usize, parts: u64, y: u64, ldy: usize, n: usize, t: u
 #[allow(clippy::too_many_arguments)]
 pub fn mm_f(gpu: &Gpu, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, t: usize, ws: Option<&DevBuf>) -> Result<()> {
     ensure!(w.k % 16 == 0, "batched float matmul: K = {} is not a multiple of 16", w.k);
+    // a few rows (a verify pass, draft rows): warps per weight row with every row's accumulator (fq_mv_ft)
+    if t <= 8 && (w.fmt == 0 || w.fmt == 30) && ldx % 4 == 0 && x % 16 == 0 && w.ptr % 16 == 0 && std::env::var_os("FLASHQWEN_NO_MVFT").is_none() {
+        // enough warps to keep the GPU's memory busy: up to 8 per row while that leaves fewer than ~16 per SM
+        let mut wpr = 1;
+        while wpr < 8 && w.k % (128 * wpr * 2) == 0 && w.n * wpr < 16 * 8 * gpu.info.sm_count as usize {
+            wpr *= 2;
+        }
+        if w.k % (128 * wpr) == 0 {
+            let grid = (w.n.div_ceil(8 / wpr) as u32, 1);
+            let args = [Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::I32(w.n as i32), Arg::I32(w.k as i32), Arg::Ptr(x), Arg::I32(ldx as i32), Arg::Ptr(y), Arg::I32(ldy as i32), Arg::I32(t as i32), Arg::I32(wpr as i32)];
+            return gpu.launch("fq_mv_ft", grid, 256, &args);
+        }
+    }
     // the BF16 tensor-core kernel (sm_80 on; F32 / BF16, 16-byte aligned rows of a multiple of 32 values)
     let tc = gpu.info.compute_capability.0 >= 8
         && (w.fmt == 0 || w.fmt == 30)

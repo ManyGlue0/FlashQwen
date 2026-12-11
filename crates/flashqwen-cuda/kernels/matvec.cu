@@ -226,6 +226,65 @@ FQ_EXTERN void __launch_bounds__(256) fq_mv_f_multi(int fmt, const float* __rest
     if (lane == 0) y[row] = acc;
 }
 
+// y[t][n] = W[n] . x[t] for a float W (F32 / BF16) and T <= 8 token rows of f32 x (rows ldx apart; y rows ldy
+// apart): WPR warps per weight row, each a WPR-th of K (a multiple of 128 WPR), 8 / WPR rows per block. The
+// weights are read once for all the rows (a short pass: speculative verify, draft rows), where the tensor-core
+// tile of fq_mm_fm would be mostly empty.
+template <int FM, int WPR>
+__device__ __forceinline__ void mv_ft(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
+                                      int T) {
+    constexpr int ES = FM == 0 ? 4 : 2, RPB = 8 / WPR;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blockIdx.x * RPB + w / WPR, pw = w % WPR, kp = K / WPR;
+    float acc[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    if (row < N) {
+        const uint8_t* r = W + ((size_t)row * K + (size_t)pw * kp) * ES;
+        const float* xr = x + pw * kp;
+#pragma unroll 4
+        for (int i = 4 * lane; i < kp; i += 128) {
+            float a, b, c, d;
+            if (FM == 0) {
+                const float4 v = *reinterpret_cast<const float4*>(r + 4 * (size_t)i);
+                a = v.x; b = v.y; c = v.z; d = v.w;
+            } else {
+                const uint2 v = *reinterpret_cast<const uint2*>(r + 2 * (size_t)i);
+                a = bf2f(v.x & 0xffff); b = bf2f(v.x >> 16); c = bf2f(v.y & 0xffff); d = bf2f(v.y >> 16);
+            }
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < T) {
+                    const float4 xv = *reinterpret_cast<const float4*>(xr + (size_t)t * ldx + i);
+                    acc[t] = fmaf(a, xv.x, fmaf(b, xv.y, fmaf(c, xv.z, fmaf(d, xv.w, acc[t]))));
+                }
+            }
+        }
+    }
+    __shared__ float part[8][8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) part[w][t] = v;
+    }
+    __syncthreads();
+    if (pw == 0 && lane < T && row < N) {
+        float v = 0.0f;
+        for (int k = 0; k < WPR; ++k) v += part[w + k][lane];
+        y[(size_t)lane * ldy + row] = v;
+    }
+}
+
+// fq_mv_ft: grid ceil(N / (8 / wpr)), 256 threads; fmt 0 (F32) or 30 (BF16), wpr 1, 2, 4 or 8.
+FQ_EXTERN void __launch_bounds__(256) fq_mv_ft(const uint8_t* __restrict__ W, int fmt, int N, int K, const float* __restrict__ x, int ldx,
+                                               float* __restrict__ y, int ldy, int T, int wpr) {
+#define FQ_MV_FT_CASE(P)                                                        if (wpr == P) {                                                                 if (fmt == 0) mv_ft<0, P>(W, N, K, x, ldx, y, ldy, T);                      else mv_ft<30, P>(W, N, K, x, ldx, y, ldy, T);                              return;                                                                 }
+    FQ_MV_FT_CASE(1)
+    FQ_MV_FT_CASE(2)
+    FQ_MV_FT_CASE(4)
+    FQ_MV_FT_CASE(8)
+#undef FQ_MV_FT_CASE
+}
+
 // fq_mv_q_ex2_F_S: fq_mv_q_ex_F over n_used routed slots plus the shared expert as slot n_used (grid y n_used + 1),
 // whose weights ws [N][K] are in format S: one launch for both, the small shared matvec beside the routed ones.
 #define FQ_MVQ_EX2(FM, FS)                                                                                             FQ_EXTERN void __launch_bounds__(256)                                                                                  fq_mv_q_ex2_##FM##_##FS(const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,                                                    const int* __restrict__ ids, const int8_t* __restrict__ xq,                                                        const float* __restrict__ xd, int x_stride, float* __restrict__ y, int y_stride,                                   int N, int K, int tpr) {                                                                   const int s = blockIdx.y;                                                                                          xq += (size_t)s * x_stride;                                                                                        xd += (size_t)s * x_stride / 32;                                                                                   y += (size_t)s * y_stride;                                                                                         if (s == gridDim.y - 1) mvq_tpr<FS>(ws, xq, xd, y, N, K, 0, 0, tpr);                                               else mvq_tpr<FM>(w, xq, xd, y, N, K, 0, (size_t)ids[s] * N, tpr);                                              }
