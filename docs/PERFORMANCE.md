@@ -163,7 +163,7 @@ DDR4-3200; the desktop and other apps held 2.1 GB of VRAM, which the cap counts 
 | 14 GB | 23 | 22 | 2,250 tok/s | 48 tok/s |
 
 Offloading is the last resort of `--offload auto`. When the model and the requested context are a little too big,
-the load first halves the prefill chunk (512 tokens: 368 MiB less scratch, ~8% slower prefill), then drops the MTP
+the load first halves the prefill chunk (512 tokens: 250 MiB less scratch, ~8% slower prefill), then drops the MTP
 head (0.6 GB, speculative decoding off), then both, and offloads only if none of these fits. On the 3090 with the
 desktop holding 2 GB, `--ctx 200000` with the q6 cache was 175 MiB short: it used to put 2 layers in RAM (134 tok/s)
 and now runs entirely on the GPU with 512-token chunks (167 tok/s).
@@ -233,13 +233,19 @@ have a fixed-size state and no cache. `--kv K` or `--kv K:V` sets the format of 
 | q6 | 6-bit (4 + 2 bit planes) + 8 f16 scales | 9,152 | 262,144 |
 | q4 | 4-bit, ggml q4_0-style scales + 8 f16 scales | 6,336 | 339,968 |
 
-The bytes per position count K and V only. `--ctx auto` also budgets the indexer's pooled keys and block scores
-(about 2.4 KB per position) and leaves 1.25 GiB for the scratch (1.375 GiB with `--mmproj`). It picks the longest
-multiple of 4,096 that fits in the VRAM free after the weights, so the figures depend on what else uses the GPU
-(here the desktop took 0.96 GB; `--draft-n 0`, so without the MTP head). The reserve has to hold the peak: a full
-1,024-token prefill chunk takes 736 MiB of scratch, and on Windows an allocation past the VRAM does not fail but
-pages memory out to the host. With a 1 GiB reserve a long prompt pushed 64 MiB out and decoding slowed by a fifth
-afterwards (133 against 154 tok/s).
+The bytes per position count K and V only. `--ctx auto` also budgets the indexer's pooled keys and the block scores
+of a decode step and of a 128-row slice of a prompt chunk (about 1.4 KB per position) and leaves 976 MiB for the
+scratch (1.1 GiB with `--mmproj`). It picks the longest multiple of 4,096 that fits in the VRAM free after the
+weights, so the figures depend on what else uses the GPU. The reserve has to hold the peak: a full 1,024-token
+prefill chunk takes 503 MiB of scratch with the MTP head (448 without), and on Windows an allocation past the VRAM
+does not fail but pages memory out to the host. With a reserve 256 MiB short of today's a long prompt pushed 64 MiB
+out and decoding slowed by a fifth afterwards (133 against 154 tok/s); today's leaves about 230 MiB after a prompt
+that fills the context.
+
+Three things keep the context's share of the VRAM large. The token embeddings (333 MiB on `UD-IQ4_XS`) stay in
+system RAM: the GPU reads one row per token over PCIe. A prompt chunk scores the indexer blocks 128 rows at a time
+(all 1,024 at once took 1 KB per position, 256 MiB at 256K). And the chunk's DeltaNet, attention and engram buffers,
+never live at once, share one region (304 MiB less). All three give bit-identical outputs (`bitcheck`).
 
 ### Quality
 

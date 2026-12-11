@@ -102,6 +102,8 @@ pub(super) struct Batch {
     pub(crate) par: std::cell::Cell<bool>,
     /// the CUDA graphs of the short passes by (kind, tokens): the part before the engram and the rest
     pub(super) graphs: std::cell::RefCell<std::collections::HashMap<(Kind, usize), (CudaGraph, Option<CudaGraph>)>>,
+    /// the region the mixers' and the engram's buffers share (views above)
+    _mix: DevBuf,
 }
 
 /// The recurrent state after each of the first `ns` tokens of a verify pass, so a speculative rollback is a copy:
@@ -143,6 +145,23 @@ impl Batch {
         let ld_cells = c.idx_top_k + c.idx_block;
         // tiles of the narrowest width (the most of them)
         let max_tiles = (cap * eu).div_ceil(8) + c.n_expert.min(cap * eu);
+        // Buffers that are never live at once share one region: a layer's DeltaNet mixer, its attention mixer
+        // (with the cell selection) and the engram; each lasts one call of layer_b's (deltanet_b, attention_b,
+        // ple_b), and what passes between them is in x, y, h and the pending combine. Sizes in 4-byte values per row.
+        let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
+        let groups: [&[usize]; 3] = [
+            &[qkvz_n, 2 * c.ssm_v_heads, c.ssm_conv_dim(), c.ssm_value_dim()],
+            &[2 * nh * hd, nkv * hd, nkv * hd, nh * hd, nh * hd, nh * ATTN_NS * hd, nh * ATTN_NS * 2, c.idx_n_head * c.idx_head_dim, c.idx_head_dim, ld_cells, 1],
+            &[hcd, hcd, hcd, c.hc, d, hcd, hcd, hcd],
+        ];
+        let layout = |sizes: &[usize]| -> (Vec<(usize, usize)>, usize) {
+            let mut off = 0;
+            let v = sizes.iter().map(|&n| { let r = (off, cap * n * 4); off += (cap * n * 4).next_multiple_of(256); r }).collect();
+            (v, off)
+        };
+        let lays: Vec<_> = groups.iter().map(|g| layout(g)).collect();
+        let mix = gpu.alloc(lays.iter().map(|l| l.1).max().unwrap())?;
+        let v = |g: usize, i: usize| { let (o, n) = lays[g].0[i]; mix.view(o, n) };
         Ok(Self {
             cap,
             tok: gpu.alloc(cap * 4)?,
@@ -156,25 +175,25 @@ impl Batch {
             gate: b(hcd)?,
             y: b(d)?,
             q8: Q8::new(gpu, cap * hcd.max((eu + 1) * ff).max(c.n_head * c.head_dim).max(c.ssm_value_dim()).max(if mtp { 2 * hcd } else { 0 }))?,
-            qkvz: b(qkvz_n)?,
-            ba: b(2 * c.ssm_v_heads)?,
-            conv: b(c.ssm_conv_dim())?,
-            dno: b(c.ssm_value_dim())?,
-            qg: b(2 * c.n_head * c.head_dim)?,
-            kin: b(c.n_head_kv * c.head_dim)?,
-            vin: b(c.n_head_kv * c.head_dim)?,
-            qrot: b(c.n_head * c.head_dim)?,
-            att: b(c.n_head * c.head_dim)?,
-            part: b(c.n_head * ATTN_NS * c.head_dim)?,
-            ml: b(c.n_head * ATTN_NS * 2)?,
-            qi: b(c.idx_n_head * c.idx_head_dim)?,
-            kr: b(c.idx_head_dim)?,
+            qkvz: v(0, 0),
+            ba: v(0, 1),
+            conv: v(0, 2),
+            dno: v(0, 3),
+            qg: v(1, 0),
+            kin: v(1, 1),
+            vin: v(1, 2),
+            qrot: v(1, 3),
+            att: v(1, 4),
+            part: v(1, 5),
+            ml: v(1, 6),
+            qi: v(1, 7),
+            kr: v(1, 8),
             // the block scores of SCORE_ROWS rows (parallel streams and short passes take at most VERIFY_MAX)
             iscore: f32buf(gpu, cap.min(SCORE_ROWS) * ld_score)?,
             ld_score,
-            cells: gpu.alloc(cap * ld_cells * 4)?,
+            cells: v(1, 9),
             ld_cells,
-            n_cells: gpu.alloc(cap * 4)?,
+            n_cells: v(1, 10),
             router: b(c.n_expert + 1)?,
             ids: gpu.alloc(cap * eu * 4)?,
             wts: b(eu)?,
@@ -184,14 +203,14 @@ impl Batch {
             eg: b((eu + 1) * 2 * ff)?,
             ed: b((eu + 1) * d)?,
             e: b(d)?,
-            key: b(hcd)?,
-            keyn: b(hcd)?,
-            qn: b(hcd)?,
-            pgate: b(c.hc)?,
-            val: b(d)?,
-            gv: b(hcd)?,
-            u: b(hcd)?,
-            pconv: b(hcd)?,
+            key: v(2, 0),
+            keyn: v(2, 1),
+            qn: v(2, 2),
+            pgate: v(2, 3),
+            val: v(2, 4),
+            gv: v(2, 5),
+            u: v(2, 6),
+            pconv: v(2, 7),
             ws: b(hcd)?,
             logits: None,
             xin: if mtp { b(2 * hcd)? } else { f32buf(gpu, 1)? },
@@ -202,6 +221,7 @@ impl Batch {
             slotting: std::cell::Cell::new(false),
             par: std::cell::Cell::new(false),
             graphs: Default::default(),
+            _mix: mix,
         })
     }
 }

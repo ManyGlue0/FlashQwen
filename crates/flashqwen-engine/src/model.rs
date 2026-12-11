@@ -529,13 +529,14 @@ pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
     kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch().min(prefill::SCORE_ROWS))) / cfg.idx_block
 }
 
-/// VRAM left free for everything that does not grow with the context: the decode and prefill scratch (736 MiB for
-/// a full 1024-token chunk), the CUDA graphs, the prompt cache snapshot and the allocator's slack. On Windows an
-/// allocation past the VRAM does not fail: it pages memory out to the host and decoding slows by a fifth, so this
-/// must hold the peak (1.25 GiB with 1024-token chunks; 1 GiB was 64 MiB short after a long prompt).
+/// VRAM left free for everything that does not grow with the context: the decode and prefill scratch (503 MiB for
+/// a full 1024-token chunk with the MTP head, 448 without), the CUDA graphs, the prompt cache snapshot and the
+/// allocator's slack. On Windows an allocation past the VRAM does not fail: it pages memory out to the host and
+/// decoding slows by a fifth, so this must hold the peak: about 230 MiB were left after a long prompt (256 MiB less
+/// was 64 MiB short).
 fn ctx_reserve() -> usize {
-    const CHUNK_SCRATCH_PER_TOKEN: usize = 736 << 10;
-    (5 << 28) - 1024 * CHUNK_SCRATCH_PER_TOKEN + Engine::ubatch().max(64) * CHUNK_SCRATCH_PER_TOKEN
+    const CHUNK_SCRATCH_PER_TOKEN: usize = 504 << 10;
+    (472 << 20) + Engine::ubatch().max(64) * CHUNK_SCRATCH_PER_TOKEN
 }
 /// More with the image encoder: its output rows stay through the prefill, beside the chunk scratch.
 const AUTO_CTX_RESERVE_VISION: usize = 128 << 20;
