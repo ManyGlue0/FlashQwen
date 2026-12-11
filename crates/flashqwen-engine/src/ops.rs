@@ -64,6 +64,18 @@ pub fn upload_matrix(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<(DevB
     Ok((buf, m))
 }
 
+/// A matrix in mapped (pinned) system RAM that kernels read over PCIe: for a table read a few rows per token.
+pub fn host_matrix(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<(flashqwen_cuda::HostBuf, Mat)> {
+    let n = data.len() / codecs::row_bytes(fmt, k);
+    let (f, bytes) = repack(fmt, k, data);
+    let hb = gpu.alloc_host(bytes.len() + PAD, true)?;
+    ensure!(hb.dev != 0, "mapped system RAM has no device address");
+    // SAFETY: hb holds bytes.len() + PAD bytes and does not overlap the source
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), hb.ptr, bytes.len()) };
+    let m = Mat { ptr: hb.dev, fmt: f, n, k };
+    Ok((hb, m))
+}
+
 /// Upload a whole tensor; the returned matrix has `dims[0]` columns and the product of the other dims as rows.
 pub fn upload_tensor(gpu: &Gpu, model: &Model, t: &TensorInfo) -> Result<(DevBuf, Mat)> {
     let fmt = t.ty.id();

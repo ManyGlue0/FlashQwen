@@ -258,6 +258,8 @@ pub struct Engine {
     pub cfg: Config,
     pub model: Model,
     _weights: Vec<DevBuf>,
+    /// the token embeddings in mapped system RAM (`embd` points into it)
+    _embd_host: flashqwen_cuda::HostBuf,
     embd: Mat,
     output: Mat,
     hc_out: Hc,
@@ -373,6 +375,16 @@ impl Loader<'_> {
         self.bufs.push(buf);
         self.model.release(&t);
         Ok(m)
+    }
+
+    /// A table read a few rows per token (the token embeddings), kept in mapped system RAM instead of VRAM.
+    fn host_mat(&mut self, name: &str) -> Result<(flashqwen_cuda::HostBuf, Mat)> {
+        let t = self.model.require(name)?.clone();
+        let fmt = t.ty.id();
+        ensure!(codecs::supported(fmt) || codecs::is_float(fmt), "{name}: format {} has no GPU decoder", t.ty.name());
+        let r = ops::host_matrix(self.gpu, fmt, t.dims[0] as usize, self.model.data(&t))?;
+        self.model.release(&t);
+        Ok(r)
     }
 
     /// A vector (norm weights, biases, conv kernels) as f32, whatever its stored type.
@@ -643,10 +655,11 @@ impl Engine {
         let make = || -> Result<crate::offload::Plan> {
             let mtp = format!("blk.{}.", cfg.n_layer);
             let exps = |name: &str| name.starts_with("blk.") && name.contains("_exps.") && !name.starts_with(&mtp);
-            // every tensor the GPU holds but the experts: not the engram table (RAM) nor the MTP head unless drafting
+            // every tensor the GPU holds but the experts: not the engram table and token embeddings (RAM) nor the MTP
+            // head unless drafting
             let other_w: usize = model
                 .tensors()
-                .filter(|t| !exps(&t.name) && !t.name.starts_with("per_layer_token_embd") && (draft_n() > 0 || !t.name.starts_with(&mtp)))
+                .filter(|t| !exps(&t.name) && !t.name.starts_with("per_layer_token_embd") && t.name != "token_embd.weight" && (draft_n() > 0 || !t.name.starts_with(&mtp)))
                 .map(|t| t.n_bytes + ops::PAD)
                 .sum();
             let ctx = if max_ctx > 0 { max_ctx } else { MIN_AUTO_CTX.min(cfg.context_length) * n };
@@ -731,7 +744,8 @@ impl Engine {
         let (mut host_bufs, mut cpu_layers): (Vec<Option<flashqwen_cuda::HostBuf>>, Vec<Option<crate::cpu_moe::CpuLayer>>) = (Vec::new(), Vec::new());
         let mut host_bytes = 0usize;
 
-        let embd = ld.mat("token_embd.weight")?;
+        // one row per token: read over PCIe from system RAM, the VRAM goes to the context
+        let (embd_host, embd) = ld.host_mat("token_embd.weight")?;
         let output = ld.mat("output.weight")?;
         let hc_out = ld.hc("output_hc", &cfg, false)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -911,7 +925,7 @@ impl Engine {
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true, off })
+        Ok(Self { gpu, cfg, model, _weights: weights, _embd_host: embd_host, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true, off })
     }
 
     /// Forget the sequence: zero every recurrent state.
