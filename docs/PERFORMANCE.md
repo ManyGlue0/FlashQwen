@@ -31,6 +31,29 @@ Through `serve` without drafts (`--draft-n 0`), sampled decoding (temperature, t
 candidates, the draw), and only the token comes back. Sampling on the CPU from the logits read back
 (`FLASHQWEN_CPU_SAMPLING=1`, and always with structured output) gives 125 to 131 tok/s.
 
+### The decode step
+
+A token step is ~750 kernels on IQ4_XS. Measured with Nsight Systems, the GPU is busy ~93% of the step; the step
+reads ~2.7 GB (2.8 ms at the 3090's bandwidth) in ~5.2 ms of kernels, because a small kernel costs ~1.5-2 us beyond
+its data whatever it does (launch, ramp-up, its chain of dependent loads). What helped (December 2026, IQ4_XS /
+IQ1_S decode without drafts 172 -> 181 / 183 -> 213 tok/s, with drafts on prose 198 -> 218 / 234 -> 311):
+
+- fewer launches where matrices share an input: attention q, k, v (one launch), the indexer's two projections, the
+  DeltaNet beta / alpha rows inside the input projection's launch, the shared expert inside the routed experts'
+  launch (all IQ formats, and on verify passes);
+- loads that do not depend on the dot product issued before it (the DeltaNet conv's weights and history: 28.8 ->
+  24.8 us per layer);
+- between steps, the next token written by a kernel into host-mapped memory and read after a spinning sync,
+  instead of a copy-engine transfer, which on Windows starts tens of microseconds late (137 -> ~60 us of idle GPU
+  per step; the rest is the graph launch);
+- short passes (verify, drafts): float projections with warps per weight row instead of a mostly empty tensor-core
+  tile, and the drafts' vocabulary at 100,000 rows.
+
+What did not: more blocks or threads per row for the hyper-connection kernels, prefetching the next kernel's weights
+into L2 (the kernels are not waiting on DRAM: from L2 they take as long), one kernel for the whole mix with grid
+barriers (slower: it chains every part's latencies), a block-wide top-k for the router, copy kernels for the
+verify loop's device copies (its idle time is host round trips, not the copies).
+
 ## Quants
 
 Every Unsloth quant from `UD-IQ1_S` to `UD-Q6_K_XL` decodes with the same kernels: each weight format has its own
