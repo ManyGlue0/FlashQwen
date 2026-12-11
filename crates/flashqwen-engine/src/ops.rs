@@ -154,7 +154,7 @@ pub fn matvec_ex(gpu: &Gpu, w: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize
 /// (fq_mv_q_ex2); None when no kernel is built for the pair of formats.
 #[allow(clippy::too_many_arguments)]
 pub fn matvec_ex2(gpu: &Gpu, w: &Mat, ws: &Mat, n: usize, ids: u64, q: &Q8, x_stride: usize, y: u64, y_stride: usize, slots: usize) -> Result<Option<()>> {
-    if !([12, 13, 14, 23].contains(&w.fmt) && [8, 14, codecs::Q8_0R].contains(&ws.fmt)) || ws.n != n || ws.k != w.k || f32_act() {
+    if !([12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29].contains(&w.fmt) && [8, 13, 14, codecs::Q8_0R].contains(&ws.fmt)) || ws.n != n || ws.k != w.k || f32_act() {
         return Ok(None);
     }
     let t = tpr(gpu, n, w.k, slots + 1);
