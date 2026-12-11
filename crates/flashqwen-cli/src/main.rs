@@ -17,6 +17,7 @@ const ENGINE_FLAGS: &[(&str, &str)] = &[
     ("--v", "FLASHQWEN_KV_V"),
     ("--offload", "FLASHQWEN_OFFLOAD"),
     ("--draft-n", "FLASHQWEN_DRAFT_N"),
+    ("--draft-window", "FLASHQWEN_DRAFT_WINDOW"),
     ("--parallel", "FLASHQWEN_PARALLEL"),
 ];
 
@@ -128,6 +129,10 @@ fn main() -> Result<()> {
                     ensure!(ok, "--offload: expected auto, off, all or a number of layers, got `{v}`");
                 }
                 "FLASHQWEN_DRAFT_N" => ensure!(matches!(v.parse::<usize>(), Ok(0..=4)), "--draft-n: expected 0 to 4, got `{v}`"),
+                "FLASHQWEN_DRAFT_WINDOW" => ensure!(
+                    v.parse::<usize>().is_ok_and(|n| n >= 16384 && n % 4096 == 0),
+                    "--draft-window: expected a number of tokens, a multiple of 4096 from 16384 on, got `{v}`"
+                ),
                 "FLASHQWEN_PARALLEL" => ensure!(matches!(v.parse::<usize>(), Ok(1..=8)), "--parallel: expected 1 to 8 streams, got `{v}`"),
                 _ => {}
             }

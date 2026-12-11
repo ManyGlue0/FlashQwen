@@ -1185,8 +1185,9 @@ impl Engine {
         let pos = Arg::Ptr(b.pos.ptr);
         let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
         // pool the indexer key blocks the chunk completes, then keep its last keys in the ring
+        let wrap = Arg::I32(self.wrap(l));
         let a = [(&b.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(t as i32), Arg::I32(bs as i32), Arg::I32(hdi as i32)];
-        self.gpu.launch3("fq_idx_pool_b", ((t / bs + 1) as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        self.gpu.launch3("fq_idx_pool_b", ((t / bs + 1) as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..], &[wrap]].concat())?;
         let (rs, _, ns) = self.layer_slots(b, l, t);
         if ns > 0 {
             self.launch("fq_ring_slots", (ns as u32, bs as u32), hdi as u32, &[(&b.kr).into(), kraw.into(), Arg::Ptr(rs), pos, Arg::I32(bs as i32), Arg::I32(hdi as i32)])?;
@@ -1229,6 +1230,7 @@ impl Engine {
                 Arg::I32(c.n_rot as i32),
                 Arg::Ptr(self.rope_freq.ptr),
                 Arg::F32(c.rms_eps),
+                wrap,
             ],
         )?;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -1483,6 +1485,7 @@ impl Engine {
                     Arg::F32(1.0 / (hdi as f32).sqrt()),
                     Arg::I32(b.ld_score as i32),
                     Arg::I32(r0 as i32),
+                    Arg::I32(self.wrap(l)),
                 ],
             )?;
             self.launch(
@@ -1499,6 +1502,7 @@ impl Engine {
                     Arg::I32(b.ld_cells as i32),
                     Arg::Ptr(b.n_cells.ptr + (r0 * 4) as u64),
                     Arg::I32(r0 as i32),
+                    Arg::I32(self.wrap(l)),
                 ],
             )?;
         }

@@ -408,9 +408,9 @@ __device__ __forceinline__ void attn_prep_row(const float* __restrict__ qg, cons
 
 FQ_EXTERN void fq_attn_prep_b(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
                               const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
-                              const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+                              const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps, int wrap) {
     const int pos = *posp + blockIdx.y;
-    attn_prep_row(qg, kin, vin, qn, kn, qo, kc, vc, kf, vf, blockIdx.y, pos, pos, n_head, n_kv, hd, n_rot, freq, eps);
+    attn_prep_row(qg, kin, vin, qn, kn, qo, kc, vc, kf, vf, blockIdx.y, pos, ring_cell(pos, wrap), n_head, n_kv, hd, n_rot, freq, eps);
 }
 
 // fq_norm_rope over T tokens: grid (heads, T), hd threads; x / y [T][heads][hd]
@@ -446,7 +446,7 @@ FQ_EXTERN void fq_ring_slots(const float* __restrict__ kr, const float* __restri
 }
 
 FQ_EXTERN void fq_idx_pool_b(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
-                             const int* __restrict__ posp, int T, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+                             const int* __restrict__ posp, int T, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps, int wrap) {
     extern __shared__ float tb[];
     const int p0 = *posp, i = threadIdx.x;
     const int first = (p0 + bs) / bs - 1, last = (p0 + T) / bs - 1;  // blocks whose last cell is in p0 .. p0 + T - 1
@@ -461,7 +461,7 @@ FQ_EXTERN void fq_idx_pool_b(const float* __restrict__ kr, const float* __restri
     const float ss = block_sum(m * m);
     tb[i] = m / sqrtf(ss / hd + eps) * w[i];
     __syncthreads();
-    kpool[(size_t)b * hd + i] = b_rope_at(tb, i, b * bs, n_rot, freq);
+    kpool[(size_t)(wrap ? b % (wrap / bs) : b) * hd + i] = b_rope_at(tb, i, b * bs, n_rot, freq);
 }
 
 // ---- MoE ------------------------------------------------------------------------------------------------------

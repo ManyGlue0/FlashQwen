@@ -347,7 +347,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
             let name = crate::kv::pair_name(kt, vt);
             let (bkc, bvc) = (gpu.alloc((t + 1) * nkv * kt.row_bytes())?, gpu.alloc((t + 1) * nkv * vt.row_bytes())?);
             let (kf, vf) = (Arg::I32(kt.id()), Arg::I32(vt.id()));
-            let tail = [Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), (&bfreq).into(), Arg::F32(eps)];
+            let tail = [Arg::I32(nh as i32), Arg::I32(nkv as i32), Arg::I32(hd as i32), Arg::I32(n_rot as i32), (&bfreq).into(), Arg::F32(eps), Arg::I32(0)];
             let a = [(&bqg).into(), (&bk).into(), (&bv).into(), (&bqn).into(), (&bkn).into(), (&bq).into(), (&bkc).into(), (&bvc).into(), kf, vf, (&pos0).into()];
             gpu.launch3("fq_attn_prep_b", ((nh + nkv) as u32, t as u32, 1), hd as u32, (hd * 4) as u32, &[&a[..], &tail[..]].concat())?;
             let a = [
@@ -435,7 +435,7 @@ pub fn run(gpu: &Gpu) -> Result<Outcome> {
         // coarse: quantized scores make ties, a fifth of them zero (rectified)
         let score: Vec<f32> = (0..nblk).map(|_| if coarse { ((r.f() * 40.0).round().max(0.0)) / 8.0 } else { (r.f() * 3.0).max(0.0) }).collect();
         let (bsc, bc, bn, bp) = (up(&score)?, gpu.alloc((topb * bs + bs) * 4)?, gpu.alloc(4)?, gpu.upload(as_bytes(&[rr as i32]))?);
-        gpu.launch("fq_qsa_select", (1, 1), 1024, &[(&bsc).into(), (&bp).into(), Arg::I32(topb as i32), Arg::I32(bs as i32), (&bc).into(), (&bn).into()])?;
+        gpu.launch("fq_qsa_select", (1, 1), 1024, &[(&bsc).into(), (&bp).into(), Arg::I32(topb as i32), Arg::I32(bs as i32), (&bc).into(), (&bn).into(), Arg::I32(0)])?;
         let n = gpu.read::<i32>(bn.ptr, 1)?[0] as usize;
         let cells: Vec<usize> = gpu.read::<i32>(bc.ptr, n)?.iter().map(|&v| v as usize).collect();
         let mut sorted = score.clone();

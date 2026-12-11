@@ -158,7 +158,7 @@ __device__ __forceinline__ float rope_at(const float* t, int i, int cell, int n_
 // captured once into a CUDA graph.
 FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
                             const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
-                            const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+                            const int* __restrict__ posp, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, float eps, int wrap) {
     extern __shared__ float t[];
     const int b = blockIdx.x, i = threadIdx.x, pos = *posp;
     const bool isq = b < n_head;
@@ -171,7 +171,7 @@ FQ_EXTERN void fq_attn_prep(const float* __restrict__ qg, const float* __restric
     if (isq) {
         qo[b * hd + i] = r;
     } else {
-        const size_t row = (size_t)pos * n_kv + kvh;
+        const size_t row = (size_t)ring_cell(pos, wrap) * n_kv + kvh;
         kv_store(kc, kf, row, i, r);
         kv_store(vc, vf, row, i, vin[kvh * hd + i]);
     }
@@ -195,7 +195,7 @@ FQ_EXTERN void fq_norm_rope(const float* __restrict__ x, const float* __restrict
 // b = pos / bs, pool the block:
 // rope(rms(mean of its raw keys) * w, pos of the first cell) -> kpool[b]. One block of hd threads.
 FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
-                                 const int* __restrict__ posp, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps) {
+                                 const int* __restrict__ posp, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps, int wrap) {
     extern __shared__ float t[];
     const int i = threadIdx.x, pos = *posp, b = pos / bs;
     kraw[(size_t)(pos % bs) * hd + i] = kr[i];  // thread i reads back only element i below: no barrier needed
@@ -206,36 +206,37 @@ FQ_EXTERN void fq_idx_store_pool(const float* __restrict__ kr, float* __restrict
     const float ss = block_sum(m * m);
     t[i] = m / sqrtf(ss / hd + eps) * w[i];
     __syncthreads();
-    kpool[(size_t)b * hd + i] = rope_at(t, i, b * bs, n_rot, freq);
+    kpool[(size_t)(wrap ? b % (wrap / bs) : b) * hd + i] = rope_at(t, i, b * bs, n_rot, freq);
 }
 
 // Block scores: warp per complete block b < nblk = (pos + 1) / bs: sum_h relu(qi[h] . kpool[b]) * scale. The grid
-// covers the largest context; warps past nblk exit.
+// covers the largest context; warps past nblk exit. With a window (wrap) block lo + j scores to score[j].
 __device__ __forceinline__ void idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, int r, int bs, int n_ih,
-                                          int hd, float scale) {
-    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, nblk = (r + 1) / bs;
+                                          int hd, float scale, int wrap = 0) {
+    const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, nblk = (r + 1) / bs;
+    const int b = ring_lo(nblk, bs, wrap) + j;
     if (b >= nblk) return;
-    const float* k = kpool + (size_t)b * hd;
+    const float* k = kpool + (size_t)(wrap ? b % (wrap / bs) : b) * hd;
     float tot = 0.0f;
     for (int h = 0; h < n_ih; ++h) {
         float d = 0.0f;
         for (int i = lane; i < hd; i += 32) d += qi[h * hd + i] * k[i];
         tot += fmaxf(warp_sum(d), 0.0f);
     }
-    if (lane == 0) score[b] = tot * scale;
+    if (lane == 0) score[j] = tot * scale;
 }
 
 FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
-                            int n_ih, int hd, float scale) {
-    idx_score(qi, kpool, score, *posp, bs, n_ih, hd, scale);
+                            int n_ih, int hd, float scale, int wrap) {
+    idx_score(qi, kpool, score, *posp, bs, n_ih, hd, scale, wrap);
 }
 
 // Batched: grid (blocks / 8, T), token y at position *posp + y0 + y with its query qi + y n_ih hd and scores at
 // score + y ld (a slice of the chunk's rows from row y0).
 FQ_EXTERN void fq_idx_score_b(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
-                              int n_ih, int hd, float scale, int ld, int y0) {
+                              int n_ih, int hd, float scale, int ld, int y0, int wrap) {
     const int y = blockIdx.y;
-    idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y0 + y, bs, n_ih, hd, scale);
+    idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y0 + y, bs, n_ih, hd, scale, wrap);
 }
 
 // Exclusive prefix sum of v over the block (blockDim.x a multiple of 32); `total` gets the sum. sh: 32 ints of shared
@@ -272,12 +273,13 @@ __device__ __forceinline__ int block_scan_excl(int v, int* sh, int& total) {
 // radix select on the float bits (non-negative floats order as their bits), 8 bits per pass; ties at it are taken in
 // block order until topb blocks are picked.
 __device__ __forceinline__ void qsa_select(const float* __restrict__ score, int r, int topb, int bs, int* __restrict__ cells, int* __restrict__ n_cells,
-                                           int off = 0) {
+                                           int off = 0, int wrap = 0) {
     __shared__ int hist[256], sh[32], sel_d, sel_k;
-    const int nblk = (r + 1) / bs;
+    // with a window (wrap): the blocks from lo on, their scores from score[0], their cells in the ring
+    const int tail0 = (r + 1) / bs * bs, lo = ring_lo((r + 1) / bs, bs, wrap), nblk = (r + 1) / bs - lo, c0 = lo * bs;
     if (nblk <= topb) {
-        for (int t = threadIdx.x; t <= r; t += blockDim.x) cells[t] = off + t;
-        if (threadIdx.x == 0) *n_cells = r + 1;
+        for (int t = c0 + threadIdx.x; t <= r; t += blockDim.x) cells[t - c0] = off + ring_cell(t, wrap);
+        if (threadIdx.x == 0) *n_cells = r + 1 - c0;
         return;
     }
     const unsigned* sb = reinterpret_cast<const unsigned*>(score);
@@ -339,26 +341,26 @@ __device__ __forceinline__ void qsa_select(const float* __restrict__ score, int 
     for (int b = b0; b < b1; ++b) {
         const unsigned u = sb[b];
         if (u > th || (u == th && e-- > 0)) {
-            for (int j = 0; j < bs; ++j) cells[p + j] = off + b * bs + j;
+            for (int j = 0; j < bs; ++j) cells[p + j] = off + ring_cell(c0 + b * bs + j, wrap);
             p += bs;
         }
     }
-    const int base = tot * bs, tail0 = nblk * bs;
-    for (int t = tail0 + threadIdx.x; t <= r; t += blockDim.x) cells[base + t - tail0] = off + t;
+    const int base = tot * bs;
+    for (int t = tail0 + threadIdx.x; t <= r; t += blockDim.x) cells[base + t - tail0] = off + ring_cell(t, wrap);
     if (threadIdx.x == 0) *n_cells = base + r + 1 - tail0;
 }
 
 FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ score, const int* __restrict__ posp, int topb, int bs,
-                                                     int* __restrict__ cells, int* __restrict__ n_cells) {
-    qsa_select(score, *posp, topb, bs, cells, n_cells);
+                                                     int* __restrict__ cells, int* __restrict__ n_cells, int wrap) {
+    qsa_select(score, *posp, topb, bs, cells, n_cells, 0, wrap);
 }
 
 // Batched: grid T, token x at position *posp + x0 + x: scores score + x ld_s, cells + x ld_c, n_cells + x (a slice of
 // the chunk's rows from row x0).
 FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select_b(const float* __restrict__ score, int ld_s, const int* __restrict__ posp, int topb, int bs,
-                                                       int* __restrict__ cells, int ld_c, int* __restrict__ n_cells, int x0) {
+                                                       int* __restrict__ cells, int ld_c, int* __restrict__ n_cells, int x0, int wrap) {
     const int x = blockIdx.x;
-    qsa_select(score + (size_t)x * ld_s, *posp + x0 + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x);
+    qsa_select(score + (size_t)x * ld_s, *posp + x0 + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x, 0, wrap);
 }
 
 // ---- MoE -----------------------------------------------------------------------------------------------------

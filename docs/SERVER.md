@@ -57,6 +57,10 @@ The model's MTP head drafts 2 tokens per pass (`--draft-n N`, 0 to 4). `0` turns
 VRAM back to the context. Sampled requests keep their exact distribution, and structured output decodes without
 drafts. Drafts are off with `--parallel` and with CPU offload.
 
+`--draft-window N` (a multiple of 4096, from 16384) keeps the head's own cache to the last N tokens, a fixed size
+instead of a share of every position: about 7% more context with `--ctx auto`. The answers stay the same (every
+draft is checked); only how many drafts are accepted can change, slightly, past N tokens.
+
 ## Parallel requests
 
 By default requests run one at a time in arrival order (up to 16 queued). `--parallel N` (1 to 8) decodes up to

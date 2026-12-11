@@ -10,6 +10,18 @@
 #pragma once
 #include "common.cuh"
 
+// A windowed cache (the MTP head's with --draft-window): a ring of `wrap` cells, position p in cell p % wrap, its
+// pooled indexer keys a ring of wrap / bs blocks. wrap 0: a cache of the whole context, cell = position.
+__device__ __forceinline__ int ring_cell(int p, int wrap) {
+    return wrap ? p % wrap : p;
+}
+
+// The first complete block a token with nblk complete blocks may attend to: all of them without a window; with one,
+// the ring's blocks but the one being filled and those the up to 8 cells of a rejected draft pass overwrite ahead.
+__device__ __forceinline__ int ring_lo(int nblk, int bs, int wrap) {
+    return wrap ? max(0, nblk - (wrap / bs - 1 - (8 + bs - 1) / bs)) : 0;
+}
+
 enum : int { KV_F16 = 0, KV_Q8 = 1, KV_Q6 = 2, KV_Q4 = 3 };
 __host__ __device__ constexpr int kv_row(int fmt) { return fmt == KV_Q8 ? 272 : fmt == KV_Q6 ? 208 : fmt == KV_Q4 ? 144 : 512; }
 // offset of the scales in a row

@@ -55,6 +55,7 @@ Common:
   --port P             port (default 8080)
 
 {MEMORY}  --draft-n N          speculative tokens per step, 0 to 4 (default 2, 0 turns it off)
+  --draft-window N     the draft head sees only the last N tokens: ~9% more context
 
 Network (by default only this PC can connect):
   --host H             address to listen on, e.g. 0.0.0.0 for the local network
@@ -91,6 +92,7 @@ Options:
   --image FILE         an image (repeatable)
 
 {MEMORY}  --draft-n N          speculative tokens per step, 0 to 4 (default 2, 0 turns it off)
+  --draft-window N     the draft head sees only the last N tokens: ~9% more context
 
 Example:
   flashqwen generate <model.gguf> \"The three largest moons of Jupiter are\" 64

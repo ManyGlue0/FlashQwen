@@ -120,6 +120,15 @@ A verify pass of 3 tokens takes about 9.5 ms against 5.85 ms for a single step. 
 The head's weights take 0.6 GB: with `--ctx auto` the context goes from ~213K to ~152K tokens. `--draft-n 0`
 leaves it unloaded.
 
+The head has an attention layer of its own, with a cache of every position (960 bytes each with q6: about 9% of the
+context's memory). `--draft-window N` makes it a ring of the last N positions: the KV store, the indexer's pooled
+keys, the block scores and the cell selection take the position modulo N (the selection leaves out the block being
+filled and the 8 cells a rejected verify pass may have written ahead). The tokens stay bit-identical (bitcheck at
+5K, 40K and 60K tokens with windows of 16K and 32K); acceptance at 60K went from 60 of 72 drafts to 61 of 70.
+`--ctx auto` gains 7% (180-184K to 197K tokens with 2 GB of VRAM taken by the desktop). After the server's prompt
+cache rewinds a conversation past N tokens, the window's oldest cells can hold positions from the discarded turn
+until they are written again: that costs acceptance, never correctness.
+
 ## Parallel streams
 
 `--parallel N` decodes the next token of up to N sequences in one batched pass: the weights and the experts the

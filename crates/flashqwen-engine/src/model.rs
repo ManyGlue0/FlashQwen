@@ -91,6 +91,17 @@ pub fn draft_n() -> usize {
     std::env::var("FLASHQWEN_DRAFT_N").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(4)
 }
 
+/// FLASHQWEN_DRAFT_WINDOW (--draft-window): the MTP head's cache holds only the last N positions (a ring), so it
+/// takes a fixed share of the VRAM instead of one per context position. 0: the whole context.
+pub fn draft_window() -> usize {
+    std::env::var("FLASHQWEN_DRAFT_WINDOW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Whether the MTP head is loaded with a windowed cache.
+fn windowed(cfg: &Config) -> bool {
+    draft_n() > 0 && cfg.n_layer_mtp > 0 && draft_window() > 0
+}
+
 /// Set when the load turns speculative decoding off to make room (whatever FLASHQWEN_DRAFT_N says).
 static DRAFTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -258,6 +269,8 @@ pub struct Engine {
     pub cfg: Config,
     pub model: Model,
     _weights: Vec<DevBuf>,
+    /// the MTP head's cache: a ring of this many cells (--draft-window), 0 the whole context
+    mtp_wrap: usize,
     /// the token embeddings in mapped system RAM (`embd` points into it)
     _embd_host: flashqwen_cuda::HostBuf,
     embd: Mat,
@@ -516,16 +529,26 @@ fn n_attn_loaded(cfg: &Config) -> usize {
     cfg.is_recurrent[..n].iter().filter(|r| !**r).count()
 }
 
+/// Attention layers whose cache grows with the context (not a windowed MTP head's).
+fn n_attn_ctx(cfg: &Config) -> usize {
+    n_attn_loaded(cfg) - usize::from(windowed(cfg))
+}
+
+/// The fixed bytes of a windowed MTP head's cache: its keys, values and pooled indexer keys.
+fn window_bytes(cfg: &Config, k: KvType, v: KvType) -> usize {
+    if windowed(cfg) { draft_window() * (cfg.n_head_kv * (k.row_bytes() + v.row_bytes()) + cfg.idx_head_dim * 4 / cfg.idx_block) } else { 0 }
+}
+
 /// KV cache bytes per context position (all sparse attention layers, keys and values).
 pub fn kv_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
-    let n_attn = n_attn_loaded(cfg);
+    let n_attn = n_attn_ctx(cfg);
     n_attn * cfg.n_head_kv * (k.row_bytes() + v.row_bytes())
 }
 
 /// Device bytes per context position: the KV cache, the indexer's pooled keys and the block scores of a decode step
 /// and of a slice of a prefill chunk.
 pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
-    let n_attn = n_attn_loaded(cfg);
+    let n_attn = n_attn_ctx(cfg);
     kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch().min(prefill::SCORE_ROWS))) / cfg.idx_block
 }
 
@@ -559,7 +582,7 @@ fn stream_state_bytes(cfg: &Config) -> usize {
 
 /// The longest context (a multiple of 4096, at most the model's) whose cache fits in the free VRAM.
 fn auto_ctx(gpu: &Gpu, cfg: &Config, (k, v): (KvType, KvType), vision: bool, extra: usize, streams: usize) -> Result<usize> {
-    let reserve = ctx_reserve() + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + extra;
+    let reserve = ctx_reserve() + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + extra + window_bytes(cfg, k, v);
     let room = crate::offload::effective_free_vram(gpu.free_vram()?, gpu.info.total_mem)?.saturating_sub(reserve);
     let n = (room / ctx_bytes_per_token(cfg, k, v)).min(cfg.context_length * streams) / 4096 * 4096;
     ensure!(n >= 4096, "no room for a 4096-token context with the {} KV cache ({} MiB free after the weights)", kv::pair_name(k, v), (room + reserve) >> 20);
@@ -664,7 +687,7 @@ impl Engine {
                 .map(|t| t.n_bytes + ops::PAD)
                 .sum();
             let ctx = if max_ctx > 0 { max_ctx } else { MIN_AUTO_CTX.min(cfg.context_length) * n };
-            let reserve = ctx_reserve() + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + (n - 1) * 2 * stream_state_bytes(cfg);
+            let reserve = ctx_reserve() + if vision { AUTO_CTX_RESERVE_VISION } else { 0 } + (n - 1) * 2 * stream_state_bytes(cfg) + window_bytes(cfg, kv.0, kv.1);
             let other = other_w + ctx * ctx_bytes_per_token(cfg, kv.0, kv.1) + reserve;
             crate::offload::plan(&eb, other, free, &format!("for a {ctx}-token context"))
         };
@@ -817,21 +840,24 @@ impl Engine {
         // takes at least one block, so a short validate or test run is not refused)
         let max_ctx = if n == 1 { total.max(256) } else { total / n / 256 * 256 };
         ensure!(max_ctx >= 256, "--ctx {total} leaves less than 256 positions per stream for --parallel {n}");
+        // a windowed MTP head: its cache a ring of draft_window() cells (when shorter than the context)
+        let mtp_wrap = if windowed(&cfg) && draft_window() < max_ctx { draft_window() } else { 0 };
         let mut states = Vec::with_capacity(layers.len());
         for l in 0..layers.len() {
+            let cells = if l == cfg.n_layer && mtp_wrap > 0 { mtp_wrap } else { max_ctx };
             states.push(if cfg.is_recurrent[l] {
                 LayerState::Delta {
                     conv: f32buf(&gpu, n * (cfg.ssm_conv - 1) * cfg.ssm_conv_dim())?,
                     s: f32buf(&gpu, n * cfg.ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim)?,
                 }
             } else {
-                let rows = n * max_ctx * cfg.n_head_kv;
+                let rows = n * cells * cfg.n_head_kv;
                 LayerState::Attn {
                     k: gpu.alloc(rows * kv.0.row_bytes()).with_context(|| kv_oom(&cfg, n * max_ctx, kv))?,
                     v: gpu.alloc(rows * kv.1.row_bytes()).with_context(|| kv_oom(&cfg, n * max_ctx, kv))?,
                     // the raw indexer keys of the block being filled (a ring of idx_block keys)
                     kraw: f32buf(&gpu, n * cfg.idx_block * cfg.idx_head_dim)?,
-                    kpool: f32buf(&gpu, n * max_ctx.div_ceil(cfg.idx_block) * cfg.idx_head_dim)?,
+                    kpool: f32buf(&gpu, n * cells.div_ceil(cfg.idx_block) * cfg.idx_head_dim)?,
                 }
             });
         }
@@ -926,7 +952,12 @@ impl Engine {
             Some(_) => Some(f32buf(&gpu, cfg.idx_block * cfg.idx_head_dim)?),
             None => None,
         };
-        Ok(Self { gpu, cfg, model, _weights: weights, _embd_host: embd_host, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true, off })
+        Ok(Self { gpu, cfg, model, mtp_wrap, _weights: weights, _embd_host: embd_host, embd, output, hc_out, layers, mtp, mtp_h, mtp_ring, vsnap: None, slots: None, spec: SpecStats::default(), enqueue_ms: Default::default(), draft_n: draft_n(), engram_ms: Default::default(), engram_pre: Default::default(), draft_small: Default::default(), engram, ple_state, rope_freq, states, sc, max_ctx, kv, tokens: Vec::new(), staged: None, trace: None, graphs: None, eager: std::env::var("FLASHQWEN_NO_GRAPH").is_ok_and(|v| v == "1"), batch: None, snap: None, vision, imgs: Vec::new(), next_images: Vec::new(), inject: Default::default(), image_rows_override: None, n_streams: n, stream: 0, mem, parked: (0..n).map(|_| Parked::default()).collect(), par, par_reference: false, par_single_step: true, off })
+    }
+
+    /// The ring size of layer l's cache for the kernels (0: the whole context).
+    pub(crate) fn wrap(&self, l: usize) -> i32 {
+        if l == self.cfg.n_layer { self.mtp_wrap as i32 } else { 0 }
     }
 
     /// Forget the sequence: zero every recurrent state.
@@ -1356,17 +1387,18 @@ impl Engine {
         // select the cells (every cell while at most `topb` blocks are visible)
         let rope = [Arg::I32(c.n_rot as i32), Arg::Ptr(self.rope_freq.ptr), Arg::F32(c.rms_eps)];
         let pos = Arg::Ptr(s.pos.ptr);
+        let wrap = Arg::I32(self.wrap(l));
         let a = [(&s.kr).into(), kraw.into(), Arg::Ptr(*idx_k_norm), kpool.into(), pos, Arg::I32(bs as i32), Arg::I32(hdi as i32)];
-        self.gpu.launch3("fq_idx_store_pool", (1, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
+        self.gpu.launch3("fq_idx_store_pool", (1, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..], &[wrap]].concat())?;
         let a = [(&s.qi).into(), Arg::Ptr(*idx_q_norm), (&s.qi).into(), Arg::I32(hdi as i32), pos];
         self.gpu.launch3("fq_norm_rope", (c.idx_n_head as u32, 1, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
         self.launch(
             "fq_idx_score",
             ((self.max_ctx / bs).div_ceil(8).max(1) as u32, 1),
             256,
-            &[(&s.qi).into(), kpool.into(), (&s.iscore).into(), pos, Arg::I32(bs as i32), Arg::I32(c.idx_n_head as i32), Arg::I32(hdi as i32), Arg::F32(1.0 / (hdi as f32).sqrt())],
+            &[(&s.qi).into(), kpool.into(), (&s.iscore).into(), pos, Arg::I32(bs as i32), Arg::I32(c.idx_n_head as i32), Arg::I32(hdi as i32), Arg::F32(1.0 / (hdi as f32).sqrt()), wrap],
         )?;
-        self.launch("fq_qsa_select", (1, 1), 1024, &[(&s.iscore).into(), pos, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&s.cells).into(), (&s.n_cells).into()])?;
+        self.launch("fq_qsa_select", (1, 1), 1024, &[(&s.iscore).into(), pos, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&s.cells).into(), (&s.n_cells).into(), wrap])?;
         let (cells, n_cells) = (s.cells.ptr, s.n_cells.ptr);
         let hd = c.head_dim;
         self.gpu.launch3(
@@ -1392,6 +1424,7 @@ impl Engine {
                 Arg::I32(c.n_rot as i32),
                 Arg::Ptr(self.rope_freq.ptr),
                 Arg::F32(c.rms_eps),
+                wrap,
             ],
         )?;
         let g = c.n_head / c.n_head_kv;
