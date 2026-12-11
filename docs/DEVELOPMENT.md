@@ -27,6 +27,7 @@ flashqwen bench    <model> [--prompt N] [--gen N] [--ctx N] [--profile]   # pref
 flashqwen validate <model> <refdump folder> [--batch]                     # logits and per-layer tensors vs llama.cpp
 flashqwen pcheck   <model> [--prompt N] [--gen N]                         # batched prefill vs token-by-token steps
 flashqwen parcheck <model> --parallel N [--gen N]                         # parallel streams vs single, speed
+flashqwen bitcheck <model> <text file> [--prompts N,N] [--gen N]           # output fingerprints: diff two builds for bit-identical results
 flashqwen mtpcheck <model> [--spec] [--text FILE]                         # MTP draft acceptance and speed
 flashqwen kvcheck  <model> <text file> [--prompt N] [--formats f16,q8,q6,q4]   # KV cache formats compared
 flashqwen inspect  <model>                                                # metadata, tensors, bytes per token

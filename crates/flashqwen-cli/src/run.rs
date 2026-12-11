@@ -876,3 +876,58 @@ pub fn parcheck(args: &[String]) -> Result<()> {
     );
     Ok(())
 }
+
+/// FNV-1a over the bytes of `v`.
+fn fnv(v: &[f32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for x in v {
+        for b in x.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Fingerprints of the outputs, to diff two builds for bit-identical results: for each prompt (a slice of the text
+/// file) the logits after the prefill and after each greedy step, then the tokens of speculative greedy decoding
+/// (when the MTP head is loaded) with its pass counts.
+pub fn bitcheck(args: &[String]) -> Result<()> {
+    ensure!(args.len() > 2, "usage: bitcheck <model.gguf> <text file> [--prompts N,N,..] [--gen N]");
+    let gen_n = num_arg(args, "--gen", 48)?;
+    let list = args.iter().position(|a| a == "--prompts").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "300,1500,9000".into());
+    let lens: Vec<usize> = list.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>().context("--prompts: expected numbers")?;
+    let longest = lens.iter().copied().max().unwrap_or(0);
+    let mut eng = Engine::load(&args[1], ctx_arg(args, longest + 2 * gen_n + 64)?)?;
+    let tok = Tokenizer::from_gguf(eng.model.meta())?;
+    let text = std::fs::read_to_string(&args[2]).with_context(|| format!("reading {}", args[2]))?;
+    let all = tok.encode(&text, true)?;
+    for (i, &n) in lens.iter().enumerate() {
+        ensure!(n + 2 * gen_n + 8 <= eng.max_ctx, "prompt {n} too long for the context");
+        // a different slice of the text for each prompt
+        let start = if all.len() > n { (i * 7919) % (all.len() - n) } else { 0 };
+        let mut ids: Vec<u32> = all[start..(start + n).min(all.len())].to_vec();
+        while ids.len() < n {
+            ids.extend_from_slice(&all[..(n - ids.len()).min(all.len())]);
+        }
+        eng.reset()?;
+        let first = eng.prefill(&ids)?;
+        let l0 = eng.logits()?;
+        let (mut next, mut h, mut toks) = (first, fnv(&l0), vec![first]);
+        for _ in 0..gen_n {
+            let l = eng.step(next)?;
+            h = h.rotate_left(5) ^ fnv(&l);
+            next = argmax(&l) as u32;
+            toks.push(next);
+        }
+        println!("prompt {n:>6} @{start}: prefill {:016x} (argmax {} / first {first}) | steps {h:016x} | tokens {:016x}", fnv(&l0), argmax(&l0), fnv(&toks.iter().map(|&t| t as f32).collect::<Vec<_>>()));
+        if eng.has_mtp() && eng.draft_n > 0 {
+            eng.reset()?;
+            let first = eng.prefill(&ids)?;
+            eng.spec.take();
+            let out = eng.decode_greedy(first, gen_n)?;
+            let st = eng.spec.take();
+            println!("  speculative: tokens {:016x}, {} passes, {} of {} drafts accepted", fnv(&out.iter().map(|&t| t as f32).collect::<Vec<_>>()), st.passes, st.accepted, st.drafted);
+        }
+    }
+    Ok(())
+}

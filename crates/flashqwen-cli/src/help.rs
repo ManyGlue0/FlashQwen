@@ -126,6 +126,7 @@ Self-consistency:
   kvcheck <model> <text file>           perplexity and KL of each KV cache format
   mtpcheck <model> [--gen N]            how often the MTP drafts match
   parcheck <model> --parallel N         parallel streams against single ones
+  bitcheck <model> <text file>          output fingerprints, to diff two builds
 
 Kernel timings:
   kbench [CASE | formats]               decode matvec kernels

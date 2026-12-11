@@ -188,6 +188,7 @@ fn main() -> Result<()> {
         Some("bench") if args.len() > 1 => run::bench(&args),
         Some("pcheck") if args.len() > 1 => run::pcheck(&args),
         Some("kvcheck") if args.len() > 2 => run::kvcheck(&args),
+        Some("bitcheck") if args.len() > 2 => run::bitcheck(&args),
         Some("mtpcheck") if args.len() > 1 => run::mtpcheck(&args),
         Some("visioncheck") if args.len() > 2 => run::visioncheck(&args),
         Some("parcheck") if args.len() > 1 => run::parcheck(&args),
@@ -202,7 +203,7 @@ fn main() -> Result<()> {
             let usage = help::command_page(cmd).and_then(|p| p.lines().next().map(str::to_owned)).unwrap_or_default();
             bail!("`{cmd}` needs more arguments.\n{usage}\nRun `flashqwen {cmd} --help` for its options.")
         }
-        Some(cmd @ ("validate" | "pcheck" | "kvcheck" | "mtpcheck" | "parcheck" | "visioncheck" | "inspect" | "tokenize" | "codectest" | "render")) => {
+        Some(cmd @ ("validate" | "pcheck" | "kvcheck" | "bitcheck" | "mtpcheck" | "parcheck" | "visioncheck" | "inspect" | "tokenize" | "codectest" | "render")) => {
             bail!("`{cmd}` needs more arguments. Run `flashqwen help dev` for its usage.")
         }
         Some("--version" | "-V" | "version") => {
