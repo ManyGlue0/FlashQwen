@@ -77,7 +77,32 @@ __device__ __forceinline__ void hc_down(const int8_t* __restrict__ xq, const flo
     __syncthreads();
     const int tr = threadIdx.x % TPR, row = blockIdx.x * (256 / TPR) + threadIdx.x / TPR, gps = D / 32;
     float acc = 0.0f;
-    if (row < NR) {
+    if (row < NR && gps == TPR && HC <= 4) {
+        // one group per stream and thread (the usual shape): every stream's weights and activations loaded at
+        // once, then the dots (a loop over the streams waits for one round trip to memory per stream)
+        const uint8_t* r = W + (size_t)row * cdc::row_bytes(FM, HC * D);
+        const cdc::Tabs T = cdc::global_tabs(FM);
+        cdc::G32 q[4];
+        int4 u[4], b[4];
+        float sc[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s < HC) {
+                const int g = s * gps + tr;
+                q[s] = cdc::g32t(FM, r, g, T);
+                u[s] = *reinterpret_cast<const int4*>(xq + 32 * g);
+                b[s] = *reinterpret_cast<const int4*>(xq + 32 * g + 16);
+                sc[s] = xd[g];
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s < HC) {
+                const int x[8] = {u[s].x, u[s].y, u[s].z, u[s].w, b[s].x, b[s].y, b[s].z, b[s].w};
+                acc += cdc::g32_dot(q[s], x, sc[s], sc[s]) * inv[s];
+            }
+        }
+    } else if (row < NR) {
         const uint8_t* r = W + (size_t)row * cdc::row_bytes(FM, HC * D);
         const cdc::Tabs T = cdc::global_tabs(FM);
         for (int s = 0; s < HC; ++s) {

@@ -16,11 +16,11 @@ FQ_EXTERN void fq_quant_q8_1(const float* __restrict__ x, int8_t* __restrict__ x
     }
 }
 
-// y[row] (+)= W[wrow0 + row] . x with TPR threads per row and 256 / TPR rows per block.
+// y[row] (+)= W[wrow0 + row] . x with TPR threads per row and 256 / TPR rows per block (this block: blk).
 template <int FM, int TPR>
 __device__ __forceinline__ void mvq_rows(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                         float* __restrict__ y, int N, int K, int add, size_t wrow0) {
-    const int t = threadIdx.x % TPR, row = blockIdx.x * (256 / TPR) + threadIdx.x / TPR;
+                                         float* __restrict__ y, int N, int K, int add, size_t wrow0, int blk) {
+    const int t = threadIdx.x % TPR, row = blk * (256 / TPR) + threadIdx.x / TPR;
     float acc = row < N ? mvq_dot<FM, TPR>(w, xq, xd, wrow0 + row, K, t) : 0.0f;
     acc = row_sum<TPR>(acc);
     if (t == 0 && row < N) y[row] = add ? y[row] + acc : acc;
@@ -28,15 +28,25 @@ __device__ __forceinline__ void mvq_rows(const uint8_t* __restrict__ w, const in
 
 template <int FM>
 __device__ __forceinline__ void mvq_tpr(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                        float* __restrict__ y, int N, int K, int add, size_t wrow0, int tpr) {
+                                        float* __restrict__ y, int N, int K, int add, size_t wrow0, int tpr, int blk = -1) {
+    if (blk < 0) blk = blockIdx.x;
     switch (tpr) {
-        case 8: mvq_rows<FM, 8>(w, xq, xd, y, N, K, add, wrow0); break;
-        case 16: mvq_rows<FM, 16>(w, xq, xd, y, N, K, add, wrow0); break;
-        case 64: mvq_rows<FM, 64>(w, xq, xd, y, N, K, add, wrow0); break;
-        case 128: mvq_rows<FM, 128>(w, xq, xd, y, N, K, add, wrow0); break;
-        default: mvq_rows<FM, 32>(w, xq, xd, y, N, K, add, wrow0); break;
+        case 8: mvq_rows<FM, 8>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        case 16: mvq_rows<FM, 16>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        case 64: mvq_rows<FM, 64>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        case 128: mvq_rows<FM, 128>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        default: mvq_rows<FM, 32>(w, xq, xd, y, N, K, add, wrow0, blk); break;
     }
 }
+
+// fq_mv_q_multi_F: up to four matrices of format F reading the same x (K values) in one launch, y_i = W_i x: the
+// blocks of matrix 0 first, then those of 1, ... (ceil(n_i tpr / 256) each; n_i 0 for an unused slot).
+#define FQ_MVQ_MULTI(FM)                                                                                              FQ_EXTERN void __launch_bounds__(256)                                                                                 fq_mv_q_multi_##FM(const int8_t* __restrict__ xq, const float* __restrict__ xd, int K, int tpr,                                      const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,                                                   const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,                                                   const uint8_t* __restrict__ w2, float* __restrict__ y2, int n2,                                                   const uint8_t* __restrict__ w3, float* __restrict__ y3, int n3) {                              const int rpb = 256 / tpr, b0 = (n0 + rpb - 1) / rpb, b1 = (n1 + rpb - 1) / rpb, b2 = (n2 + rpb - 1) / rpb;         int b = blockIdx.x;                                                                                               if (b < b0) return mvq_tpr<FM>(w0, xq, xd, y0, n0, K, 0, 0, tpr, b);                                              b -= b0;                                                                                                          if (b < b1) return mvq_tpr<FM>(w1, xq, xd, y1, n1, K, 0, 0, tpr, b);                                              b -= b1;                                                                                                          if (b < b2) return mvq_tpr<FM>(w2, xq, xd, y2, n2, K, 0, 0, tpr, b);                                              mvq_tpr<FM>(w3, xq, xd, y3, n3, K, 0, 0, tpr, b - b2);                                                        }
+FQ_MVQ_MULTI(12)
+FQ_MVQ_MULTI(13)
+FQ_MVQ_MULTI(14)
+FQ_MVQ_MULTI(23)
+FQ_MVQ_MULTI(108)
 
 // One kernel per weight format (fq_mv_q_<ggml id>, fq_mv_q_ex_<ggml id>): a kernel's register count is that of
 // its own decoder, not of the costliest format (one kernel for all ran at 128 registers, a quarter occupancy).
@@ -225,6 +235,18 @@ FQ_EXTERN void __launch_bounds__(256) fq_mv_f(const uint8_t* __restrict__ w, int
     if (row >= N) return;
     const float acc = warp_sum(fmt == 0 ? mvf_dot<0>(w, x, row, K, lane) : fmt == 1 ? mvf_dot<1>(w, x, row, K, lane) : mvf_dot<30>(w, x, row, K, lane));
     if (lane == 0) y[row] = add ? y[row] + acc : acc;
+}
+
+// fq_mv_f over up to two float matrices of the same format reading the same x: the blocks of matrix 0, then of 1.
+FQ_EXTERN void __launch_bounds__(256) fq_mv_f_multi(int fmt, const float* __restrict__ x, int K, const uint8_t* __restrict__ w0, float* __restrict__ y0,
+                                                    int n0, const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1) {
+    const int b0 = (n0 + 7) / 8, second = (int)blockIdx.x >= b0;
+    const uint8_t* w = second ? w1 : w0;
+    float* y = second ? y1 : y0;
+    const int N = second ? n1 : n0, row = ((int)blockIdx.x - (second ? b0 : 0)) * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const float acc = warp_sum(fmt == 0 ? mvf_dot<0>(w, x, row, K, lane) : fmt == 1 ? mvf_dot<1>(w, x, row, K, lane) : mvf_dot<30>(w, x, row, K, lane));
+    if (lane == 0) y[row] = acc;
 }
 
 // fq_mv_q_ex2_F_S: fq_mv_q_ex_F over n_used routed slots plus the shared expert as slot n_used (grid y n_used + 1),

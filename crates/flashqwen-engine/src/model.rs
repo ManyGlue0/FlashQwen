@@ -1052,13 +1052,25 @@ impl Engine {
         ops::matvec(&self.gpu, w, x, &self.sc.q8, y, false)
     }
 
-    /// Several matrices reading the same x: quantize once.
+    /// Several matrices reading the same x: quantize once, and one launch for each group of the same format
+    /// (ops::matvec_multi) where it can.
     fn mv_shared(&self, x: u64, k: usize, outs: &[(&Mat, u64)]) -> Result<()> {
         if outs.iter().any(|(w, _)| !codecs::is_float(w.fmt)) {
             self.sc.q8.quantize(&self.gpu, x, k)?;
         }
-        for (w, y) in outs {
-            ops::matvec(&self.gpu, w, x, &self.sc.q8, *y, false)?;
+        let mut done = vec![false; outs.len()];
+        for i in 0..outs.len() {
+            if done[i] {
+                continue;
+            }
+            let group: Vec<usize> = (i..outs.len()).filter(|&j| !done[j] && outs[j].0.fmt == outs[i].0.fmt && outs[j].0.k == outs[i].0.k).collect();
+            let mats: Vec<(&Mat, u64)> = group.iter().map(|&j| outs[j]).collect();
+            if ops::matvec_multi(&self.gpu, &mats, x, &self.sc.q8)? {
+                group.iter().for_each(|&j| done[j] = true);
+            } else {
+                ops::matvec(&self.gpu, outs[i].0, x, &self.sc.q8, outs[i].1, false)?;
+                done[i] = true;
+            }
         }
         Ok(())
     }

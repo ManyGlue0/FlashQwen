@@ -121,6 +121,40 @@ pub fn matvec(gpu: &Gpu, w: &Mat, x: u64, q: &Q8, y: u64, add: bool) -> Result<(
     }
 }
 
+/// Several matrices reading the same x in one launch (fq_mv_q_multi, fq_mv_f_multi): up to four quantized ones of
+/// one format, or two float ones of one format, all with x's K. False (nothing launched) when the set does not
+/// qualify.
+pub fn matvec_multi(gpu: &Gpu, mats: &[(&Mat, u64)], x: u64, q: &Q8) -> Result<bool> {
+    let Some((w0, _)) = mats.first() else { return Ok(false) };
+    if mats.len() < 2 || mats.iter().any(|(w, _)| w.fmt != w0.fmt || w.k != w0.k) {
+        return Ok(false);
+    }
+    let pad = |i: usize| mats.get(i).map_or((0, 0, 0), |(w, y)| (w.ptr, *y, w.n));
+    if codecs::is_float(w0.fmt) {
+        if mats.len() > 2 {
+            return Ok(false);
+        }
+        let ((a, ya, na), (b, yb, nb)) = (pad(0), pad(1));
+        let args = [Arg::I32(w0.fmt as i32), Arg::Ptr(x), Arg::I32(w0.k as i32), Arg::Ptr(a), Arg::Ptr(ya), Arg::I32(na as i32), Arg::Ptr(b), Arg::Ptr(yb), Arg::I32(nb as i32)];
+        gpu.launch("fq_mv_f_multi", ((na.div_ceil(8) + nb.div_ceil(8)) as u32, 1), 256, &args)?;
+        return Ok(true);
+    }
+    if mats.len() > 4 || f32_act() || ![12, 13, 14, 23, codecs::Q8_0R].contains(&w0.fmt) {
+        return Ok(false);
+    }
+    let total: usize = mats.iter().map(|(w, _)| w.n).sum();
+    let t = tpr(gpu, total, w0.k, 1);
+    let rpb = 256 / t;
+    let blocks: usize = mats.iter().map(|(w, _)| w.n.div_ceil(rpb)).sum();
+    let mut args = vec![(&q.xq).into(), (&q.xd).into(), Arg::I32(w0.k as i32), Arg::I32(t as i32)];
+    for i in 0..4 {
+        let (w, y, n) = pad(i);
+        args.extend([Arg::Ptr(w), Arg::Ptr(y), Arg::I32(n as i32)]);
+    }
+    gpu.launch(&format!("fq_mv_q_multi_{}", w0.fmt), (blocks as u32, 1), 256, &args)?;
+    Ok(true)
+}
+
 /// out[i][:] = W[rows[i]] dequantized; `rows` is a device array of i32.
 pub fn gather_rows(gpu: &Gpu, w: &Mat, rows: u64, n_rows: usize, out: u64) -> Result<()> {
     gpu.launch("fq_rows", (n_rows as u32, 1), 128, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(rows), Arg::I32(w.k as i32), Arg::Ptr(out)])
