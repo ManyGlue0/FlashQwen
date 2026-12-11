@@ -237,15 +237,16 @@ have a fixed-size state and no cache. `--kv K` or `--kv K:V` sets the format of 
 
 | format | layout per 256-channel row | bytes / position | context that fits (`--ctx auto`) |
 |---|---|--:|--:|
-| f16 | 256 halves | 22,528 | 122,880 |
-| q8 | 256 int8 + 8 f16 scales (groups of 32) | 11,968 | 212,992 |
-| q6 | 6-bit (4 + 2 bit planes) + 8 f16 scales | 9,152 | 262,144 |
-| q4 | 4-bit, ggml q4_0-style scales + 8 f16 scales | 6,336 | 339,968 |
+| f16 | 256 halves | 22,528 | 114,688 |
+| q8 | 256 int8 + 8 f16 scales (groups of 32) | 11,968 | 208,896 |
+| q6 | 6-bit (4 + 2 bit planes) + 8 f16 scales | 9,152 | 270,336 |
+| q4 | 4-bit, ggml q4_0-style scales + 8 f16 scales | 6,336 | 360,448 |
 
 The bytes per position count K and V only. `--ctx auto` also budgets the indexer's pooled keys and the block scores
 of a decode step and of a 128-row slice of a prompt chunk (about 1.4 KB per position) and leaves 976 MiB for the
 scratch (1.1 GiB with `--mmproj`). It picks the longest multiple of 4,096 that fits in the VRAM free after the
-weights, so the figures depend on what else uses the GPU. The reserve has to hold the peak: a full 1,024-token
+weights, so the figures depend on what else uses the GPU (here the desktop took 2 GB; `--draft-n 0`, so without the
+MTP head: with it, 77,824 / 151,552 / 180,224 / 249,856). The reserve has to hold the peak: a full 1,024-token
 prefill chunk takes 503 MiB of scratch with the MTP head (448 without), and on Windows an allocation past the VRAM
 does not fail but pages memory out to the host. With a reserve 256 MiB short of today's a long prompt pushed 64 MiB
 out and decoding slowed by a fifth afterwards (133 against 154 tok/s); today's leaves about 230 MiB after a prompt

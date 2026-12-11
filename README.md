@@ -16,7 +16,7 @@ RTX 3090 (24 GB), Qwen4-35B-A3B `UD-IQ4_XS`, Windows 11:
 | Decode | 110 tok/s | **188 tok/s** |
 | Prompt processing, 2K / 8K tokens | 2,661 / 2,830 tok/s | **5,190 / 3,760 tok/s** |
 | Decode at 128K tokens of context | 81 tok/s | **166 tok/s** |
-| Decode at 256K tokens of context | 68 tok/s | **126 tok/s** |
+| Decode at 256K tokens of context | 68 tok/s | **132 tok/s** |
 | With MTP speculative decoding | | **240–250 tok/s** |
 | 4 parallel requests | | **409 tok/s** in total |
 
@@ -25,8 +25,10 @@ Both engines were measured on the same PC: llama.cpp's official CUDA build with 
 except FlashQwen at 256K, which uses q6 to stay entirely on the GPU. q6 measures as good as f16
 ([details](docs/PERFORMANCE.md)).
 
-Context on one 24 GB card: 256K tokens with the default q6 KV cache, 200K with `--kv q8` and 340K with `--kv q4`.
-The model itself supports up to 1M.
+Context on one 24 GB card (`--ctx auto`, with the desktop holding 2 GB of VRAM): 270K tokens with the default q6 KV
+cache, 209K with `--kv q8` and 360K with `--kv q4`. With speculative decoding on (the default for `serve`) the MTP head
+takes its share: 180K, 152K and 250K, or about 7% more with `--draft-window 32768`. The model itself supports up to
+1M.
 
 ## Quick start
 
@@ -42,7 +44,7 @@ downloader (`.\hfget.exe` on Windows, `./hfget` on Linux):
 hfget unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS/ mmproj-BF16.gguf --dir models
 ```
 
-That is 20.5 GB of weights for the GPU, an 11.5 GB file that stays in system RAM, and the image encoder
+That is 20.2 GB of weights for the GPU, an 11.5 GB file that stays in system RAM, and the image encoder
 (`mmproj-BF16.gguf`, optional).
 
 **3. Run it.** In the same folder (`.\flashqwen.exe` on Windows, `./flashqwen` on Linux):
