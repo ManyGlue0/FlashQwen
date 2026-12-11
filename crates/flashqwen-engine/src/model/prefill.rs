@@ -130,6 +130,11 @@ pub(super) enum Kind {
 /// Most tokens of a speculative verify pass (the next token and up to 7 drafts).
 pub(super) const VERIFY_MAX: usize = 8;
 
+/// The rows of a prompt chunk whose indexer block scores are held at once: a slice of 128 rows takes 128 floats per
+/// 4 positions of context (a 1,024-token chunk at once took 1 KB per position, 256 MiB at 256K).
+pub(crate) const SCORE_ROWS: usize = 128;
+const _: () = assert!(SCORE_ROWS >= VERIFY_MAX);
+
 impl Batch {
     fn new(gpu: &Gpu, c: &Config, max_ctx: usize, qkvz_n: usize, cap: usize, mtp: bool) -> Result<Self> {
         let (d, hcd, eu, ff) = (c.n_embd, c.hc_dim(), c.n_expert_used, c.n_ff_exp);
@@ -164,7 +169,8 @@ impl Batch {
             ml: b(c.n_head * ATTN_NS * 2)?,
             qi: b(c.idx_n_head * c.idx_head_dim)?,
             kr: b(c.idx_head_dim)?,
-            iscore: b(ld_score)?,
+            // the block scores of SCORE_ROWS rows (parallel streams and short passes take at most VERIFY_MAX)
+            iscore: f32buf(gpu, cap.min(SCORE_ROWS) * ld_score)?,
             ld_score,
             cells: gpu.alloc(cap * ld_cells * 4)?,
             ld_cells,
@@ -1439,28 +1445,44 @@ impl Engine {
         self.mm_shared_q(b, b.x.ptr, c.n_embd, t, &[(idx_q, b.qi.ptr, idx_q.n)], true)?;
         let a = [(&b.qi).into(), Arg::Ptr(*idx_q_norm), (&b.qi).into(), Arg::I32(hdi as i32), pos];
         self.gpu.launch3("fq_norm_rope_b", (c.idx_n_head as u32, t as u32, 1), hdi as u32, (hdi * 4) as u32, &[&a[..], &rope[..]].concat())?;
-        self.launch(
-            "fq_idx_score_b",
-            ((self.max_ctx / bs).div_ceil(8).max(1) as u32, t as u32),
-            256,
-            &[
-                (&b.qi).into(),
-                kpool.into(),
-                (&b.iscore).into(),
-                pos,
-                Arg::I32(bs as i32),
-                Arg::I32(c.idx_n_head as i32),
-                Arg::I32(hdi as i32),
-                Arg::F32(1.0 / (hdi as f32).sqrt()),
-                Arg::I32(b.ld_score as i32),
-            ],
-        )?;
-        self.launch(
-            "fq_qsa_select_b",
-            (t as u32, 1),
-            1024,
-            &[(&b.iscore).into(), Arg::I32(b.ld_score as i32), pos, Arg::I32((c.idx_top_k / bs) as i32), Arg::I32(bs as i32), (&b.cells).into(), Arg::I32(b.ld_cells as i32), (&b.n_cells).into()],
-        )
+        // SCORE_ROWS rows at a time: the block scores of a slice, then its selection
+        for r0 in (0..t).step_by(SCORE_ROWS) {
+            let n = SCORE_ROWS.min(t - r0);
+            self.launch(
+                "fq_idx_score_b",
+                ((self.max_ctx / bs).div_ceil(8).max(1) as u32, n as u32),
+                256,
+                &[
+                    Arg::Ptr(b.qi.ptr + (r0 * c.idx_n_head * hdi * 4) as u64),
+                    kpool.into(),
+                    (&b.iscore).into(),
+                    pos,
+                    Arg::I32(bs as i32),
+                    Arg::I32(c.idx_n_head as i32),
+                    Arg::I32(hdi as i32),
+                    Arg::F32(1.0 / (hdi as f32).sqrt()),
+                    Arg::I32(b.ld_score as i32),
+                    Arg::I32(r0 as i32),
+                ],
+            )?;
+            self.launch(
+                "fq_qsa_select_b",
+                (n as u32, 1),
+                1024,
+                &[
+                    (&b.iscore).into(),
+                    Arg::I32(b.ld_score as i32),
+                    pos,
+                    Arg::I32((c.idx_top_k / bs) as i32),
+                    Arg::I32(bs as i32),
+                    Arg::Ptr(b.cells.ptr + (r0 * b.ld_cells * 4) as u64),
+                    Arg::I32(b.ld_cells as i32),
+                    Arg::Ptr(b.n_cells.ptr + (r0 * 4) as u64),
+                    Arg::I32(r0 as i32),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     fn moe_b(&self, b: &Batch, l: usize, t: usize) -> Result<()> {

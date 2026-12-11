@@ -230,11 +230,12 @@ FQ_EXTERN void fq_idx_score(const float* __restrict__ qi, const float* __restric
     idx_score(qi, kpool, score, *posp, bs, n_ih, hd, scale);
 }
 
-// Batched: grid (blocks / 8, T), token y at position *posp + y with its query qi + y n_ih hd and scores at score + y ld.
+// Batched: grid (blocks / 8, T), token y at position *posp + y0 + y with its query qi + y n_ih hd and scores at
+// score + y ld (a slice of the chunk's rows from row y0).
 FQ_EXTERN void fq_idx_score_b(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
-                              int n_ih, int hd, float scale, int ld) {
+                              int n_ih, int hd, float scale, int ld, int y0) {
     const int y = blockIdx.y;
-    idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y, bs, n_ih, hd, scale);
+    idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y0 + y, bs, n_ih, hd, scale);
 }
 
 // Exclusive prefix sum of v over the block (blockDim.x a multiple of 32); `total` gets the sum. sh: 32 ints of shared
@@ -352,11 +353,12 @@ FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select(const float* __restrict__ s
     qsa_select(score, *posp, topb, bs, cells, n_cells);
 }
 
-// Batched: grid T, token x at position *posp + x: scores score + x ld_s, cells + x ld_c, n_cells + x.
+// Batched: grid T, token x at position *posp + x0 + x: scores score + x ld_s, cells + x ld_c, n_cells + x (a slice of
+// the chunk's rows from row x0).
 FQ_EXTERN void __launch_bounds__(1024) fq_qsa_select_b(const float* __restrict__ score, int ld_s, const int* __restrict__ posp, int topb, int bs,
-                                                       int* __restrict__ cells, int ld_c, int* __restrict__ n_cells) {
+                                                       int* __restrict__ cells, int ld_c, int* __restrict__ n_cells, int x0) {
     const int x = blockIdx.x;
-    qsa_select(score + (size_t)x * ld_s, *posp + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x);
+    qsa_select(score + (size_t)x * ld_s, *posp + x0 + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x);
 }
 
 // ---- MoE -----------------------------------------------------------------------------------------------------

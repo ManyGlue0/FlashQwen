@@ -523,10 +523,10 @@ pub fn kv_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
 }
 
 /// Device bytes per context position: the KV cache, the indexer's pooled keys and the block scores of a decode step
-/// and of a prefill chunk.
+/// and of a slice of a prefill chunk.
 pub fn ctx_bytes_per_token(cfg: &Config, k: KvType, v: KvType) -> usize {
     let n_attn = n_attn_loaded(cfg);
-    kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch())) / cfg.idx_block
+    kv_bytes_per_token(cfg, k, v) + (n_attn * cfg.idx_head_dim * 4 + 4 * (1 + Engine::ubatch().min(prefill::SCORE_ROWS))) / cfg.idx_block
 }
 
 /// VRAM left free for everything that does not grow with the context: the decode and prefill scratch (736 MiB for
