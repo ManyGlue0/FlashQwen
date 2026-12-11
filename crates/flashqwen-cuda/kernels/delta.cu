@@ -11,12 +11,37 @@ __device__ __forceinline__ void mv_conv_rows(const uint8_t* __restrict__ w, cons
                                              float* __restrict__ y, int N, int K, int C, float* __restrict__ state, const float* __restrict__ cw,
                                              float* __restrict__ out, int KC) {
     const int t = threadIdx.x % TPR, row = blockIdx.x * (256 / TPR) + threadIdx.x / TPR;
+    // the conv's weights and history do not depend on the dot: loaded before it (kernel 4, the usual size), so the
+    // epilogue is arithmetic and stores instead of a chain of loads at the end of every block
+    constexpr int KM = 4;
+    float cwv[KM - 1], st[KM - 1], cl = 0.0f;
+    const bool conv_row = t == 0 && row < C && KC <= KM;
+    if (conv_row) {
+        cl = cw[row * KC + KC - 1];
+#pragma unroll
+        for (int k = 0; k < KM - 1; ++k) cwv[k] = k < KC - 1 ? cw[row * KC + k] : 0.0f;
+#pragma unroll
+        for (int j = 0; j < KM - 1; ++j) st[j] = j < KC - 1 ? state[(size_t)j * C + row] : 0.0f;
+    }
     float acc = row < N ? mvq_dot<FM, TPR>(w, xq, xd, row, K, t) : 0.0f;
     acc = row_sum<TPR>(acc);
     if (t != 0 || row >= N) return;
     y[row] = acc;
     if (row >= C) return;
     const int c = row, hist = KC - 1;
+    if (conv_row) {
+        // state rows j = 0 .. hist-1 hold the last hist inputs, oldest first
+        float a = cl * acc;
+#pragma unroll
+        for (int k = 0; k < KM - 1; ++k)
+            if (k < hist) a += cwv[k] * st[k];
+#pragma unroll
+        for (int j = 0; j < KM - 2; ++j)
+            if (j < hist - 1) state[(size_t)j * C + c] = st[j + 1];
+        state[(size_t)(hist - 1) * C + c] = acc;
+        out[c] = dn_silu(a);
+        return;
+    }
     float a = cw[c * KC + KC - 1] * acc;
     for (int k = 0; k < KC - 1; ++k) a += cw[c * KC + k] * state[(size_t)(hist - (KC - 1 - k)) * C + c];
     for (int j = 0; j < hist - 1; ++j) state[(size_t)j * C + c] = state[(size_t)(j + 1) * C + c];
