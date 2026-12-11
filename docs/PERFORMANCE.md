@@ -63,12 +63,12 @@ DDR4-3200, models on an NVMe SSD, `flashqwen bench --prompt 2048 --gen 128` agai
 
 | quant | GPU weights | n-gram table | CPU layers (FQ / llama.cpp) | llama.cpp pp / tg | FlashQwen pp / tg |
 |---|--:|--:|--:|--:|--:|
-| `UD-IQ1_S` | 9.8 GB | 11.5 GB | 0 / 0 | 2,243 / 110 | 4,991 / 199 |
-| `UD-IQ2_M` | 15.0 GB | 11.5 GB | 0 / 0 | 2,848 / 111 | 5,011 / 183 |
-| `UD-IQ4_XS` | 20.5 GB | 11.5 GB | 0 / 0 | 2,797 / 113 | 4,973 / 174 |
-| `UD-Q4_K_XL` | 24.7 GB | 11.5 GB | 5 / 8 | 1,054 / 75 | 4,455 / 96 |
-| `UD-Q5_K_M` | 27.1 GB | 15.4 GB | 8 / 12 | 658 / 61 | 4,075 / 79 |
-| `UD-Q6_K_XL` | 30.4 GB | 21.8 GB | 12 / 16 | 512 / 51 | 2,800 / 59 |
+| `UD-IQ1_S` | 9.8 GB | 11.5 GB | 0 / 0 | 2,243 / 110 | 4,826 / 210 |
+| `UD-IQ2_M` | 15.0 GB | 11.5 GB | 0 / 0 | 2,848 / 111 | 4,851 / 187 |
+| `UD-IQ4_XS` | 20.5 GB | 11.5 GB | 0 / 0 | 2,797 / 113 | 5,190 / 188 |
+| `UD-Q4_K_XL` | 24.7 GB | 11.5 GB | 5 / 8 | 1,054 / 75 | 4,630 / 108 |
+| `UD-Q5_K_M` | 27.1 GB | 15.4 GB | 8 / 12 | 658 / 61 | 3,898 / 78 |
+| `UD-Q6_K_XL` | 30.4 GB | 21.8 GB | 12 / 16 | 512 / 51 | 2,771 / 56 |
 
 Each engine keeps as few layers' experts on the CPU as it can fit with a 4K context. llama.cpp's prefill drops
 sharply once experts live in RAM; FlashQwen streams them to the GPU over PCIe for prompt chunks. Below 24 GB of

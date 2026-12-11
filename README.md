@@ -13,16 +13,17 @@ RTX 3090 (24 GB), Qwen4-35B-A3B `UD-IQ4_XS`, Windows 11:
 
 | | llama.cpp (b13083) | **FlashQwen** |
 |---|--:|--:|
-| Decode | 110 tok/s | **169 tok/s** |
-| Prompt processing, 2K / 8K tokens | 2,661 / 2,830 tok/s | **4,887 / 3,641 tok/s** |
-| Decode at 128K tokens of context | 81 tok/s | **150 tok/s** |
+| Decode | 110 tok/s | **188 tok/s** |
+| Prompt processing, 2K / 8K tokens | 2,661 / 2,830 tok/s | **5,190 / 3,760 tok/s** |
+| Decode at 128K tokens of context | 81 tok/s | **166 tok/s** |
 | Decode at 256K tokens of context | 68 tok/s | **126 tok/s** |
-| With MTP speculative decoding | | **190–210 tok/s** |
-| 4 parallel requests | | **358 tok/s** in total |
+| With MTP speculative decoding | | **240–250 tok/s** |
+| 4 parallel requests | | **409 tok/s** in total |
 
-Both engines were measured on the same PC and in the same session: llama.cpp's official CUDA build with
-`llama-bench -fa 1`, and `flashqwen bench` with MTP off. The KV cache is q8 in both, except FlashQwen at 256K,
-which uses q6 to stay entirely on the GPU. q6 measures as good as f16 ([details](docs/PERFORMANCE.md)).
+Both engines were measured on the same PC: llama.cpp's official CUDA build with `llama-bench -fa 1`, and
+`flashqwen bench` with MTP off (the MTP row: greedy chat answers of 1,000 tokens). The KV cache is q8 in both,
+except FlashQwen at 256K, which uses q6 to stay entirely on the GPU. q6 measures as good as f16
+([details](docs/PERFORMANCE.md)).
 
 Context on one 24 GB card: 256K tokens with the default q6 KV cache, 200K with `--kv q8` and 340K with `--kv q4`.
 The model itself supports up to 1M.
@@ -65,12 +66,12 @@ folder name in place of `UD-IQ4_XS` in the commands above. Measured on the RTX 3
 
 | quant | download | on a 24 GB GPU | llama.cpp | **FlashQwen** |
 |---|--:|---|--:|--:|
-| `UD-IQ1_S` | 21 GB | all on the GPU | 2,243 / 110 tok/s | **4,991 / 199 tok/s** |
-| `UD-IQ2_M` | 27 GB | all on the GPU | 2,848 / 111 tok/s | **5,011 / 183 tok/s** |
-| `UD-IQ4_XS` | 32 GB | all on the GPU | 2,797 / 113 tok/s | **4,973 / 174 tok/s** |
-| `UD-Q4_K_XL` | 36 GB | 5 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,455 / 96 tok/s** |
-| `UD-Q5_K_M` | 42 GB | 8 on the CPU | 658 / 61 tok/s | **4,075 / 79 tok/s** |
-| `UD-Q6_K_XL` | 52 GB | 12 on the CPU | 512 / 51 tok/s | **2,800 / 59 tok/s** |
+| `UD-IQ1_S` | 21 GB | all on the GPU | 2,243 / 110 tok/s | **4,826 / 210 tok/s** |
+| `UD-IQ2_M` | 27 GB | all on the GPU | 2,848 / 111 tok/s | **4,851 / 187 tok/s** |
+| `UD-IQ4_XS` | 32 GB | all on the GPU | 2,797 / 113 tok/s | **5,190 / 188 tok/s** |
+| `UD-Q4_K_XL` | 36 GB | 5 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,630 / 108 tok/s** |
+| `UD-Q5_K_M` | 42 GB | 8 on the CPU | 658 / 61 tok/s | **3,898 / 78 tok/s** |
+| `UD-Q6_K_XL` | 52 GB | 12 on the CPU | 512 / 51 tok/s | **2,771 / 56 tok/s** |
 
 The quants in between work too. Up to `UD-Q4_K_S` the model fits entirely on a 24 GB card. Bigger ones keep part
 of the experts in system RAM ([CPU offload](#smaller-gpus), automatic); llama.cpp was given as few CPU layers as
