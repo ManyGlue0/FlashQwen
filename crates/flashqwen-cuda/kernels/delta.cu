@@ -24,12 +24,16 @@ __device__ __forceinline__ void mv_conv_rows(const uint8_t* __restrict__ w, cons
     out[c] = dn_silu(a);
 }
 
-// fq_mv_conv_F: grid ceil(N tpr / 256), 256 threads; tpr 16, 32 or 64.
+// fq_mv_conv_F: grid ceil(N tpr / 256) + ceil(nb tpr / 256), 256 threads; tpr 16, 32 or 64. The blocks past the
+// projection's run the beta / alpha rows wb [nb][K] (repacked Q8_0, the same x) into yb: one launch for both.
 #define FQ_MV_CONV(FM)                                                                                                 \
     FQ_EXTERN void __launch_bounds__(256)                                                                              \
         fq_mv_conv_##FM(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,     \
                         float* __restrict__ y, int N, int K, int C, float* __restrict__ state, const float* __restrict__ cw, \
-                        float* __restrict__ out, int KC, int tpr) {                                                    \
+                        float* __restrict__ out, int KC, int tpr, const uint8_t* __restrict__ wb,                      \
+                        float* __restrict__ yb, int nb) {                                                              \
+        const int bq = (N * tpr + 255) / 256;                                                                          \
+        if ((int)blockIdx.x >= bq) return mvq_tpr<108>(wb, xq, xd, yb, nb, K, 0, 0, tpr, blockIdx.x - bq);             \
         if (tpr == 64) mv_conv_rows<FM, 64>(w, xq, xd, y, N, K, C, state, cw, out, KC);                                \
         else if (tpr == 16) mv_conv_rows<FM, 16>(w, xq, xd, y, N, K, C, state, cw, out, KC);                           \
         else mv_conv_rows<FM, 32>(w, xq, xd, y, N, K, C, state, cw, out, KC);                                          \

@@ -1253,9 +1253,12 @@ impl Engine {
             // the input projection with the conv as its epilogue (fq_mv_conv), then beta / alpha
             s.q8.quantize(&self.gpu, s.x.ptr, c.n_embd)?;
             let t = ops::tpr(&self.gpu, qkvz.n, qkvz.k, 1).clamp(16, 64);
+            // beta / alpha in the same launch when it is repacked Q8_0 with the same input width
+            let with_ba = ba.fmt == codecs::Q8_0R && ba.k == qkvz.k;
+            let nb = if with_ba { ba.n } else { 0 };
             self.launch(
                 &format!("fq_mv_conv_{}", qkvz.fmt),
-                ((qkvz.n * t).div_ceil(256) as u32, 1),
+                (((qkvz.n * t).div_ceil(256) + (nb * t).div_ceil(256)) as u32, 1),
                 256,
                 &[
                     Arg::Ptr(qkvz.ptr),
@@ -1270,9 +1273,14 @@ impl Engine {
                     (&s.conv).into(),
                     Arg::I32(c.ssm_conv as i32),
                     Arg::I32(t as i32),
+                    Arg::Ptr(ba.ptr),
+                    (&s.ba).into(),
+                    Arg::I32(nb as i32),
                 ],
             )?;
-            ops::matvec(&self.gpu, ba, s.x.ptr, &s.q8, s.ba.ptr, false)?;
+            if !with_ba {
+                ops::matvec(&self.gpu, ba, s.x.ptr, &s.q8, s.ba.ptr, false)?;
+            }
         } else {
             self.mv_shared(s.x.ptr, c.n_embd, &[(qkvz, s.qkvz.ptr), (ba, s.ba.ptr)])?;
             self.launch(

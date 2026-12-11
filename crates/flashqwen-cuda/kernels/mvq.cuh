@@ -44,3 +44,25 @@ __device__ __forceinline__ float row_sum(float v) {
     }
 }
 
+// y[row] (+)= W[wrow0 + row] . x with TPR threads per row and 256 / TPR rows per block (this block: blk).
+template <int FM, int TPR>
+__device__ __forceinline__ void mvq_rows(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                         float* __restrict__ y, int N, int K, int add, size_t wrow0, int blk) {
+    const int t = threadIdx.x % TPR, row = blk * (256 / TPR) + threadIdx.x / TPR;
+    float acc = row < N ? mvq_dot<FM, TPR>(w, xq, xd, wrow0 + row, K, t) : 0.0f;
+    acc = row_sum<TPR>(acc);
+    if (t == 0 && row < N) y[row] = add ? y[row] + acc : acc;
+}
+
+template <int FM>
+__device__ __forceinline__ void mvq_tpr(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                        float* __restrict__ y, int N, int K, int add, size_t wrow0, int tpr, int blk = -1) {
+    if (blk < 0) blk = blockIdx.x;
+    switch (tpr) {
+        case 8: mvq_rows<FM, 8>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        case 16: mvq_rows<FM, 16>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        case 64: mvq_rows<FM, 64>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        case 128: mvq_rows<FM, 128>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+        default: mvq_rows<FM, 32>(w, xq, xd, y, N, K, add, wrow0, blk); break;
+    }
+}
