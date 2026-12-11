@@ -75,10 +75,28 @@ pub struct Gpu {
     prof: std::sync::Mutex<Option<Vec<(String, CudaEvent, CudaEvent)>>>,
     /// Section name prefixed to kernel names in the profile.
     tag: std::sync::Mutex<&'static str>,
+    /// Pinned landing buffer for small reads (READ_PINNED bytes, allocated on first use): a copy into pageable
+    /// memory waits for the host to stage it (~30 us of an idle GPU after a decode step), one into pinned memory runs
+    /// right behind the kernels.
+    readback: std::sync::Mutex<Option<HostBuf>>,
 }
+
+const READ_PINNED: usize = 64 << 10;
 
 impl Gpu {
     pub fn new(ordinal: usize) -> Result<Self> {
+        // syncs spin instead of sleeping: a decode step's result reaches the host ~tens of microseconds sooner (a
+        // sleeping thread's wake-up on Windows), and the next step launches that much earlier
+        if !std::env::var("FLASHQWEN_SYNC_SLEEP").is_ok_and(|v| v == "1") {
+            unsafe {
+                use cudarc::driver::sys;
+                let _ = sys::cuInit(0);
+                let mut dev = 0;
+                if sys::cuDeviceGet(&mut dev, ordinal as i32) == sys::CUresult::CUDA_SUCCESS {
+                    let _ = sys::cuDevicePrimaryCtxSetFlags_v2(dev, sys::CUctx_flags_enum::CU_CTX_SCHED_SPIN as u32);
+                }
+            }
+        }
         let ctx = CudaContext::new(ordinal).context("creating CUDA context (is an NVIDIA driver installed?)")?;
         // single stream + graph capture: cudarc's cross-stream event bookkeeping is unnecessary overhead
         unsafe { ctx.disable_event_tracking() };
@@ -110,7 +128,7 @@ impl Gpu {
             .context("loading kernel fatbin: this build may not include your GPU architecture (see FLASHQWEN_CUDA_ARCHS)")?;
         // a real stream: the legacy default stream cannot be captured into a CUDA graph
         let stream = ctx.new_stream()?;
-        Ok(Self { ctx, stream, module, info, funcs: Default::default(), prof: Default::default(), tag: std::sync::Mutex::new("") })
+        Ok(Self { ctx, stream, module, info, funcs: Default::default(), prof: Default::default(), tag: std::sync::Mutex::new(""), readback: Default::default() })
     }
 
     /// Free VRAM that can really be used: the smaller of CUDA's figure and NVML's device-wide one (on Windows CUDA
@@ -235,6 +253,20 @@ impl Gpu {
     /// Copy `n` values of a plain type from device to host (synchronizes the stream).
     pub fn read<T: Copy + Default>(&self, src: u64, n: usize) -> Result<Vec<T>> {
         let mut out = vec![T::default(); n];
+        let bytes = std::mem::size_of_val(&out[..]);
+        if bytes <= READ_PINNED {
+            let mut rb = self.readback.lock().unwrap();
+            if rb.is_none() {
+                *rb = Some(self.alloc_host(READ_PINNED, false)?);
+            }
+            let h = rb.as_ref().unwrap();
+            unsafe {
+                cudarc::driver::sys::cuMemcpyDtoHAsync_v2(h.ptr as *mut std::ffi::c_void, src, bytes, self.stream.cu_stream()).result()?;
+            }
+            self.stream.synchronize()?;
+            unsafe { std::ptr::copy_nonoverlapping(h.ptr, out.as_mut_ptr() as *mut u8, bytes) };
+            return Ok(out);
+        }
         unsafe {
             cudarc::driver::result::memcpy_dtoh_async(
                 std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, std::mem::size_of_val(&out[..])),

@@ -197,6 +197,8 @@ struct Scratch {
     wts: DevBuf,
     /// block counter of the router kernel (its last block routes)
     done: DevBuf,
+    /// host-mapped landing slot of the next token (Engine::read_next)
+    next_host: flashqwen_cuda::HostBuf,
     /// gate | up of each routed slot, then of the shared expert ([n_used + 1][2 ff])
     eg: DevBuf,
     ed: DevBuf,
@@ -850,6 +852,7 @@ impl Engine {
             ids: gpu.alloc(eu * 4)?,
             wts: f32buf(&gpu, eu)?,
             done: gpu.alloc(4)?,
+            next_host: gpu.alloc_host(64, true)?,
             eg: f32buf(&gpu, (eu + 1) * 2 * cfg.n_ff_exp)?,
             ed: f32buf(&gpu, (eu + 1) * d)?,
             e: f32buf(&gpu, d)?,
@@ -1512,10 +1515,19 @@ impl Engine {
         self.gpu.read_f32(self.sc.logits.ptr, self.cfg.n_vocab)
     }
 
+    /// The token in sc.next once the queued work is done: put into host-mapped memory by a kernel, then read
+    /// after a stream sync (no device-to-host copy).
+    pub(crate) fn read_next(&self) -> Result<u32> {
+        let h = &self.sc.next_host;
+        self.gpu.launch("fq_put_i32", (1, 1), 32, &[(&self.sc.next).into(), Arg::Ptr(h.dev)])?;
+        self.gpu.sync()?;
+        Ok(unsafe { std::ptr::read_volatile(h.ptr as *const i32) } as u32)
+    }
+
     /// Run one token through the model; returns the greedy next token (argmax of the logits, on the GPU).
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
         self.enqueue_step(token)?;
-        let next = self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32;
+        let next = self.read_next()?;
         // the step left `next` and the following position in sc.tok / sc.pos
         self.staged = Some((next, self.tokens.len()));
         Ok(next)

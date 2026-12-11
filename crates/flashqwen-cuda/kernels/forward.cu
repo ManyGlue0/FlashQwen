@@ -451,6 +451,13 @@ FQ_EXTERN void fq_argmax_final(const float* __restrict__ pv, const int* __restri
     }
 }
 
+// One value from device memory to host-mapped pinned memory (dst: its device address): the host then reads it after
+// a stream sync, with no copy-engine transfer (on Windows a device-to-host copy behind a kernel starts tens of
+// microseconds after it).
+FQ_EXTERN void fq_put_i32(const int* __restrict__ src, int* __restrict__ dst) {
+    if (threadIdx.x == 0) *(volatile int*)dst = src[0];
+}
+
 // ---- sampling ------------------------------------------------------------------------------------------------
 
 // One block of 1024 threads samples the next token from x[0..n) (changed in place), with the rules of the CPU

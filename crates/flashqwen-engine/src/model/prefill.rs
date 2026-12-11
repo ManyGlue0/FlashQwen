@@ -271,7 +271,7 @@ impl Engine {
             return Ok(next);
         }
         self.prefill_chunks(toks, false)?;
-        Ok(self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32)
+        Ok(self.read_next()?)
     }
 
     /// Run `toks` at the next positions through the batched path; returns the logits of every token ([n][vocab]).

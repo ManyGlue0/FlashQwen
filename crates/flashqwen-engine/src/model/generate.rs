@@ -249,7 +249,7 @@ impl Engine {
     /// the next step's input (right after a step, whose argmax moved the position on).
     fn sample_gpu(&self, s: &Sampling, ctr: u64, stage: bool) -> Result<u32> {
         self.sample_gpu_on(self.sc.logits.ptr, &self.tokens, s, ctr, self.sc.next.ptr, if stage { self.sc.tok.ptr } else { 0 })?;
-        Ok(self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32)
+        Ok(self.read_next()?)
     }
 
     /// Queue the GPU draw of `sample_gpu` from the logits at `logits` (changed) after the tokens `history`: the
@@ -448,7 +448,7 @@ impl Engine {
             Ok(sample(&mut lg, s, &eng.tokens, m.as_deref(), &mut rng))
         };
         let mut next = if greedy {
-            self.gpu.read::<i32>(self.sc.next.ptr, 1)?[0] as u32
+            self.read_next()?
         } else if on_gpu {
             self.sample_gpu(s, self.tokens.len() as u64, false)?
         } else {
