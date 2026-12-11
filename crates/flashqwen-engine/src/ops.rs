@@ -155,6 +155,52 @@ pub fn matvec_multi(gpu: &Gpu, mats: &[(&Mat, u64)], x: u64, q: &Q8) -> Result<b
     Ok(true)
 }
 
+/// The grouped short chain of mm_q (routed experts `w`, `n` rows each, tiles of `grp`) and the shared expert `ws`
+/// (also `n` rows) over the t dense rows (activations xqs / xds, output ys rows ldys apart) in one launch
+/// (fq_mv_qt_g2). False (nothing launched) when it does not apply: mm_q then runs them separately.
+#[allow(clippy::too_many_arguments)]
+pub fn mm_q_g2(gpu: &Gpu, w: &Mat, ws: &Mat, n: usize, xq: u64, xd: u64, y: u64, ldy: usize, t: usize, grp: (&Groups, usize), xqs: u64, xds: u64, ys: u64, ldys: usize) -> Result<bool> {
+    let (g, adiv) = grp;
+    let routed = [12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29];
+    if t > 8 || g.bn > 8 || !routed.contains(&w.fmt) || ![13, 14, codecs::Q8_0R].contains(&ws.fmt) || ws.n != n || ws.k != w.k || w.k % 128 != 0 {
+        return Ok(false);
+    }
+    if std::env::var("FLASHQWEN_NO_CHAIN_MV").is_ok_and(|v| v == "1") || std::env::var("FLASHQWEN_NO_G2").is_ok_and(|v| v == "1") {
+        return Ok(false);
+    }
+    let tp = tpr(gpu, n, w.k, g.max_tiles);
+    if tp != 16 && tp != 32 {
+        return Ok(false);
+    }
+    gpu.launch3(
+        &format!("fq_mv_qt_g2_{}_{}", w.fmt, ws.fmt),
+        ((n * tp).div_ceil(256) as u32, (g.max_tiles + 1) as u32, 1),
+        256,
+        0,
+        &[
+            Arg::Ptr(w.ptr),
+            Arg::Ptr(ws.ptr),
+            Arg::I32(n as i32),
+            Arg::I32(w.k as i32),
+            Arg::Ptr(xq),
+            Arg::Ptr(xd),
+            Arg::Ptr(y),
+            Arg::I32(ldy as i32),
+            Arg::I32(t as i32),
+            Arg::Ptr(g.ent),
+            Arg::I32(adiv as i32),
+            Arg::Ptr(g.tiles),
+            Arg::Ptr(g.n_tiles),
+            Arg::I32(tp as i32),
+            Arg::Ptr(xqs),
+            Arg::Ptr(xds),
+            Arg::Ptr(ys),
+            Arg::I32(ldys as i32),
+        ],
+    )?;
+    Ok(true)
+}
+
 /// out[i][:] = W[rows[i]] dequantized; `rows` is a device array of i32.
 pub fn gather_rows(gpu: &Gpu, w: &Mat, rows: u64, n_rows: usize, out: u64) -> Result<()> {
     gpu.launch("fq_rows", (n_rows as u32, 1), 128, &[Arg::Ptr(w.ptr), Arg::I32(w.fmt as i32), Arg::Ptr(rows), Arg::I32(w.k as i32), Arg::Ptr(out)])

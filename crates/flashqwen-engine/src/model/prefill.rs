@@ -1410,29 +1410,43 @@ impl Engine {
         // gate | up: routed entry e (token e / eu, slot e % eu) into eg row e, the shared expert of token i into row
         // t eu + i
         let sh = b.eg.at(t * eu * 2 * ff * 4);
-        match &m.gate_up {
-            GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)), None)?,
-            GateUp::Split(g, u) => {
-                ops::mm_q(&self.gpu, g, ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)), None)?;
-                ops::mm_q(&self.gpu, u, ff, xq, xd, b.eg.at(ff * 4), 2 * ff, t, Some((&grp, eu)), None)?;
+        // a short pass: routed and shared gate | up in one launch where the formats allow (ops::mm_q_g2)
+        let fused = match (&m.gate_up, &m.sh_gate_up) {
+            (GateUp::Stacked(w), GateUp::Stacked(ws)) => ops::mm_q_g2(&self.gpu, w, ws, 2 * ff, xq, xd, b.eg.ptr, 2 * ff, t, (&grp, eu), xq, xd, sh, 2 * ff)?,
+            _ => false,
+        };
+        if !fused {
+            match &m.gate_up {
+                GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)), None)?,
+                GateUp::Split(g, u) => {
+                    ops::mm_q(&self.gpu, g, ff, xq, xd, b.eg.ptr, 2 * ff, t, Some((&grp, eu)), None)?;
+                    ops::mm_q(&self.gpu, u, ff, xq, xd, b.eg.at(ff * 4), 2 * ff, t, Some((&grp, eu)), None)?;
+                }
             }
-        }
-        match &m.sh_gate_up {
-            GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, sh, 2 * ff, t, None, Some(&b.ws))?,
-            GateUp::Split(g, u) => {
-                ops::mm_q(&self.gpu, g, ff, xq, xd, sh, 2 * ff, t, None, Some(&b.ws))?;
-                ops::mm_q(&self.gpu, u, ff, xq, xd, sh + (ff * 4) as u64, 2 * ff, t, None, Some(&b.ws))?;
+            match &m.sh_gate_up {
+                GateUp::Stacked(w) => ops::mm_q(&self.gpu, w, 2 * ff, xq, xd, sh, 2 * ff, t, None, Some(&b.ws))?,
+                GateUp::Split(g, u) => {
+                    ops::mm_q(&self.gpu, g, ff, xq, xd, sh, 2 * ff, t, None, Some(&b.ws))?;
+                    ops::mm_q(&self.gpu, u, ff, xq, xd, sh + (ff * 4) as u64, 2 * ff, t, None, Some(&b.ws))?;
+                }
             }
         }
         let rows = t * eu + t;
         self.launch("fq_swiglu_q8", grid(rows * ff), 256, &[(&b.eg).into(), (&b.q8.xq).into(), (&b.q8.xd).into(), Arg::I32(rows as i32), Arg::I32(ff as i32)])?;
+        let sd = b.ed.at(t * eu * d * 4);
+        let (sxq, sxd) = (xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64);
+        // routed and shared down in one launch on a short pass (not with the staged experts of an offloaded layer:
+        // its copy waits for the routed products only)
+        let fused = !self.on_cpu(l) && ops::mm_q_g2(&self.gpu, &m.down, &m.sh_down, d, xq, xd, b.ed.ptr, d, t, (&grp, 1), sxq, sxd, sd, d)?;
+        if fused {
+            return Ok(());
+        }
         ops::mm_q(&self.gpu, &m.down, d, xq, xd, b.ed.ptr, d, t, Some((&grp, 1)), None)?;
         if self.on_cpu(l) {
             // the staging buffer is free once the routed products are done: copy the next offloaded layer's experts
             self.stage_next(l)?;
         }
-        let sd = b.ed.at(t * eu * d * 4);
         // the sum over the slots and the shared expert is left to the next mix (Pend::Moe)
-        ops::mm_q(&self.gpu, &m.sh_down, d, xq + (t * eu * ff) as u64, xd + (t * eu * ff / 32 * 4) as u64, sd, d, t, None, Some(&b.ws))
+        ops::mm_q(&self.gpu, &m.sh_down, d, sxq, sxd, sd, d, t, None, Some(&b.ws))
     }
 }

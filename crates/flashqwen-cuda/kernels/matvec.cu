@@ -164,6 +164,37 @@ FQ_MVQT_KERNEL(39)
 FQ_MVQT_KERNEL(42)
 FQ_MVQT_KERNEL(108)
 
+// fq_mv_qt_g2_F_S: the grouped short chain of fq_mv_qt_F (routed experts, tiles in block y < gridDim.y - 1) and,
+// in the last block row, the shared expert Ws [N][K] of format S over the T dense rows (activations xqs / xds,
+// output ys rows ldys apart): one launch for both. tpr 16 or 32.
+#define FQ_MVQT_G2(FM, FS)                                                                                         \
+    FQ_EXTERN void __launch_bounds__(256)                                                                          \
+        fq_mv_qt_g2_##FM##_##FS(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, int N, int K,       \
+                                const int8_t* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, \
+                                int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles, \
+                                const int* __restrict__ n_tiles, int tpr, const int8_t* __restrict__ xqs,         \
+                                const float* __restrict__ xds, float* __restrict__ ys, int ldys) {                 \
+        if (blockIdx.y == gridDim.y - 1) {                                                                         \
+            if (tpr == 16) mvqt_rows<FS, 16>(Ws, N, K, xqs, xds, ys, ldys, T, nullptr, 1, nullptr, nullptr);       \
+            else mvqt_rows<FS, 32>(Ws, N, K, xqs, xds, ys, ldys, T, nullptr, 1, nullptr, nullptr);                 \
+            return;                                                                                                \
+        }                                                                                                          \
+        if (tpr == 16) mvqt_rows<FM, 16>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles);                   \
+        else mvqt_rows<FM, 32>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles);                             \
+    }
+#define FQ_MVQT_G2_ALL(FM) FQ_MVQT_G2(FM, 13) FQ_MVQT_G2(FM, 14) FQ_MVQT_G2(FM, 108)
+FQ_MVQT_G2_ALL(12)
+FQ_MVQT_G2_ALL(13)
+FQ_MVQT_G2_ALL(14)
+FQ_MVQT_G2_ALL(16)
+FQ_MVQT_G2_ALL(17)
+FQ_MVQT_G2_ALL(18)
+FQ_MVQT_G2_ALL(19)
+FQ_MVQT_G2_ALL(21)
+FQ_MVQT_G2_ALL(22)
+FQ_MVQT_G2_ALL(23)
+FQ_MVQT_G2_ALL(29)
+
 // element i of a float-typed row (ggml ids: 0 F32, 1 F16, 30 BF16)
 __device__ __forceinline__ float fval(const void* row, int fmt, int i) {
     if (fmt == 0) return reinterpret_cast<const float*>(row)[i];
