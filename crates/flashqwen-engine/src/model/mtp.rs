@@ -9,7 +9,7 @@ use super::{AMAX_BLOCKS, Engine, LayerState, Pending};
 /// The drafts' vocabulary while the text keeps to it: the first tokens of the vocabulary, the common ones (English,
 /// code). Drafting over all 248K rows costs as much as a fifth of the verify pass; a text that uses tokens past
 /// these (Chinese, ...) switches back to the whole vocabulary.
-const DRAFT_VOCAB: usize = 65536;
+const DRAFT_VOCAB: usize = 100_000;
 /// The drafts use the small vocabulary while the recent share of tokens past it (an average over about 64
 /// tokens) stays under this: a draft of such a token is lost, which costs more than the smaller output saves
 /// (~7% of a pass) once it is a few percent of the tokens.

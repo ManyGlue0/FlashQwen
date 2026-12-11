@@ -86,8 +86,9 @@ A verify pass of 3 tokens takes about 9.5 ms against 5.85 ms for a single step. 
   the indexer key ring) after each of its first tokens to slots, and a rejected draft copies the slot back (one
   graph of copies, ~0.1 ms).
 - The engram rows of the next pass's tokens are gathered on the CPU while the GPU drafts.
-- The drafts choose from the first 65,536 vocabulary rows while under 3% of the recent tokens fall outside them
-  (English, code: 0.8 ms less per pass), from all 248K otherwise (Chinese).
+- The drafts choose from the first 100,000 vocabulary rows while under 3% of the recent tokens fall outside them
+  (English, code: ~0.6 ms less per pass), from all 248K otherwise (Chinese). With 65,536 rows English prose kept
+  switching back to the whole vocabulary (191 tok/s on a 1,200-token essay; 203 with 100,000).
 
 The head's weights take 0.6 GB: with `--ctx auto` the context goes from ~213K to ~152K tokens. `--draft-n 0`
 leaves it unloaded.
