@@ -56,10 +56,13 @@ verify loop's device copies (its idle time is host round trips, not the copies).
 
 ## Quants
 
-Every Unsloth quant from `UD-IQ1_S` to `UD-Q6_K_XL` decodes with the same kernels: each weight format has its own
-GPU decoder (codecs.cuh) and AVX2 dot product for the CPU offload path (cpu_moe.rs). Measured on the RTX 3090, 5950X,
-DDR4-3200, models on an NVMe SSD, `flashqwen bench --prompt 2048 --gen 128` against `llama-bench -fa 1 -ctk q8_0
--ctv q8_0 -p 2048 -n 128` (b13083):
+Every Unsloth quant from `UD-IQ1_S` to `UD-Q6_K_XL` and every AtomicChat quant from `AD-IQ1` to the `AD-Q4` builds
+decodes with the same kernels: each weight format has its own GPU decoder (codecs.cuh) and AVX2 dot product for the
+CPU offload path (cpu_moe.rs). AtomicChat's files have the same tensors as Unsloth's; they mix formats more finely
+(gate and up of one layer's experts can differ, the n-gram table can be Q2_0). Measured on the RTX 3090, 5950X,
+DDR4-3200, `flashqwen bench --prompt 2048 --gen 128` against `llama-bench -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 128`
+(b13083). The Unsloth files were on an NVMe SSD; the AtomicChat files on a hard disk, with the n-gram table read into
+RAM before timing (`FLASHQWEN_WAIT_WARM=1`), and llama.cpp not measured (its table reads from that disk dominate):
 
 | quant | GPU weights | n-gram table | CPU layers (FQ / llama.cpp) | llama.cpp pp / tg | FlashQwen pp / tg |
 |---|--:|--:|--:|--:|--:|
@@ -69,6 +72,11 @@ DDR4-3200, models on an NVMe SSD, `flashqwen bench --prompt 2048 --gen 128` agai
 | `UD-Q4_K_XL` | 24.4 GB | 11.5 GB | 4 / 8 | 1,054 / 75 | 4,443 / 113 |
 | `UD-Q5_K_M` | 26.8 GB | 15.4 GB | 7 / 12 | 658 / 61 | 4,119 / 83 |
 | `UD-Q6_K_XL` | 29.9 GB | 21.8 GB | 11 / 16 | 512 / 51 | 2,984 / 59 |
+| `AD-IQ1-PLE4-Mixed-v1` | 9.8 GB | 11.5 GB | 0 / – | | 4,655 / 200 |
+| `AD-IQ2-Quality-v3` | 17.6 GB | 5.8 GB | 0 / – | | 4,767 / 192 |
+| `AD-IQ2_XS` | 12.6 GB | 11.5 GB | 0 / – | | 4,409 / 178 |
+| `AD-Q4-Quality` | 24.3 GB | 11.5 GB | 2 / – | | 4,388 / 133 |
+| `AD-Q4_K_M-v2` | 26.4 GB | 11.5 GB | 5 / – | | 4,403 / 103 |
 
 Each engine keeps as few layers' experts on the CPU as it can fit with a 4K context. llama.cpp's prefill drops
 sharply once experts live in RAM; FlashQwen streams them to the GPU over PCIe for prompt chunks. Below 24 GB of
@@ -76,9 +84,15 @@ GPU weights decode tracks the bytes read per token; above, the CPU's share domin
 layer, 16 threads).
 
 All of these match llama.cpp's logits within the spread of equivalent summation orders (168-token prompt, top-1
-agreement 156-165/168, KL mean 5e-3 to 1.8e-2, single-token and batched paths). The n-gram table stays in system RAM
-and is read at random, a few rows per token: from a hard disk instead of the page cache it costs 10-135 ms per token.
-When free RAM cannot hold it next to the offloaded experts, FlashQwen warns and loads anyway.
+agreement 155-166/168, KL mean 5e-3 to 2.3e-2, single-token and batched paths). The 2-bit `AD-IQ2_XS` spreads
+wider, and so does llama.cpp against itself: its single-token and batched runs agree on 154/168 at KL 1.9e-2, and
+FlashQwen lands at 151-155/168, KL 1.9e-2 to 2.5e-2. AD-IQ2_XS decodes slower than its size suggests: its DeltaNet
+projections are Q6_K, and the IQ2_XS / IQ2_S expert kernels reach only about half the memory bandwidth (`kbench
+formats`).
+
+The n-gram table stays in system RAM and is read at random, a few rows per token: from a hard disk instead of the
+page cache it costs 10-135 ms per token. When free RAM cannot hold it next to the offloaded experts, FlashQwen warns
+and loads anyway.
 
 ## Speculative decoding (MTP)
 

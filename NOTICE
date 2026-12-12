@@ -12,7 +12,8 @@ Third-party material
 
 2. Qwen4-35B-A3B (Qwen team, Alibaba Cloud)
    The model is not distributed with FlashQwen. Model files are published by their authors and
-   quantized by Unsloth (https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+   quantized by Unsloth (https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and AtomicChat
+   (https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF).
 
 3. llama.cpp / ggml (https://github.com/ggml-org/llama.cpp), MIT License
    Copyright (c) 2023-2026 The ggml authors

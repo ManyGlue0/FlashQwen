@@ -63,21 +63,35 @@ flashqwen bench models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --p
 ## Supported models
 
 **Qwen4-35B-A3B**, every Unsloth quant from `UD-IQ1_S` to `UD-Q6_K_XL`
-([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)). To use another quant, put its
-folder name in place of `UD-IQ4_XS` in the commands above. Measured on the RTX 3090 (prompt 2K / decode):
+([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)) and every AtomicChat quant from
+`AD-IQ1` to the `AD-Q4` builds ([AtomicChat/Qwen4-35B-A3B-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF)).
+Prompt (2K tokens) and decode speed on the RTX 3090, in tok/s:
 
-| quant | download | on a 24 GB GPU | llama.cpp | **FlashQwen** |
-|---|--:|---|--:|--:|
-| `UD-IQ1_S` | 21 GB | all on the GPU | 2,243 / 110 tok/s | **4,826 / 210 tok/s** |
-| `UD-IQ2_M` | 27 GB | all on the GPU | 2,848 / 111 tok/s | **4,851 / 187 tok/s** |
-| `UD-IQ4_XS` | 32 GB | all on the GPU | 2,797 / 113 tok/s | **5,190 / 188 tok/s** |
-| `UD-Q4_K_XL` | 36 GB | 4 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,443 / 113 tok/s** |
-| `UD-Q5_K_M` | 42 GB | 7 on the CPU | 658 / 61 tok/s | **4,119 / 83 tok/s** |
-| `UD-Q6_K_XL` | 52 GB | 11 on the CPU | 512 / 51 tok/s | **2,984 / 59 tok/s** |
+| Unsloth | download | prompt / decode | | AtomicChat | download | prompt / decode |
+|---|--:|--:|---|---|--:|--:|
+| `UD-IQ1_S` | 21 GB | 4,826 / 210 | | `AD-IQ1-PLE4-Mixed-v1` | 21 GB | 4,655 / 200 |
+| `UD-IQ2_M` | 27 GB | 4,851 / 187 | | `AD-IQ2-Quality-v3` | 23 GB | 4,767 / 192 |
+| `UD-IQ4_XS` | 32 GB | 5,190 / 188 | | `AD-IQ2_XS` | 24 GB | 4,409 / 178 |
+| `UD-Q4_K_XL` | 36 GB | 4,443 / 113 (4 CPU) | | `AD-Q4-Quality` | 36 GB | 4,388 / 133 (2 CPU) |
+| `UD-Q5_K_M` | 42 GB | 4,119 / 83 (7 CPU) | | `AD-Q4_K_M-v2` | 38 GB | 4,403 / 103 (5 CPU) |
+| `UD-Q6_K_XL` | 52 GB | 2,984 / 59 (11 CPU) | | | | |
 
-The quants in between work too. Up to `UD-Q4_K_S` the model fits entirely on a 24 GB card. Bigger ones keep part
-of the experts in system RAM ([CPU offload](#smaller-gpus), automatic); llama.cpp was given as few CPU layers as
-it could fit (8, 12 and 16). `Q8_0`, `UD-Q8_K_XL` and `BF16` are not supported. More Qwen models are on the way.
+The quants in between work too. Up to `UD-Q4_K_S` and `AD-IQ3_S` the model fits entirely on a 24 GB card. Bigger
+ones keep part of the experts in system RAM ([CPU offload](#smaller-gpus), automatic): "4 CPU" means 4 of the 40
+layers' experts run on the CPU. `Q8_0`, `UD-Q8_K_XL`, `BF16` and AtomicChat's Q5 and Q6 builds are not supported.
+More Qwen models are on the way.
+
+To use another quant, put its folder name in place of `UD-IQ4_XS` in the commands above. AtomicChat files sit at
+the top of their repo, so download them by name:
+
+```sh
+hfget AtomicChat/Qwen4-35B-A3B-GGUF "Qwen4-35B-A3B-AD-IQ2-Quality-v3-*" --dir models
+flashqwen serve models/Qwen4-35B-A3B-AD-IQ2-Quality-v3-00001-of-00002.gguf
+```
+
+AtomicChat measures its files against the full-precision model, and at the same size they come out closer than
+Unsloth's: mean KL 0.040 for `AD-Q4-Quality` vs 0.042 for `UD-Q4_K_XL`, 0.157 for `AD-IQ2-Quality-v3` vs 0.249
+for `UD-IQ2_XXS` (details on their model card). llama.cpp's speed on the Unsloth files is in [docs/PERFORMANCE.md](docs/PERFORMANCE.md#quants).
 
 ## Requirements
 
@@ -85,8 +99,8 @@ it could fit (8, 12 and 16). `Q8_0`, `UD-Q8_K_XL` and `BF16` are not supported. 
   B200). The whole model needs 24 GB. Smaller cards work with [CPU offload](#smaller-gpus).
 - **OS:** Windows 10/11, or Linux with glibc 2.34+ (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 or newer). On WSL2,
   keep the model on the Linux file system: files under /mnt/c load several times slower.
-- **RAM:** 32 GB. Part of the model (the n-gram table: 11.5 GB up to `UD-Q4_K_XL`, 15.4 GB for Q5, 21.8 GB for Q6) is
-  read from system RAM.
+- **RAM:** 32 GB. Part of the model (the n-gram table: 11.5 GB up to `UD-Q4_K_XL`, 15.4 GB for Q5, 21.8 GB for Q6;
+  5.8 to 14.1 GB in the AtomicChat files) is read from system RAM.
 - **Disk:** keep the model on an SSD. Every token reads the n-gram table at random, and a hard disk makes decoding
   many times slower until the table is cached in RAM.
 
@@ -151,8 +165,8 @@ The build compiles the kernels for the GPUs in your machine only (about a minute
   runtime layer, build script and other host and kernel code.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the correctness reference FlashQwen's logits are
   checked against, the GGUF format and quantization layouts, and the IQ codebook tables.
-- [Qwen](https://huggingface.co/Qwen) for the model, and [Unsloth](https://huggingface.co/unsloth) for the GGUF
-  quantizations.
+- [Qwen](https://huggingface.co/Qwen) for the model, and [Unsloth](https://huggingface.co/unsloth) and
+  [AtomicChat](https://huggingface.co/AtomicChat) for the GGUF quantizations.
 - [llguidance](https://github.com/guidance-ai/llguidance) (MIT) for structured output.
 
 ## License
