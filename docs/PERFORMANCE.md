@@ -1,7 +1,7 @@
 # Performance
 
 Measured on an RTX 3090 (24 GB, Windows 11, about 0.9 GB of VRAM taken by the desktop) with
-Qwen4-35B-A3B UD-IQ4_XS (19.9 GB of weights), q8 KV cache unless noted. `flashqwen bench` prefills an N-token prose
+Qwen4-35B-A3B UD-IQ4_XS (19.6 GB of weights), q8 KV cache unless noted. `flashqwen bench` prefills an N-token prose
 prompt in one call, then times greedy decoding after it.
 
 ## Linux
@@ -63,12 +63,12 @@ DDR4-3200, models on an NVMe SSD, `flashqwen bench --prompt 2048 --gen 128` agai
 
 | quant | GPU weights | n-gram table | CPU layers (FQ / llama.cpp) | llama.cpp pp / tg | FlashQwen pp / tg |
 |---|--:|--:|--:|--:|--:|
-| `UD-IQ1_S` | 9.8 GB | 11.5 GB | 0 / 0 | 2,243 / 110 | 4,826 / 210 |
-| `UD-IQ2_M` | 15.0 GB | 11.5 GB | 0 / 0 | 2,848 / 111 | 4,851 / 187 |
-| `UD-IQ4_XS` | 20.5 GB | 11.5 GB | 0 / 0 | 2,797 / 113 | 5,190 / 188 |
-| `UD-Q4_K_XL` | 24.7 GB | 11.5 GB | 5 / 8 | 1,054 / 75 | 4,630 / 108 |
-| `UD-Q5_K_M` | 27.1 GB | 15.4 GB | 8 / 12 | 658 / 61 | 3,898 / 78 |
-| `UD-Q6_K_XL` | 30.4 GB | 21.8 GB | 12 / 16 | 512 / 51 | 2,771 / 56 |
+| `UD-IQ1_S` | 9.5 GB | 11.5 GB | 0 / 0 | 2,243 / 110 | 4,826 / 210 |
+| `UD-IQ2_M` | 14.7 GB | 11.5 GB | 0 / 0 | 2,848 / 111 | 4,851 / 187 |
+| `UD-IQ4_XS` | 20.2 GB | 11.5 GB | 0 / 0 | 2,797 / 113 | 5,190 / 188 |
+| `UD-Q4_K_XL` | 24.4 GB | 11.5 GB | 4 / 8 | 1,054 / 75 | 4,443 / 113 |
+| `UD-Q5_K_M` | 26.8 GB | 15.4 GB | 7 / 12 | 658 / 61 | 4,119 / 83 |
+| `UD-Q6_K_XL` | 29.9 GB | 21.8 GB | 11 / 16 | 512 / 51 | 2,984 / 59 |
 
 Each engine keeps as few layers' experts on the CPU as it can fit with a 4K context. llama.cpp's prefill drops
 sharply once experts live in RAM; FlashQwen streams them to the GPU over PCIe for prompt chunks. Below 24 GB of
@@ -165,11 +165,11 @@ DDR4-3200; the desktop and other apps held 2.1 GB of VRAM, which the cap counts 
 
 | VRAM | layers in RAM | on the CPU while decoding | prompt (8K) | decode |
 |--:|--:|--:|--:|--:|
-| 24 GB | 0 | 0 | 3,550 tok/s | 166 tok/s |
-| 20 GB | 8 | 7 | 3,530 tok/s | 96 tok/s |
-| 18 GB | 13 | 12 | 3,260 tok/s | 75 tok/s |
-| 16 GB | 18 | 17 | 2,760 tok/s | 63 tok/s |
-| 14 GB | 23 | 22 | 2,250 tok/s | 48 tok/s |
+| 24 GB | 0 | 0 | 3,538 tok/s | 175 tok/s |
+| 20 GB | 7 | 6 | 3,529 tok/s | 106 tok/s |
+| 18 GB | 11 | 10 | 3,433 tok/s | 82 tok/s |
+| 16 GB | 16 | 15 | 3,018 tok/s | 64 tok/s |
+| 14 GB | 22 | 21 | 2,378 tok/s | 53 tok/s |
 
 Offloading is the last resort of `--offload auto`. When the model and the requested context are a little too big,
 the load first halves the prefill chunk (512 tokens: 250 MiB less scratch, ~8% slower prefill), then drops the MTP
@@ -233,7 +233,7 @@ state can only return to the end of the previous prompt.
 
 The 11 sparse attention layers keep keys and values per position (2 KV heads of 256 channels each). DeltaNet layers
 have a fixed-size state and no cache. `--kv K` or `--kv K:V` sets the format of both, or of keys and values apart
-(`--k K` and `--v V` set one alone); the default is q8.
+(`--k K` and `--v V` set one alone); the default is q6.
 
 | format | layout per 256-channel row | bytes / position | context that fits (`--ctx auto`) |
 |---|---|--:|--:|
@@ -291,5 +291,5 @@ q8 and q6 sit on the noise floor; q4 is about twice the floor and adds 0.3% perp
 Decoding reads only the selected cells, so its speed does not depend on the format. The prefill's flash attention
 dequantizes every key and value tile, which costs 5 to 7%.
 
-**Choice:** q8 is the default. Its quality equals f16, it doubles the context, and it costs nothing in decode
-speed. q6 adds about a quarter more context at the same measured quality. q4 is for the longest contexts.
+**Choice:** q6 is the default. It measures on the noise floor like q8 and f16, costs nothing in decode speed, and
+fits about a quarter more context than q8. q4 is for the longest contexts.

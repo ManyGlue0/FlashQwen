@@ -71,9 +71,9 @@ folder name in place of `UD-IQ4_XS` in the commands above. Measured on the RTX 3
 | `UD-IQ1_S` | 21 GB | all on the GPU | 2,243 / 110 tok/s | **4,826 / 210 tok/s** |
 | `UD-IQ2_M` | 27 GB | all on the GPU | 2,848 / 111 tok/s | **4,851 / 187 tok/s** |
 | `UD-IQ4_XS` | 32 GB | all on the GPU | 2,797 / 113 tok/s | **5,190 / 188 tok/s** |
-| `UD-Q4_K_XL` | 36 GB | 5 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,630 / 108 tok/s** |
-| `UD-Q5_K_M` | 42 GB | 8 on the CPU | 658 / 61 tok/s | **3,898 / 78 tok/s** |
-| `UD-Q6_K_XL` | 52 GB | 12 on the CPU | 512 / 51 tok/s | **2,771 / 56 tok/s** |
+| `UD-Q4_K_XL` | 36 GB | 4 of 40 layers' experts on the CPU | 1,054 / 75 tok/s | **4,443 / 113 tok/s** |
+| `UD-Q5_K_M` | 42 GB | 7 on the CPU | 658 / 61 tok/s | **4,119 / 83 tok/s** |
+| `UD-Q6_K_XL` | 52 GB | 11 on the CPU | 512 / 51 tok/s | **2,984 / 59 tok/s** |
 
 The quants in between work too. Up to `UD-Q4_K_S` the model fits entirely on a 24 GB card. Bigger ones keep part
 of the experts in system RAM ([CPU offload](#smaller-gpus), automatic); llama.cpp was given as few CPU layers as
@@ -113,11 +113,11 @@ DDR4-3200, with the desktop and other apps holding 2 GB of VRAM:
 
 | VRAM | prompt (8K) | decode |
 |--:|--:|--:|
-| 24 GB | 3,550 tok/s | 166 tok/s |
-| 20 GB | 3,530 tok/s | 96 tok/s |
-| 18 GB | 3,260 tok/s | 75 tok/s |
-| 16 GB | 2,760 tok/s | 63 tok/s |
-| 14 GB | 2,250 tok/s | 48 tok/s |
+| 24 GB | 3,538 tok/s | 175 tok/s |
+| 20 GB | 3,529 tok/s | 106 tok/s |
+| 18 GB | 3,433 tok/s | 82 tok/s |
+| 16 GB | 3,018 tok/s | 64 tok/s |
+| 14 GB | 2,378 tok/s | 53 tok/s |
 
 The CPU part needs free RAM: a 14 GB card is about the limit on a 32 GB PC. Details are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md#cpu-offload).
